@@ -1,0 +1,43 @@
+export {
+  createStage,
+  type StageHandle,
+  type StageOptions,
+  type StageStats,
+} from './stage';
+
+export {
+  createCoupledRig,
+  type CoupledRigHandle,
+  type CoupledRigOptions,
+  type RigPreset,
+  type VolumetricShaftOptions,
+} from './rig';
+
+export {
+  applySurfaceWeathering,
+  type HeightBandOptions,
+  type MacroVariationOptions,
+  type SlopeBlendOptions,
+  type SurfaceWeatheringOptions,
+  type TriplanarOptions,
+} from './weathering';
+
+export {
+  createWater,
+  type WaterHandle,
+  type WaterMode,
+  type WaterOptions,
+} from './water';
+
+export {
+  attachDirectorLens,
+  type AuditReport,
+  type DirectorLensHandle,
+  type DirectorLensOptions,
+  type ExposureAudit,
+  type FloatingIssue,
+  type FramingAudit,
+  type LensMode,
+  type OverlapIssue,
+  type StagecraftGlobalAPI,
+} from './lens';

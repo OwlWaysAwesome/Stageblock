@@ -1,0 +1,16 @@
+{
+  "id": "mossy_rock",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "mossy_rock_diff.webp",
+    "normal": "mossy_rock_nor_gl.webp",
+    "arm": "mossy_rock_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 721518,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

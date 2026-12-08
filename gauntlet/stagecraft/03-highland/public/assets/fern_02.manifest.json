@@ -1,0 +1,54 @@
+{
+  "id": "fern_02",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "fern_02.glb"
+  },
+  "metrics": {
+    "totalBytes": 188580,
+    "triangles": 2756,
+    "textures": 3,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      2.9974,
+      0.65,
+      2.6198
+    ],
+    "min": [
+      -1.4987,
+      0,
+      -1.3099
+    ],
+    "max": [
+      1.4987,
+      0.65,
+      1.3099
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.65,
+      0
+    ],
+    "front": [
+      0,
+      0.325,
+      1.3099
+    ],
+    "back": [
+      0,
+      0.325,
+      -1.3099
+    ]
+  }
+}

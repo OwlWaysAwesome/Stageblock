@@ -1,0 +1,54 @@
+{
+  "id": "boulder_01",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "boulder_01.glb"
+  },
+  "metrics": {
+    "totalBytes": 787280,
+    "triangles": 11275,
+    "textures": 3,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      1.7686,
+      1.4,
+      2.5546
+    ],
+    "min": [
+      -0.8843,
+      0,
+      -1.2773
+    ],
+    "max": [
+      0.8843,
+      1.4,
+      1.2773
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      1.4,
+      0
+    ],
+    "front": [
+      0,
+      0.7,
+      1.2773
+    ],
+    "back": [
+      0,
+      0.7,
+      -1.2773
+    ]
+  }
+}
