@@ -1,0 +1,16 @@
+{
+  "id": "red_plaster_weathered",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "red_plaster_weathered_diff.webp",
+    "normal": "red_plaster_weathered_nor_gl.webp",
+    "arm": "red_plaster_weathered_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 185220,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

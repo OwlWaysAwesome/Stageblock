@@ -1,0 +1,54 @@
+{
+  "id": "wooden_crate_01",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "wooden_crate_01.glb"
+  },
+  "metrics": {
+    "totalBytes": 335452,
+    "triangles": 2060,
+    "textures": 3,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      1.5334,
+      0.65,
+      0.757
+    ],
+    "min": [
+      -0.7667,
+      0,
+      -0.3785
+    ],
+    "max": [
+      0.7667,
+      0.65,
+      0.3785
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.65,
+      0
+    ],
+    "front": [
+      0,
+      0.325,
+      0.3785
+    ],
+    "back": [
+      0,
+      0.325,
+      -0.3785
+    ]
+  }
+}

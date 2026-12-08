@@ -1,0 +1,13 @@
+{
+  "id": "cobblestone_street_night",
+  "source": "polyhaven",
+  "type": "hdri",
+  "license": "CC0",
+  "files": {
+    "hdri": "cobblestone_street_night.hdr"
+  },
+  "metrics": {
+    "totalBytes": 1760191,
+    "resolution": "1k"
+  }
+}

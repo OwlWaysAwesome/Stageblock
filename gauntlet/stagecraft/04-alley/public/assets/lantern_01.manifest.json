@@ -1,0 +1,54 @@
+{
+  "id": "lantern_01",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "lantern_01.glb"
+  },
+  "metrics": {
+    "totalBytes": 344496,
+    "triangles": 2992,
+    "textures": 3,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      0.2078,
+      0.5,
+      0.1638
+    ],
+    "min": [
+      -0.1039,
+      0,
+      -0.0819
+    ],
+    "max": [
+      0.1039,
+      0.5,
+      0.0819
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.5,
+      0
+    ],
+    "front": [
+      0,
+      0.25,
+      0.0819
+    ],
+    "back": [
+      0,
+      0.25,
+      -0.0819
+    ]
+  }
+}

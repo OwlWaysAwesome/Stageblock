@@ -1,0 +1,54 @@
+{
+  "id": "wooden_stool_02",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "wooden_stool_02.glb"
+  },
+  "metrics": {
+    "totalBytes": 475768,
+    "triangles": 2036,
+    "textures": 3,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      0.7318,
+      0.5,
+      0.5062
+    ],
+    "min": [
+      -0.3659,
+      0,
+      -0.2531
+    ],
+    "max": [
+      0.3659,
+      0.5,
+      0.2531
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.5,
+      0
+    ],
+    "front": [
+      0,
+      0.25,
+      0.2531
+    ],
+    "back": [
+      0,
+      0.25,
+      -0.2531
+    ]
+  }
+}

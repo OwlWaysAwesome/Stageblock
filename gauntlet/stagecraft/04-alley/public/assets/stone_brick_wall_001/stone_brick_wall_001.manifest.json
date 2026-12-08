@@ -1,0 +1,16 @@
+{
+  "id": "stone_brick_wall_001",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "stone_brick_wall_001_diff.webp",
+    "normal": "stone_brick_wall_001_nor_gl.webp",
+    "arm": "stone_brick_wall_001_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 585716,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

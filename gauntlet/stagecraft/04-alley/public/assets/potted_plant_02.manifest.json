@@ -1,0 +1,54 @@
+{
+  "id": "potted_plant_02",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "potted_plant_02.glb"
+  },
+  "metrics": {
+    "totalBytes": 552508,
+    "triangles": 9016,
+    "textures": 6,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      0.7506,
+      0.9,
+      0.7016
+    ],
+    "min": [
+      -0.3753,
+      0,
+      -0.3508
+    ],
+    "max": [
+      0.3753,
+      0.9,
+      0.3508
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.9,
+      0
+    ],
+    "front": [
+      0,
+      0.45,
+      0.3508
+    ],
+    "back": [
+      0,
+      0.45,
+      -0.3508
+    ]
+  }
+}

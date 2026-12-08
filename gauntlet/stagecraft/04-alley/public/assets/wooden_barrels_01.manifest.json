@@ -1,0 +1,54 @@
+{
+  "id": "wooden_barrels_01",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "wooden_barrels_01.glb"
+  },
+  "metrics": {
+    "totalBytes": 1137740,
+    "triangles": 9844,
+    "textures": 9,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      3.9602,
+      0.85,
+      2.9804
+    ],
+    "min": [
+      -1.9801,
+      0,
+      -1.4902
+    ],
+    "max": [
+      1.9801,
+      0.85,
+      1.4902
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.85,
+      0
+    ],
+    "front": [
+      0,
+      0.425,
+      1.4902
+    ],
+    "back": [
+      0,
+      0.425,
+      -1.4902
+    ]
+  }
+}
