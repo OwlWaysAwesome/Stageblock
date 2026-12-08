@@ -1,0 +1,28 @@
+{
+  "name": "stagecraft",
+  "version": "0.1.0",
+  "description": "Stagecraft CLI for CC0 3D asset fetching, deterministic glTF/GLB ingestion, and Stage Kit scaffolding",
+  "type": "module",
+  "main": "./dist/index.js",
+  "bin": {
+    "stagecraft": "./dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@gltf-transform/core": "^4.1.0",
+    "@gltf-transform/extensions": "^4.1.0",
+    "@gltf-transform/functions": "^4.1.0",
+    "meshoptimizer": "^0.22.0",
+    "sharp": "^0.35.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3"
+  }
+}

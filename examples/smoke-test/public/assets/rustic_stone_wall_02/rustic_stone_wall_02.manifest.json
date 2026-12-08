@@ -1,0 +1,16 @@
+{
+  "id": "rustic_stone_wall_02",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "rustic_stone_wall_02_diff.webp",
+    "normal": "rustic_stone_wall_02_nor_gl.webp",
+    "arm": "rustic_stone_wall_02_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 567738,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

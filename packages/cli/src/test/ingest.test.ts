@@ -1,0 +1,313 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { Document, getBounds } from '@gltf-transform/core';
+import { KHRMaterialsTransmission } from '@gltf-transform/extensions';
+import sharp from 'sharp';
+import {
+  countDocumentTriangles,
+  createConfiguredIO,
+  ingestAsset,
+} from '../ingest.js';
+import type { AssetManifest, IngestResult } from '../types.js';
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CLI_ENTRY = path.resolve(__dirname, '../index.js');
+
+/**
+ * Generates a synthetic high-poly indexed UV sphere (~20,480 triangles)
+ * displaced off-origin with a large uncompressed 2048x2048 PNG texture
+ * and extreme PBR materials (pure white, pure black, and transmissive glass).
+ */
+async function createSyntheticHighPolyGlb(outPath: string): Promise<{
+  triangles: number;
+}> {
+  const doc = new Document();
+  const buffer = doc.createBuffer('main');
+
+  const segU = 128;
+  const segV = 80; // 128 * 80 * 2 = 20,480 triangles
+  const radius = 2.0; // raw height = 4.0m
+  const offsetX = 5.5;
+  const offsetY = 3.2; // raw min.y = 1.2m
+  const offsetZ = -4.0;
+
+  const vertCount = (segU + 1) * (segV + 1);
+  const positions = new Float32Array(vertCount * 3);
+  const normals = new Float32Array(vertCount * 3);
+  const uvs = new Float32Array(vertCount * 2);
+
+  let vi = 0;
+  for (let v = 0; v <= segV; v++) {
+    const phi = (v / segV) * Math.PI;
+    const sinPhi = Math.sin(phi);
+    const cosPhi = Math.cos(phi);
+    for (let u = 0; u <= segU; u++) {
+      const theta = (u / segU) * Math.PI * 2;
+      const nx = sinPhi * Math.cos(theta);
+      const ny = cosPhi;
+      const nz = sinPhi * Math.sin(theta);
+
+      positions[vi * 3] = nx * radius + offsetX;
+      positions[vi * 3 + 1] = ny * radius + offsetY;
+      positions[vi * 3 + 2] = nz * radius + offsetZ;
+
+      normals[vi * 3] = nx;
+      normals[vi * 3 + 1] = ny;
+      normals[vi * 3 + 2] = nz;
+
+      uvs[vi * 2] = u / segU;
+      uvs[vi * 2 + 1] = v / segV;
+      vi++;
+    }
+  }
+
+  const indices = new Uint32Array(segU * segV * 6);
+  let ii = 0;
+  for (let v = 0; v < segV; v++) {
+    for (let u = 0; u < segU; u++) {
+      const a = v * (segU + 1) + u;
+      const b = a + segU + 1;
+      indices[ii++] = a;
+      indices[ii++] = b;
+      indices[ii++] = a + 1;
+      indices[ii++] = b;
+      indices[ii++] = b + 1;
+      indices[ii++] = a + 1;
+    }
+  }
+
+  // Create a 2048x2048 noisy PNG texture so compression is exercised meaningfully
+  const texSize = 2048;
+  const rawPixels = Buffer.allocUnsafe(texSize * texSize * 3);
+  for (let y = 0; y < texSize; y++) {
+    for (let x = 0; x < texSize; x++) {
+      const idx = (y * texSize + x) * 3;
+      rawPixels[idx] = (x * 7 + y * 3) & 255;
+      rawPixels[idx + 1] = (x * 5 + y * 11) & 255;
+      rawPixels[idx + 2] = ((x ^ y) * 13) & 255;
+    }
+  }
+  const pngBuf = await sharp(rawPixels, {
+    raw: { width: texSize, height: texSize, channels: 3 },
+  })
+    .png({ compressionLevel: 0 })
+    .toBuffer();
+
+  const texture = doc
+    .createTexture('albedo_2k')
+    .setMimeType('image/png')
+    .setImage(new Uint8Array(pngBuf));
+
+  // Opaque material with extreme blown-out albedo & near-zero roughness
+  const blownMat = doc
+    .createMaterial('blown_white')
+    .setBaseColorFactor([1.0, 1.0, 1.0, 1.0])
+    .setRoughnessFactor(0.01)
+    .setMetallicFactor(0.0)
+    .setBaseColorTexture(texture);
+
+  // Opaque material with pure black albedo
+  const darkMat = doc
+    .createMaterial('crushed_black')
+    .setBaseColorFactor([0.0, 0.0, 0.0, 1.0])
+    .setRoughnessFactor(0.02);
+
+  // Transmissive glass material that must preserve low roughness
+  const transExt = doc.createExtension(KHRMaterialsTransmission);
+  const glassMat = doc
+    .createMaterial('window_glass')
+    .setBaseColorFactor([0.95, 0.98, 1.0, 1.0])
+    .setRoughnessFactor(0.02)
+    .setExtension('KHR_materials_transmission', transExt.createTransmission().setTransmissionFactor(0.95));
+
+  const posAcc = doc.createAccessor('POS').setType('VEC3').setArray(positions).setBuffer(buffer);
+  const normAcc = doc.createAccessor('NORM').setType('VEC3').setArray(normals).setBuffer(buffer);
+  const uvAcc = doc.createAccessor('UV').setType('VEC2').setArray(uvs).setBuffer(buffer);
+  const idxAcc = doc.createAccessor('IDX').setType('SCALAR').setArray(indices).setBuffer(buffer);
+
+  const spherePrim = doc
+    .createPrimitive()
+    .setAttribute('POSITION', posAcc)
+    .setAttribute('NORMAL', normAcc)
+    .setAttribute('TEXCOORD_0', uvAcc)
+    .setIndices(idxAcc)
+    .setMaterial(blownMat);
+
+  // Tiny helper triangle inside the sphere bounds to keep darkMat & glassMat alive after prune()
+  const triPos1 = doc
+    .createAccessor('TPOS1')
+    .setType('VEC3')
+    .setArray(
+      new Float32Array([
+        offsetX - 0.1, offsetY, offsetZ,
+        offsetX + 0.1, offsetY, offsetZ,
+        offsetX, offsetY + 0.1, offsetZ,
+      ]),
+    )
+    .setBuffer(buffer);
+  const darkPrim = doc.createPrimitive().setAttribute('POSITION', triPos1).setMaterial(darkMat);
+
+  const triPos2 = doc
+    .createAccessor('TPOS2')
+    .setType('VEC3')
+    .setArray(
+      new Float32Array([
+        offsetX - 0.1, offsetY, offsetZ + 0.1,
+        offsetX + 0.1, offsetY, offsetZ + 0.1,
+        offsetX, offsetY + 0.1, offsetZ + 0.1,
+      ]),
+    )
+    .setBuffer(buffer);
+  const glassPrim = doc.createPrimitive().setAttribute('POSITION', triPos2).setMaterial(glassMat);
+
+  const mesh = doc
+    .createMesh('synthetic_sphere')
+    .addPrimitive(spherePrim)
+    .addPrimitive(darkPrim)
+    .addPrimitive(glassPrim);
+
+  const node = doc.createNode('sphere_node').setMesh(mesh);
+  const scene = doc.createScene('main').addChild(node);
+  doc.getRoot().setDefaultScene(scene);
+
+  const io = await createConfiguredIO();
+  await io.write(outPath, doc);
+
+  return { triangles: segU * segV * 2 + 2 };
+}
+
+describe('stagecraft ingest', () => {
+  it('normalizes height & min.y=0, decimates with Meshopt, compresses WebP textures, clamps PBR, and emits valid manifest', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stagecraft-ingest-'));
+    try {
+      const inputGlb = path.join(tmpDir, 'raw_sphere.glb');
+      const outDir = path.join(tmpDir, 'out');
+      const created = await createSyntheticHighPolyGlb(inputGlb);
+      assert.equal(created.triangles, 20482);
+
+      // Invoke via CLI binary with --json to verify end-to-end stdout contract
+      const { stdout } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'ingest',
+        inputGlb,
+        '--out',
+        outDir,
+        '--name',
+        'test_orb',
+        '--height',
+        '2.5',
+        '--max-tris',
+        '4000',
+        '--max-tex',
+        '512',
+        '--mood',
+        'gallery-matte',
+        '--json',
+      ]);
+
+      const result = JSON.parse(stdout) as IngestResult;
+      assert.equal(result.status, 'OK');
+      assert.equal(result.manifest.id, 'test_orb');
+      assert.equal(result.manifest.source, 'local');
+      assert.equal(result.manifest.type, 'model');
+      assert.equal(result.manifest.license, 'custom');
+      assert.equal(result.manifest.files.glb, 'test_orb.glb');
+
+      // Check manifest on disk matches stdout
+      const diskManifest = JSON.parse(
+        await fs.readFile(result.manifestPath, 'utf8'),
+      ) as AssetManifest;
+      assert.deepEqual(diskManifest, result.manifest);
+
+      // Check significant size & triangle reduction
+      assert.ok(
+        result.after.totalBytes < result.before.totalBytes * 0.25,
+        `Expected strong size reduction: ${result.before.totalBytes} -> ${result.after.totalBytes}`,
+      );
+      assert.ok(
+        result.after.triangles <= 4500 && result.after.triangles < result.before.triangles * 0.3,
+        `Expected decimation from ${result.before.triangles} toward <=4000, got ${result.after.triangles}`,
+      );
+
+      // Reload compressed .glb to verify geometry, extensions, textures, bounds, and PBR clamping
+      const io = await createConfiguredIO();
+      const loadedDoc = await io.read(result.outputPath);
+
+      const extNames = loadedDoc.getRoot().listExtensionsUsed().map((e) => e.extensionName);
+      assert.ok(
+        extNames.includes('EXT_meshopt_compression'),
+        `Expected EXT_meshopt_compression, got ${extNames.join(', ')}`,
+      );
+      assert.ok(
+        extNames.includes('EXT_texture_webp'),
+        `Expected EXT_texture_webp, got ${extNames.join(', ')}`,
+      );
+
+      const textures = loadedDoc.getRoot().listTextures();
+      assert.equal(textures.length, 1);
+      assert.equal(textures[0].getMimeType(), 'image/webp');
+      const imgBytes = textures[0].getImage();
+      assert.ok(imgBytes, 'Expected embedded WebP image buffer');
+      const imgMeta = await sharp(Buffer.from(imgBytes)).metadata();
+      assert.equal(imgMeta.format, 'webp');
+      assert.ok((imgMeta.width ?? 9999) <= 512 && (imgMeta.height ?? 9999) <= 512);
+
+      // Verify exact post-ingest bounds
+      const scene = loadedDoc.getRoot().getDefaultScene()!;
+      const bbox = getBounds(scene);
+      assert.ok(Math.abs(bbox.min[1]) < 1e-3, `Expected min.y === 0, got ${bbox.min[1]}`);
+      const height = bbox.max[1] - bbox.min[1];
+      assert.ok(Math.abs(height - 2.5) < 1e-2, `Expected height ~2.5m, got ${height}`);
+      const cx = (bbox.min[0] + bbox.max[0]) * 0.5;
+      const cz = (bbox.min[2] + bbox.max[2]) * 0.5;
+      assert.ok(Math.abs(cx) < 1e-2 && Math.abs(cz) < 1e-2, `Expected XZ centered at 0, got (${cx}, ${cz})`);
+
+      // Verify manifest bounds & anchors match
+      assert.ok(result.manifest.bounds);
+      assert.equal(result.manifest.bounds.min[1], 0);
+      assert.ok(Math.abs(result.manifest.bounds.size[1] - 2.5) < 1e-2);
+      assert.deepEqual(result.manifest.anchors?.bottomCenter, [0, 0, 0]);
+      assert.ok(Math.abs((result.manifest.anchors?.topCenter[1] ?? 0) - 2.5) < 1e-2);
+
+      // Verify PBR clamping
+      const mats = new Map(loadedDoc.getRoot().listMaterials().map((m) => [m.getName(), m]));
+      const white = mats.get('blown_white');
+      assert.ok(white);
+      const [wr, wg, wb] = white.getBaseColorFactor();
+      const whiteLum = 0.2126 * wr + 0.7152 * wg + 0.722 * wb; // check clamped <= 0.92
+      assert.ok(0.2126 * wr + 0.7152 * wg + 0.0722 * wb <= 0.9201, `White lum too high: ${whiteLum}`);
+      assert.ok(white.getRoughnessFactor() >= 0.249, `Expected gallery-matte roughness >= 0.25, got ${white.getRoughnessFactor()}`);
+
+      const black = mats.get('crushed_black');
+      assert.ok(black);
+      const [br, bg, bb] = black.getBaseColorFactor();
+      assert.ok(0.2126 * br + 0.7152 * bg + 0.0722 * bb >= 0.0399, 'Black lum should be lifted >= 0.04');
+      assert.ok(black.getRoughnessFactor() >= 0.249);
+
+      const glass = mats.get('window_glass');
+      assert.ok(glass);
+      assert.ok(glass.getRoughnessFactor() <= 0.03, `Expected transmissive glass roughness preserved, got ${glass.getRoughnessFactor()}`);
+
+      assert.equal(countDocumentTriangles(loadedDoc), result.after.triangles);
+
+      // Also exercise programmatic ingestAsset directly without --height
+      const directRes = await ingestAsset({
+        inputPath: inputGlb,
+        outDir: path.join(tmpDir, 'out2'),
+        maxTris: 6000,
+      });
+      assert.equal(directRes.manifest.bounds?.min[1], 0);
+      assert.ok(Math.abs((directRes.manifest.bounds?.size[1] ?? 0) - 4.0) < 0.05);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

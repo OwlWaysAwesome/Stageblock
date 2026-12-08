@@ -1,0 +1,225 @@
+#!/usr/bin/env node
+import { getBoolFlag, getNumberFlag, getStringFlag, parseArgv } from './args.js';
+import { ingestAsset } from './ingest.js';
+import { fetchAsset } from './polyhaven.js';
+import { addBlocks, initProject } from './scaffold.js';
+import {
+  ASSET_TYPES,
+  MOOD_PRESETS,
+  type AssetType,
+  type MoodPreset,
+} from './types.js';
+
+const VERSION = '0.1.0';
+
+const HELP_TEXT = `stagecraft v${VERSION} — CC0 3D asset pipeline & Stage Kit CLI
+
+Usage:
+  stagecraft fetch <query> [--type hdri|texture|model] [--res 1k|2k] [--out <dir>]
+                           [--max-tris <n>] [--height <m>] [--mood <preset>] [--json]
+  stagecraft ingest <input.glb|.gltf> [--out <dir>] [--name <id>] [--height <m>]
+                                      [--max-tris <n>] [--max-tex <px>] [--mood <preset>] [--json]
+  stagecraft init [--dir <path>] [--install-skill] [--registry <dir>] [--json]
+  stagecraft add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
+
+Mood presets:
+  golden-hour | overcast-mist | nocturnal-neon | gallery-matte
+`;
+
+function parseAssetType(raw?: string): AssetType {
+  if (!raw) return 'model';
+  const norm = raw.toLowerCase();
+  if ((ASSET_TYPES as readonly string[]).includes(norm)) {
+    return norm as AssetType;
+  }
+  throw new Error(`Invalid --type "${raw}". Expected one of: ${ASSET_TYPES.join(', ')}`);
+}
+
+function parseRes(raw?: string): '1k' | '2k' {
+  if (!raw) return '1k';
+  const norm = raw.toLowerCase();
+  if (norm === '1k' || norm === '2k') return norm;
+  throw new Error(`Invalid --res "${raw}". Expected 1k or 2k`);
+}
+
+function parseMood(raw?: string): MoodPreset | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase();
+  if ((MOOD_PRESETS as readonly string[]).includes(norm)) {
+    return norm as MoodPreset;
+  }
+  throw new Error(`Invalid --mood "${raw}". Expected one of: ${MOOD_PRESETS.join(', ')}`);
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function main(): Promise<void> {
+  const rawArgs = process.argv.slice(2);
+  const wantJson = rawArgs.includes('--json') || rawArgs.some((a) => a === '--json=true');
+
+  try {
+    const { positionals, flags } = parseArgv(rawArgs);
+    const json = getBoolFlag(flags, 'json');
+
+    if (getBoolFlag(flags, 'version') || getBoolFlag(flags, 'v')) {
+      if (json) {
+        console.log(JSON.stringify({ version: VERSION }));
+      } else {
+        console.log(VERSION);
+      }
+      return;
+    }
+
+    const command = positionals[0];
+    if (!command || getBoolFlag(flags, 'help') || getBoolFlag(flags, 'h')) {
+      console.log(HELP_TEXT);
+      return;
+    }
+
+    if (command === 'fetch') {
+      const query = positionals.slice(1).join(' ').trim();
+      if (!query) {
+        throw new Error('Missing <query>. Usage: stagecraft fetch <query> [--type hdri|texture|model]');
+      }
+      const type = parseAssetType(getStringFlag(flags, 'type'));
+      const res = parseRes(getStringFlag(flags, 'res'));
+      const outDir = getStringFlag(flags, 'out') ?? './assets';
+      const maxTris = getNumberFlag(flags, 'max-tris');
+      const height = getNumberFlag(flags, 'height');
+      const mood = parseMood(getStringFlag(flags, 'mood'));
+      const cacheDir = getStringFlag(flags, 'cache-dir');
+
+      const result = await fetchAsset({
+        query,
+        type,
+        res,
+        outDir,
+        maxTris,
+        height,
+        mood,
+        cacheDir,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      if (result.status === 'NO_MATCH') {
+        console.log(`NO_MATCH: No confident ${result.type} match on Poly Haven for "${result.query}".`);
+        if (result.topCandidates.length > 0) {
+          console.log('Closest candidates:');
+          for (const c of result.topCandidates) {
+            console.log(`  - ${c.id} (${c.name}) [score=${c.score}, matched=${c.matchedTokens.join(',')}]`);
+          }
+        }
+        return;
+      }
+
+      const m = result.manifest;
+      console.log(`Fetched ${m.type} "${m.id}" (CC0) -> ${result.outputDir}`);
+      console.log(`  Manifest: ${result.manifestPath}`);
+      console.log(`  Size:     ${formatBytes(m.metrics.totalBytes)}${result.rawBytes ? ` (from ${formatBytes(result.rawBytes)})` : ''}`);
+      if (m.metrics.triangles !== undefined) {
+        console.log(`  Tris:     ${m.metrics.triangles}${result.beforeTriangles ? ` (from ${result.beforeTriangles})` : ''}`);
+      }
+      if (m.bounds) {
+        console.log(`  Bounds:   [${m.bounds.size.join(', ')}] m (min.y=${m.bounds.min[1]})`);
+      }
+      return;
+    }
+
+    if (command === 'ingest') {
+      const inputPath = positionals[1];
+      if (!inputPath) {
+        throw new Error('Missing <input.glb|.gltf>. Usage: stagecraft ingest <input> [--out <dir>]');
+      }
+      const outDir = getStringFlag(flags, 'out') ?? './assets';
+      const name = getStringFlag(flags, 'name');
+      const height = getNumberFlag(flags, 'height');
+      const maxTris = getNumberFlag(flags, 'max-tris');
+      const maxTex = getNumberFlag(flags, 'max-tex');
+      const mood = parseMood(getStringFlag(flags, 'mood'));
+
+      const result = await ingestAsset({
+        inputPath,
+        outDir,
+        name,
+        height,
+        maxTris,
+        maxTex,
+        mood,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      console.log(`Ingested "${result.manifest.id}" -> ${result.outputPath}`);
+      console.log(`  Manifest: ${result.manifestPath}`);
+      console.log(`  Bytes:    ${formatBytes(result.before.totalBytes)} -> ${formatBytes(result.after.totalBytes)}`);
+      console.log(`  Tris:     ${result.before.triangles} -> ${result.after.triangles}`);
+      console.log(`  Textures: ${result.before.textures} -> ${result.after.textures}`);
+      if (result.manifest.bounds) {
+        console.log(`  Bounds:   [${result.manifest.bounds.size.join(', ')}] m (min.y=${result.manifest.bounds.min[1]})`);
+      }
+      return;
+    }
+
+    if (command === 'init') {
+      const dir = getStringFlag(flags, 'dir');
+      const installSkill = getBoolFlag(flags, 'install-skill');
+      const registryDir = getStringFlag(flags, 'registry');
+      const skillPath = getStringFlag(flags, 'skill');
+
+      const result = await initProject({ dir, installSkill, registryDir, skillPath });
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      console.log(`Initialized Stagecraft in ${result.projectDir}`);
+      console.log(`  Blocks dir: ${result.blocksDir}`);
+      console.log(`  Config:     ${result.configPath}`);
+      if (result.installedSkillPath) {
+        console.log(`  Skill:      ${result.installedSkillPath}`);
+      }
+      console.log(`  Available:  ${result.availableBlocks.join(', ') || '(none)'}`);
+      return;
+    }
+
+    if (command === 'add') {
+      const blocks = positionals.slice(1);
+      const dir = getStringFlag(flags, 'dir');
+      const all = getBoolFlag(flags, 'all');
+      const registryDir = getStringFlag(flags, 'registry');
+
+      const result = await addBlocks({ blocks, dir, all, registryDir });
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      console.log(`Added ${result.added.length} Stagecraft block(s) into ${result.blocksDir}:`);
+      for (const item of result.added) {
+        console.log(`  - ${item.name} -> ${item.destPath}`);
+      }
+      return;
+    }
+
+    throw new Error(`Unknown command "${command}". Run "stagecraft --help" for usage.`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (wantJson) {
+      console.log(JSON.stringify({ status: 'ERROR', error: message }, null, 2));
+    } else {
+      console.error(`Error: ${message}`);
+    }
+    process.exitCode = 1;
+  }
+}
+
+void main();

@@ -23,3 +23,9 @@
 ### Prompt 3 (`03-highland`)
 
 > Build an interactive 3D Three.js scene of a misty Scottish coastal highland at overcast dawn: sculpted rocky cliffs sloping down into a dark wind-rippled sea cove, an old weathered stone cairn and timber jetty jutting into the water, scattered mossy boulders and wind-bent coastal pines that follow the terrain slope without floating or clipping into the path, plus gentle rolling sea mist. Smooth orbit controls, 60 FPS.
+
+### Prompt 4 (`04-alley` — Unseen Holdout, `nocturnal-neon`)
+
+Run both Clean-Room Baseline and Stagecraft under the exact same Pass 0 + 2 polish passes rule.
+
+> Build an interactive 3D Three.js scene of a rain-slicked midnight lantern alleyway: wet cobbled stone steps descending between dark weathered timber storefronts with overhanging eaves, glowing warm paper lanterns swaying gently under the awnings, dark reflective rain puddles catching warm lantern light and subtle distant cyan-magenta neon glow, plus drifting midnight mist. Smooth orbit controls, 60 FPS.

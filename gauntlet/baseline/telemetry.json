@@ -1,0 +1,186 @@
+{
+  "auditMetadata": {
+    "auditedAt": "2026-12-08T10:52:00Z",
+    "harness": "Playwright + Google Chrome (ANGLE Metal Renderer: Apple M4)",
+    "viewport": {
+      "width": 1280,
+      "height": 720,
+      "devicePixelRatio": 1
+    },
+    "previewServer": "npx vite preview --port 4173 --strictPort (sequential, one scene at a time)",
+    "sampleFrames": 90,
+    "pinnedStarterDeps": {
+      "three": "0.174.0",
+      "@types/three": "0.174.0",
+      "typescript": "5.8.2",
+      "vite": "6.2.2"
+    },
+    "notes": [
+      "All 3 scenes emit 0 JS/WebGL/shader runtime errors. Each logged 1 standard browser 404 for /favicon.ico inherited from starter/index.html (which omits a favicon).",
+      "For 02-atrium, EffectComposer + OutputPass resets renderer.info.render on each pass, so raw post-frame info.render reads 1 call / 1 triangle. True full-frame per-rAF accounting (16 passes: Reflector + Main RenderPass + 13 UnrealBloomPass + OutputPass) is reported in drawCalls/triangles alongside rawInfo."
+    ]
+  },
+  "totals": {
+    "totalFileCount": 24,
+    "totalLoc": 8752,
+    "avgLocPerScene": 2917.33
+  },
+  "scenes": {
+    "01-pavilion": {
+      "loc": 2685,
+      "fileCount": 5,
+      "files": {
+        "src/environment.ts": 464,
+        "src/main.ts": 167,
+        "src/pavilion.ts": 1187,
+        "src/sunbeam.ts": 356,
+        "src/textures.ts": 511
+      },
+      "buildExitCode": 0,
+      "distRawBytes": 575305,
+      "distRawKB": 561.82,
+      "distGzipBytes": 149906,
+      "distGzipKB": 146.39,
+      "avgFps": 60.01,
+      "p5Fps": 59.52,
+      "avgFrameMs": 16.66,
+      "p95FrameMs": 16.8,
+      "drawCalls": 41,
+      "triangles": 204744,
+      "renderPassesPerFrame": 1,
+      "rawRendererInfo": {
+        "drawCalls": 41,
+        "triangles": 204744,
+        "points": 260,
+        "lines": 0
+      },
+      "geometries": 41,
+      "textures": 26,
+      "programs": 18,
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "consoleErrors": 0,
+      "pageErrors": 0,
+      "nonAppNetworkWarnings": [
+        "GET /favicon.ico 404 (inherited from starter/index.html)"
+      ],
+      "cleanRoomPass": true,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/01-pavilion_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/01-pavilion_inspect.png"
+      }
+    },
+    "02-atrium": {
+      "loc": 2397,
+      "fileCount": 8,
+      "files": {
+        "src/architecture.ts": 514,
+        "src/atmosphere.ts": 385,
+        "src/environment.ts": 122,
+        "src/lighting.ts": 261,
+        "src/main.ts": 263,
+        "src/monolith.ts": 204,
+        "src/textures.ts": 496,
+        "src/water.ts": 152
+      },
+      "buildExitCode": 0,
+      "distRawBytes": 588275,
+      "distRawKB": 574.49,
+      "distGzipBytes": 152007,
+      "distGzipKB": 148.44,
+      "avgFps": 60.0,
+      "p5Fps": 59.88,
+      "avgFrameMs": 16.67,
+      "p95FrameMs": 16.7,
+      "drawCalls": 126,
+      "triangles": 8468,
+      "mainPassDrawCalls": 70,
+      "mainPassTriangles": 4254,
+      "reflectorPassDrawCalls": 42,
+      "reflectorPassTriangles": 4200,
+      "postPassDrawCalls": 14,
+      "renderPassesPerFrame": 16,
+      "rawRendererInfo": {
+        "drawCalls": 1,
+        "triangles": 1,
+        "points": 0,
+        "lines": 0,
+        "note": "EffectComposer OutputPass resets renderer.info.render before frame end"
+      },
+      "geometries": 41,
+      "textures": 28,
+      "programs": 20,
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "consoleErrors": 0,
+      "pageErrors": 0,
+      "nonAppNetworkWarnings": [
+        "GET /favicon.ico 404 (inherited from starter/index.html)"
+      ],
+      "cleanRoomPass": true,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/02-atrium_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/02-atrium_inspect.png"
+      }
+    },
+    "03-highland": {
+      "loc": 3670,
+      "fileCount": 11,
+      "files": {
+        "src/cairn.ts": 263,
+        "src/foliage.ts": 667,
+        "src/jetty.ts": 534,
+        "src/main.ts": 137,
+        "src/mist.ts": 306,
+        "src/noise.ts": 156,
+        "src/rocks.ts": 336,
+        "src/sky.ts": 174,
+        "src/terrain.ts": 481,
+        "src/textures.ts": 382,
+        "src/water.ts": 234
+      },
+      "buildExitCode": 0,
+      "distRawBytes": 581870,
+      "distRawKB": 568.23,
+      "distGzipBytes": 152974,
+      "distGzipKB": 149.39,
+      "avgFps": 60.0,
+      "p5Fps": 59.88,
+      "avgFrameMs": 16.67,
+      "p95FrameMs": 16.7,
+      "drawCalls": 32,
+      "triangles": 407122,
+      "renderPassesPerFrame": 1,
+      "rawRendererInfo": {
+        "drawCalls": 32,
+        "triangles": 407122,
+        "points": 0,
+        "lines": 0
+      },
+      "geometries": 32,
+      "textures": 11,
+      "programs": 28,
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "consoleErrors": 0,
+      "pageErrors": 0,
+      "nonAppNetworkWarnings": [
+        "GET /favicon.ico 404 (inherited from starter/index.html)"
+      ],
+      "cleanRoomPass": true,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/03-highland_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/03-highland_inspect.png"
+      }
+    }
+  }
+}

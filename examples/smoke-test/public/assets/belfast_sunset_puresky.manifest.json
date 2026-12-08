@@ -1,0 +1,13 @@
+{
+  "id": "belfast_sunset_puresky",
+  "source": "polyhaven",
+  "type": "hdri",
+  "license": "CC0",
+  "files": {
+    "hdri": "belfast_sunset_puresky.hdr"
+  },
+  "metrics": {
+    "totalBytes": 1190247,
+    "resolution": "1k"
+  }
+}
