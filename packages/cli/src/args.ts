@@ -7,6 +7,7 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'all',
   'install-skill',
+  'largest-mesh',
   'help',
   'h',
   'version',

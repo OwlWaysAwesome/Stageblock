@@ -6,14 +6,18 @@ import { ingestAsset } from './ingest.js';
 import type {
   AssetManifest,
   AssetType,
+  FetchAlternative,
   FetchResult,
+  FetchTooLargeResult,
   MoodPreset,
   ScoredCandidate,
 } from './types.js';
 
 const POLYHAVEN_API = 'https://api.polyhaven.com';
-const USER_AGENT = 'Stagecraft-CLI/0.1';
+const USER_AGENT = 'Stagecraft-CLI/0.2';
 const CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_DOWNLOAD_MB = 40;
+const DEFAULT_TIMEOUT_MS = 30000;
 
 export interface FetchOptions {
   query: string;
@@ -23,6 +27,10 @@ export interface FetchOptions {
   maxTris?: number;
   height?: number;
   mood?: MoodPreset;
+  maxDownloadMb?: number;
+  timeoutMs?: number;
+  nodeName?: string;
+  largestMesh?: boolean;
   cacheDir?: string;
 }
 
@@ -160,10 +168,103 @@ function fuzzyMatchSet(qs: string, set: Set<string>): boolean {
   return false;
 }
 
+export const SYNONYM_GROUPS: Record<string, readonly string[]> = {
+  travertine: ['marble', 'limestone', 'sandstone', 'stone'],
+  marble: ['travertine', 'limestone', 'sandstone', 'stone'],
+  limestone: ['travertine', 'marble', 'sandstone', 'stone'],
+  sandstone: ['travertine', 'limestone', 'marble', 'stone'],
+  brass: ['bronze', 'copper', 'metal', 'gold'],
+  bronze: ['brass', 'copper', 'metal', 'gold'],
+  copper: ['brass', 'bronze', 'metal', 'gold'],
+  granite: ['rock', 'basalt', 'stone'],
+  basalt: ['granite', 'rock', 'stone'],
+  timber: ['wood', 'planks', 'bark'],
+  planks: ['timber', 'wood', 'bark'],
+  plank: ['timber', 'wood', 'bark'],
+  asphalt: ['road', 'tarmac', 'concrete'],
+  tarmac: ['asphalt', 'road', 'concrete'],
+  foliage: ['fern', 'grass', 'shrub', 'bush', 'pine'],
+  shrub: ['foliage', 'bush', 'fern', 'grass', 'pine'],
+  bush: ['foliage', 'shrub', 'fern', 'grass', 'pine'],
+  mossy: ['moss', 'lichen', 'rock'],
+  moss: ['mossy', 'lichen', 'rock'],
+  lichen: ['moss', 'mossy', 'rock'],
+  plaster: ['stucco', 'wall', 'concrete'],
+  stucco: ['plaster', 'wall', 'concrete'],
+};
+
+function getSynonymsForToken(qt: string, qs: string): readonly string[] {
+  return SYNONYM_GROUPS[qt] ?? SYNONYM_GROUPS[qs] ?? [];
+}
+
+function padCandidatesFromCatalog(
+  catalog: PolyHavenCatalog,
+  existing: ScoredCandidate[],
+  limit = 5,
+  excludeId?: string,
+  seedCategories?: string[],
+): ScoredCandidate[] {
+  const result: ScoredCandidate[] = [];
+  const seen = new Set<string>();
+  if (excludeId) seen.add(excludeId);
+
+  for (const item of existing) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    result.push(item);
+    if (result.length >= limit) return result;
+  }
+
+  const preferredCats = new Set<string>(
+    (seedCategories ?? []).map((c) => c.toLowerCase()),
+  );
+  for (const item of existing) {
+    for (const c of item.categories) {
+      preferredCats.add(c.toLowerCase());
+    }
+  }
+
+  const remaining = Object.entries(catalog)
+    .filter(([id]) => !seen.has(id))
+    .map(([id, entry]) => {
+      const cats = entry.categories ?? [];
+      const sharesCategory =
+        preferredCats.size > 0 && cats.some((c) => preferredCats.has(c.toLowerCase()));
+      return {
+        id,
+        entry,
+        sharesCategory,
+        downloads: entry.download_count ?? 0,
+      };
+    });
+
+  remaining.sort((a, b) => {
+    if (a.sharesCategory !== b.sharesCategory) {
+      return a.sharesCategory ? -1 : 1;
+    }
+    return b.downloads - a.downloads;
+  });
+
+  for (const item of remaining) {
+    if (result.length >= limit) break;
+    result.push({
+      id: item.id,
+      name: item.entry.name ?? item.id,
+      score: 0,
+      matchedTokens: [],
+      categories: item.entry.categories ?? [],
+      tags: item.entry.tags ?? [],
+    });
+  }
+
+  return result;
+}
+
 export interface RankEvaluation {
   matched: boolean;
   best?: ScoredCandidate;
   topCandidates: ScoredCandidate[];
+  allScored?: ScoredCandidate[];
 }
 
 export function rankCatalog(
@@ -179,7 +280,10 @@ export function rankCatalog(
   const queryTokens = tokenize(query, true);
 
   if (queryTokens.length === 0) {
-    return { matched: false, topCandidates: [] };
+    return {
+      matched: false,
+      topCandidates: padCandidatesFromCatalog(catalog, [], 5),
+    };
   }
 
   // Exact ID fast-path
@@ -250,6 +354,28 @@ export function rankCatalog(
       } else if (fuzzyMatchSet(qs, tagTokens)) {
         tokScore = 3;
         isStrong = true;
+      } else {
+        const synonyms = getSynonymsForToken(qt, qs);
+        for (let sIdx = 0; sIdx < synonyms.length; sIdx++) {
+          const syn = synonyms[sIdx];
+          const synStem = stemToken(syn);
+          let synScore = 0;
+          if (
+            idTokens.has(syn) ||
+            idTokens.has(synStem) ||
+            nameTokens.has(syn) ||
+            nameTokens.has(synStem)
+          ) {
+            synScore = Math.max(4.0, 5.5 - sIdx * 0.25);
+          } else if (tagTokens.has(syn) || tagTokens.has(synStem)) {
+            synScore = Math.max(3.5, 4.5 - sIdx * 0.2);
+          } else if (catTokens.has(syn) || catTokens.has(synStem)) {
+            synScore = Math.max(2.5, 3.5 - sIdx * 0.15);
+          }
+          if (synScore > tokScore) {
+            tokScore = synScore;
+          }
+        }
       }
 
       if (tokScore > 0) {
@@ -287,7 +413,7 @@ export function rankCatalog(
   }
 
   scored.sort((a, b) => b.score - a.score);
-  const topCandidates: ScoredCandidate[] = scored.slice(0, 5).map((s) => ({
+  const allScored: ScoredCandidate[] = scored.map((s) => ({
     id: s.id,
     name: s.name,
     score: s.score,
@@ -295,14 +421,19 @@ export function rankCatalog(
     categories: s.categories,
     tags: s.tags,
   }));
+  const topCandidates: ScoredCandidate[] = allScored.slice(0, 5);
 
   const top = scored[0];
   if (!top) {
-    return { matched: false, topCandidates: [] };
+    return {
+      matched: false,
+      topCandidates: padCandidatesFromCatalog(catalog, [], 5),
+      allScored,
+    };
   }
 
   if (top.exactName) {
-    return { matched: true, best: topCandidates[0], topCandidates };
+    return { matched: true, best: topCandidates[0], topCandidates, allScored };
   }
 
   if (type === 'model') {
@@ -321,16 +452,24 @@ export function rankCatalog(
         top.rawScore >= 14;
     }
     if (!confident) {
-      return { matched: false, topCandidates };
+      return {
+        matched: false,
+        topCandidates: padCandidatesFromCatalog(catalog, topCandidates, 5),
+        allScored,
+      };
     }
   } else {
     // For HDRIs and textures, still require at least one real match
     if (top.rawScore < 4) {
-      return { matched: false, topCandidates };
+      return {
+        matched: false,
+        topCandidates: padCandidatesFromCatalog(catalog, topCandidates, 5),
+        allScored,
+      };
     }
   }
 
-  return { matched: true, best: topCandidates[0], topCandidates };
+  return { matched: true, best: topCandidates[0], topCandidates, allScored };
 }
 
 async function resolveCacheDir(override?: string): Promise<string> {
@@ -360,9 +499,10 @@ async function readCachedJson<T>(filePath: string, ttlMs: number): Promise<T | n
   }
 }
 
-async function fetchJson<T>(url: string): Promise<T> {
+async function fetchJson<T>(url: string, timeoutMs: number): Promise<T> {
   const res = await fetch(url, {
     headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
     throw new Error(`Poly Haven API error (${res.status}) for ${url}`);
@@ -370,7 +510,11 @@ async function fetchJson<T>(url: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-async function downloadToCache(url: string, cacheFilePath: string): Promise<string> {
+async function downloadToCache(
+  url: string,
+  cacheFilePath: string,
+  timeoutMs: number,
+): Promise<string> {
   try {
     const stat = await fs.stat(cacheFilePath);
     if (stat.size > 0) return cacheFilePath;
@@ -381,6 +525,7 @@ async function downloadToCache(url: string, cacheFilePath: string): Promise<stri
   await fs.mkdir(path.dirname(cacheFilePath), { recursive: true });
   const res = await fetch(url, {
     headers: { 'User-Agent': USER_AGENT },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
     throw new Error(`Failed to download ${url} (${res.status})`);
@@ -390,6 +535,87 @@ async function downloadToCache(url: string, cacheFilePath: string): Promise<stri
   await fs.writeFile(tmpPath, Buffer.from(arrBuf));
   await fs.rename(tmpPath, cacheFilePath);
   return cacheFilePath;
+}
+
+function logProgress(msg: string): void {
+  process.stderr.write(`[stagecraft] ${msg}\n`);
+}
+
+function sumFileRefBytes(ref: PolyHavenFileRef): number {
+  const includeBytes = Object.values(ref.include ?? {}).reduce(
+    (sum, inc) => sum + (inc.size ?? 0),
+    0,
+  );
+  return (ref.size ?? 0) + includeBytes;
+}
+
+function buildTooLargeAlternatives(
+  catalog: PolyHavenCatalog,
+  ranking: RankEvaluation,
+  excludeId: string,
+  type: AssetType,
+): FetchAlternative[] {
+  let pool = (ranking.allScored ?? ranking.topCandidates).filter((c) => c.id !== excludeId);
+  const excludedEntry = catalog[excludeId];
+
+  // If matched via exact-ID fast-path, derive ranked alternatives from the asset's name/tags/categories
+  if (pool.length < 5 && excludedEntry) {
+    const syntheticQuery = [
+      excludedEntry.name ?? '',
+      ...(excludedEntry.tags ?? []).slice(0, 4),
+      ...(excludedEntry.categories ?? []).slice(0, 2),
+    ]
+      .join(' ')
+      .trim();
+    if (syntheticQuery.length > 0) {
+      const reducedCatalog: PolyHavenCatalog = {};
+      for (const [cid, entry] of Object.entries(catalog)) {
+        if (cid !== excludeId) reducedCatalog[cid] = entry;
+      }
+      const altRank = rankCatalog(reducedCatalog, syntheticQuery, type);
+      const merged = [...pool, ...(altRank.allScored ?? altRank.topCandidates)];
+      pool = merged;
+    }
+  }
+
+  const padded = padCandidatesFromCatalog(
+    catalog,
+    pool,
+    5,
+    excludeId,
+    excludedEntry?.categories,
+  );
+
+  return padded.slice(0, 5).map((c) => ({
+    id: c.id,
+    name: c.name,
+    score: c.score,
+    categories: c.categories,
+  }));
+}
+
+function makeTooLargeResult(
+  options: FetchOptions,
+  id: string,
+  totalBytes: number,
+  maxDownloadMb: number,
+  catalog: PolyHavenCatalog,
+  ranking: RankEvaluation,
+): FetchTooLargeResult {
+  const totalMB = Math.round((totalBytes / (1024 * 1024)) * 100) / 100;
+  const alternatives = buildTooLargeAlternatives(catalog, ranking, id, options.type);
+  const message = `Asset "${id}" requires ${totalMB} MB, exceeding --max-download-mb ${maxDownloadMb}. Pick a smaller alternative or raise --max-download-mb.`;
+  logProgress(`aborted "${id}": ${totalMB} MB > ${maxDownloadMb} MB cap`);
+  return {
+    status: 'TOO_LARGE',
+    query: options.query,
+    type: options.type,
+    id,
+    totalMB,
+    maxDownloadMb,
+    alternatives,
+    message,
+  };
 }
 
 function apiTypeParam(type: AssetType): 'hdris' | 'textures' | 'models' {
@@ -403,23 +629,35 @@ function apiTypeParam(type: AssetType): 'hdris' | 'textures' | 'models' {
   }
 }
 
-async function getCatalog(type: AssetType, cacheDir: string): Promise<PolyHavenCatalog> {
+async function getCatalog(
+  type: AssetType,
+  cacheDir: string,
+  timeoutMs: number,
+): Promise<PolyHavenCatalog> {
   const t = apiTypeParam(type);
   const cacheFile = path.join(cacheDir, `catalog-${t}.json`);
   const cached = await readCachedJson<PolyHavenCatalog>(cacheFile, CATALOG_TTL_MS);
   if (cached) return cached;
 
-  const data = await fetchJson<PolyHavenCatalog>(`${POLYHAVEN_API}/assets?t=${t}`);
+  logProgress(`fetching Poly Haven ${t} catalog...`);
+  const data = await fetchJson<PolyHavenCatalog>(`${POLYHAVEN_API}/assets?t=${t}`, timeoutMs);
   await fs.writeFile(cacheFile, JSON.stringify(data), 'utf8');
   return data;
 }
 
-async function getAssetFiles(id: string, cacheDir: string): Promise<PolyHavenFilesResponse> {
+async function getAssetFiles(
+  id: string,
+  cacheDir: string,
+  timeoutMs: number,
+): Promise<PolyHavenFilesResponse> {
   const cacheFile = path.join(cacheDir, `files-${id}.json`);
   const cached = await readCachedJson<PolyHavenFilesResponse>(cacheFile, CATALOG_TTL_MS);
   if (cached) return cached;
 
-  const data = await fetchJson<PolyHavenFilesResponse>(`${POLYHAVEN_API}/files/${id}`);
+  const data = await fetchJson<PolyHavenFilesResponse>(
+    `${POLYHAVEN_API}/files/${id}`,
+    timeoutMs,
+  );
   await fs.writeFile(cacheFile, JSON.stringify(data), 'utf8');
   return data;
 }
@@ -543,8 +781,11 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
   const res = options.res ?? '1k';
   const outDir = path.resolve(options.outDir);
   const cacheDir = await resolveCacheDir(options.cacheDir);
+  const maxDownloadMb = options.maxDownloadMb ?? DEFAULT_MAX_DOWNLOAD_MB;
+  const maxDownloadBytes = maxDownloadMb * 1024 * 1024;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-  const catalog = await getCatalog(options.type, cacheDir);
+  const catalog = await getCatalog(options.type, cacheDir, timeoutMs);
   const ranking = rankCatalog(catalog, options.query, options.type);
 
   if (!ranking.matched || !ranking.best) {
@@ -557,7 +798,7 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
   }
 
   const id = ranking.best.id;
-  const files = await getAssetFiles(id, cacheDir);
+  const files = await getAssetFiles(id, cacheDir, timeoutMs);
 
   if (options.type === 'hdri') {
     const pickedRes = pickResolution(files.hdri, res);
@@ -569,9 +810,18 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
       throw new Error(`No .hdr or .exr format found for HDRI "${id}" at ${pickedRes.res}`);
     }
     const ref = pickedRes.value[fmt];
+    const plannedBytes = sumFileRefBytes(ref);
+    if (plannedBytes > maxDownloadBytes) {
+      return makeTooLargeResult(options, id, plannedBytes, maxDownloadMb, catalog, ranking);
+    }
+
+    logProgress(
+      `downloading hdri "${id}" (${(plannedBytes / (1024 * 1024)).toFixed(2)} MB)...`,
+    );
     const cachedFile = await downloadToCache(
       ref.url,
       path.join(cacheDir, 'downloads', id, `${id}_${pickedRes.res}.${fmt}`),
+      timeoutMs,
     );
 
     await fs.mkdir(outDir, { recursive: true });
@@ -608,17 +858,38 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
   }
 
   if (options.type === 'texture') {
-    const texOutDir = path.join(outDir, id);
-    await fs.mkdir(texOutDir, { recursive: true });
     const maxPx = resToMaxPx(res);
 
     const diffMap = findMapByKeys(files, ['Diffuse', 'diff', 'col', 'albedo'], res);
     const norMap = findMapByKeys(files, ['nor_gl', 'Nor_GL', 'Normal'], res);
     const armMap = findMapByKeys(files, ['arm', 'ARM'], res);
+    const aoMap = !armMap ? findMapByKeys(files, ['AO', 'ao'], res) : null;
+    const roughMap = !armMap ? findMapByKeys(files, ['Rough', 'rough', 'roughness'], res) : null;
+    const metalMap = !armMap ? findMapByKeys(files, ['Metal', 'metal', 'metalness'], res) : null;
 
     if (!diffMap && !norMap && !armMap) {
       throw new Error(`No PBR texture maps found for Poly Haven asset "${id}"`);
     }
+
+    const plannedBytes =
+      (diffMap ? sumFileRefBytes(diffMap.ref) : 0) +
+      (norMap ? sumFileRefBytes(norMap.ref) : 0) +
+      (armMap
+        ? sumFileRefBytes(armMap.ref)
+        : (aoMap ? sumFileRefBytes(aoMap.ref) : 0) +
+          (roughMap ? sumFileRefBytes(roughMap.ref) : 0) +
+          (metalMap ? sumFileRefBytes(metalMap.ref) : 0));
+
+    if (plannedBytes > maxDownloadBytes) {
+      return makeTooLargeResult(options, id, plannedBytes, maxDownloadMb, catalog, ranking);
+    }
+
+    logProgress(
+      `downloading texture "${id}" (${(plannedBytes / (1024 * 1024)).toFixed(2)} MB)...`,
+    );
+
+    const texOutDir = path.join(outDir, id);
+    await fs.mkdir(texOutDir, { recursive: true });
 
     const actualRes = diffMap?.res ?? norMap?.res ?? armMap?.res ?? res;
     let totalBytes = 0;
@@ -630,6 +901,7 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
       const cached = await downloadToCache(
         diffMap.ref.url,
         path.join(cacheDir, 'downloads', id, `${id}_diff_${diffMap.res}.${diffMap.ext}`),
+        timeoutMs,
       );
       rawBytes += diffMap.ref.size ?? 0;
       const filename = `${id}_diff.webp`;
@@ -642,6 +914,7 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
       const cached = await downloadToCache(
         norMap.ref.url,
         path.join(cacheDir, 'downloads', id, `${id}_nor_gl_${norMap.res}.${norMap.ext}`),
+        timeoutMs,
       );
       rawBytes += norMap.ref.size ?? 0;
       const filename = `${id}_nor_gl.webp`;
@@ -654,60 +927,59 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
       const cached = await downloadToCache(
         armMap.ref.url,
         path.join(cacheDir, 'downloads', id, `${id}_arm_${armMap.res}.${armMap.ext}`),
+        timeoutMs,
       );
       rawBytes += armMap.ref.size ?? 0;
       const filename = `${id}_arm.webp`;
       totalBytes += await convertToWebp(cached, path.join(texOutDir, filename), maxPx);
       manifestFiles.arm = filename;
       textureCount++;
-    } else {
-      const aoMap = findMapByKeys(files, ['AO', 'ao'], res);
-      const roughMap = findMapByKeys(files, ['Rough', 'rough', 'roughness'], res);
-      const metalMap = findMapByKeys(files, ['Metal', 'metal', 'metalness'], res);
-      if (aoMap || roughMap || metalMap) {
-        const aoPath = aoMap
-          ? await downloadToCache(
-              aoMap.ref.url,
-              path.join(cacheDir, 'downloads', id, `${id}_ao_${aoMap.res}.${aoMap.ext}`),
-            )
-          : null;
-        const roughPath = roughMap
-          ? await downloadToCache(
-              roughMap.ref.url,
-              path.join(
-                cacheDir,
-                'downloads',
-                id,
-                `${id}_rough_${roughMap.res}.${roughMap.ext}`,
-              ),
-            )
-          : null;
-        const metalPath = metalMap
-          ? await downloadToCache(
-              metalMap.ref.url,
-              path.join(
-                cacheDir,
-                'downloads',
-                id,
-                `${id}_metal_${metalMap.res}.${metalMap.ext}`,
-              ),
-            )
-          : null;
-        rawBytes +=
-          (aoMap?.ref.size ?? 0) +
-          (roughMap?.ref.size ?? 0) +
-          (metalMap?.ref.size ?? 0);
-        const filename = `${id}_arm.webp`;
-        totalBytes += await packArmToWebp(
-          aoPath,
-          roughPath,
-          metalPath,
-          path.join(texOutDir, filename),
-          maxPx,
-        );
-        manifestFiles.arm = filename;
-        textureCount++;
-      }
+    } else if (aoMap || roughMap || metalMap) {
+      const aoPath = aoMap
+        ? await downloadToCache(
+            aoMap.ref.url,
+            path.join(cacheDir, 'downloads', id, `${id}_ao_${aoMap.res}.${aoMap.ext}`),
+            timeoutMs,
+          )
+        : null;
+      const roughPath = roughMap
+        ? await downloadToCache(
+            roughMap.ref.url,
+            path.join(
+              cacheDir,
+              'downloads',
+              id,
+              `${id}_rough_${roughMap.res}.${roughMap.ext}`,
+            ),
+            timeoutMs,
+          )
+        : null;
+      const metalPath = metalMap
+        ? await downloadToCache(
+            metalMap.ref.url,
+            path.join(
+              cacheDir,
+              'downloads',
+              id,
+              `${id}_metal_${metalMap.res}.${metalMap.ext}`,
+            ),
+            timeoutMs,
+          )
+        : null;
+      rawBytes +=
+        (aoMap?.ref.size ?? 0) +
+        (roughMap?.ref.size ?? 0) +
+        (metalMap?.ref.size ?? 0);
+      const filename = `${id}_arm.webp`;
+      totalBytes += await packArmToWebp(
+        aoPath,
+        roughPath,
+        metalPath,
+        path.join(texOutDir, filename),
+        maxPx,
+      );
+      manifestFiles.arm = filename;
+      textureCount++;
     }
 
     const manifest: AssetManifest = {
@@ -736,27 +1008,35 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
     };
   }
 
-  // Model: download gltf[res].gltf + all include files into cache, then run ingest pipeline
+  // Model: check exact byte size BEFORE downloading gltf[res].gltf + include files
   const pickedRes = pickResolution(files.gltf, res);
   if (!pickedRes || !pickedRes.value.gltf) {
     throw new Error(`No glTF model files found for Poly Haven asset "${id}"`);
   }
 
   const gltfRef = pickedRes.value.gltf;
+  const plannedBytes = sumFileRefBytes(gltfRef);
+  if (plannedBytes > maxDownloadBytes) {
+    return makeTooLargeResult(options, id, plannedBytes, maxDownloadMb, catalog, ranking);
+  }
+
+  const includeEntries = Object.entries(gltfRef.include ?? {});
+  logProgress(
+    `downloading model "${id}" (${(plannedBytes / (1024 * 1024)).toFixed(2)} MB, ${includeEntries.length + 1} files)...`,
+  );
+
   const modelCacheDir = path.join(cacheDir, 'downloads', id, pickedRes.res);
   const gltfBasename = path.basename(new URL(gltfRef.url).pathname) || `${id}.gltf`;
   const cachedGltfPath = await downloadToCache(
     gltfRef.url,
     path.join(modelCacheDir, gltfBasename),
+    timeoutMs,
   );
 
-  let rawBytes = gltfRef.size ?? 0;
-  const includeEntries = Object.entries(gltfRef.include ?? {});
   await Promise.all(
     includeEntries.map(async ([relPath, incRef]) => {
-      rawBytes += incRef.size ?? 0;
       const safeRel = relPath.replace(/^\/+/, '');
-      await downloadToCache(incRef.url, path.join(modelCacheDir, safeRel));
+      await downloadToCache(incRef.url, path.join(modelCacheDir, safeRel), timeoutMs);
     }),
   );
 
@@ -768,6 +1048,8 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
     maxTris: options.maxTris ?? 8000,
     maxTex: resToMaxPx(pickedRes.res),
     mood: options.mood,
+    nodeName: options.nodeName,
+    largestMesh: options.largestMesh,
     source: 'polyhaven',
     license: 'CC0',
     resolution: pickedRes.res,
@@ -780,7 +1062,8 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
     manifestPath: ingestRes.manifestPath,
     outputDir: outDir,
     manifest: ingestRes.manifest,
-    rawBytes: rawBytes > 0 ? rawBytes : ingestRes.before.totalBytes,
+    rawBytes: plannedBytes > 0 ? plannedBytes : ingestRes.before.totalBytes,
     beforeTriangles: ingestRes.before.triangles,
+    ...(ingestRes.warnings ? { warnings: ingestRes.warnings } : {}),
   };
 }

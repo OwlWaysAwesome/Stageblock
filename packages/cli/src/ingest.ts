@@ -3,6 +3,8 @@ import path from 'node:path';
 import {
   Document,
   Logger,
+  Mesh,
+  Node,
   NodeIO,
   Primitive,
   Scene,
@@ -38,6 +40,8 @@ export interface IngestOptions {
   maxTris?: number;
   maxTex?: number;
   mood?: MoodPreset;
+  nodeName?: string;
+  largestMesh?: boolean;
   source?: AssetSource;
   license?: AssetLicense;
   resolution?: string;
@@ -117,38 +121,222 @@ function roundVec3(v: [number, number, number]): [number, number, number] {
   return [roundMetric(v[0]), roundMetric(v[1]), roundMetric(v[2])];
 }
 
+function countMeshTriangles(mesh: Mesh | null): number {
+  if (!mesh) return 0;
+  let total = 0;
+  for (const prim of mesh.listPrimitives()) {
+    const mode = prim.getMode();
+    const indices = prim.getIndices();
+    const pos = prim.getAttribute('POSITION');
+    const count = indices ? indices.getCount() : pos ? pos.getCount() : 0;
+    if (mode === Primitive.Mode.TRIANGLES) {
+      total += Math.floor(count / 3);
+    } else if (
+      mode === Primitive.Mode.TRIANGLE_STRIP ||
+      mode === Primitive.Mode.TRIANGLE_FAN
+    ) {
+      total += Math.max(0, count - 2);
+    }
+  }
+  return total;
+}
+
 export function countDocumentTriangles(doc: Document): number {
   const scene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
   let total = 0;
 
-  const countMesh = (mesh: ReturnType<ReturnType<Scene['listChildren']>[number]['getMesh']>) => {
-    if (!mesh) return;
-    for (const prim of mesh.listPrimitives()) {
-      const mode = prim.getMode();
-      const indices = prim.getIndices();
-      const pos = prim.getAttribute('POSITION');
-      const count = indices ? indices.getCount() : pos ? pos.getCount() : 0;
-      if (mode === Primitive.Mode.TRIANGLES) {
-        total += Math.floor(count / 3);
-      } else if (
-        mode === Primitive.Mode.TRIANGLE_STRIP ||
-        mode === Primitive.Mode.TRIANGLE_FAN
-      ) {
-        total += Math.max(0, count - 2);
-      }
-    }
-  };
-
   if (scene) {
     scene.traverse((node) => {
-      countMesh(node.getMesh());
+      total += countMeshTriangles(node.getMesh());
     });
   } else {
     for (const mesh of doc.getRoot().listMeshes()) {
-      countMesh(mesh);
+      total += countMeshTriangles(mesh);
     }
   }
   return total;
+}
+
+function countMeshNodes(scene: Scene): number {
+  let count = 0;
+  scene.traverse((node) => {
+    const mesh = node.getMesh();
+    if (mesh && mesh.listPrimitives().length > 0) {
+      count++;
+    }
+  });
+  return count;
+}
+
+function computeNodeOwnMeshMetrics(node: Node): {
+  volume: number;
+  surfaceArea: number;
+  triangles: number;
+} {
+  const mesh = node.getMesh();
+  if (!mesh || mesh.listPrimitives().length === 0) {
+    return { volume: 0, surfaceArea: 0, triangles: 0 };
+  }
+
+  const m = node.getWorldMatrix();
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  const v: [number, number, number] = [0, 0, 0];
+
+  for (const prim of mesh.listPrimitives()) {
+    const pos = prim.getAttribute('POSITION');
+    if (!pos) continue;
+    const count = pos.getCount();
+    for (let i = 0; i < count; i++) {
+      pos.getElement(i, v);
+      const wx = m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12];
+      const wy = m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13];
+      const wz = m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14];
+      if (wx < minX) minX = wx;
+      if (wy < minY) minY = wy;
+      if (wz < minZ) minZ = wz;
+      if (wx > maxX) maxX = wx;
+      if (wy > maxY) maxY = wy;
+      if (wz > maxZ) maxZ = wz;
+    }
+  }
+
+  const triangles = countMeshTriangles(mesh);
+  if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+    return { volume: 0, surfaceArea: 0, triangles };
+  }
+
+  const dx = Math.max(0, maxX - minX);
+  const dy = Math.max(0, maxY - minY);
+  const dz = Math.max(0, maxZ - minZ);
+  return {
+    volume: dx * dy * dz,
+    surfaceArea: 2 * (dx * dy + dy * dz + dz * dx),
+    triangles,
+  };
+}
+
+function extractNodeSubtree(
+  doc: Document,
+  scene: Scene,
+  target: Node,
+  includeDescendants: boolean,
+): void {
+  // Dispose other scenes so prune() can reclaim discarded meshes/textures
+  for (const s of doc.getRoot().listScenes()) {
+    if (s !== scene) {
+      s.dispose();
+    }
+  }
+
+  const parentMap = new Map<Node, Node>();
+  const recordParents = (parent: Node) => {
+    for (const child of parent.listChildren()) {
+      parentMap.set(child, parent);
+      recordParents(child);
+    }
+  };
+  for (const rootChild of scene.listChildren()) {
+    recordParents(rootChild);
+  }
+
+  const keepNodes = new Set<Node>();
+  const strictAncestors = new Set<Node>();
+
+  keepNodes.add(target);
+  if (includeDescendants) {
+    target.traverse((n) => keepNodes.add(n));
+  }
+
+  let cur: Node | undefined = parentMap.get(target);
+  while (cur) {
+    keepNodes.add(cur);
+    strictAncestors.add(cur);
+    cur = parentMap.get(cur);
+  }
+
+  // Ancestors preserve world transform chain without leaking their own meshes
+  for (const anc of strictAncestors) {
+    anc.setMesh(null);
+  }
+
+  for (const rootChild of scene.listChildren()) {
+    if (!keepNodes.has(rootChild)) {
+      scene.removeChild(rootChild);
+    }
+  }
+  for (const kept of keepNodes) {
+    for (const child of kept.listChildren()) {
+      if (!keepNodes.has(child)) {
+        kept.removeChild(child);
+      }
+    }
+  }
+}
+
+function findNodeByName(scene: Scene, queryName: string): Node {
+  const nodes: Node[] = [];
+  scene.traverse((n) => nodes.push(n));
+
+  const exactNode = nodes.find((n) => n.getName() === queryName);
+  if (exactNode) return exactNode;
+
+  const exactMesh = nodes.find((n) => n.getMesh()?.getName() === queryName);
+  if (exactMesh) return exactMesh;
+
+  const lower = queryName.toLowerCase();
+  const ciNode = nodes.find((n) => n.getName().toLowerCase() === lower);
+  if (ciNode) return ciNode;
+
+  const ciMesh = nodes.find((n) => n.getMesh()?.getName().toLowerCase() === lower);
+  if (ciMesh) return ciMesh;
+
+  const available = Array.from(
+    new Set(
+      nodes
+        .flatMap((n) => [n.getName(), n.getMesh()?.getName() ?? ''])
+        .filter((s) => s.length > 0),
+    ),
+  );
+  throw new Error(
+    `Node "${queryName}" not found in glTF scene. Available nodes/meshes: ${available.join(', ') || '(unnamed)'}`,
+  );
+}
+
+function findLargestMeshNode(scene: Scene): Node | null {
+  const candidates: Array<{
+    node: Node;
+    volume: number;
+    surfaceArea: number;
+    triangles: number;
+  }> = [];
+
+  scene.traverse((node) => {
+    const mesh = node.getMesh();
+    if (!mesh || mesh.listPrimitives().length === 0) return;
+    const metrics = computeNodeOwnMeshMetrics(node);
+    candidates.push({ node, ...metrics });
+  });
+
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => {
+    const maxVol = Math.max(a.volume, b.volume);
+    if (maxVol > 1e-9 && Math.abs(a.volume - b.volume) > maxVol * 0.01) {
+      return b.volume - a.volume;
+    }
+    const maxArea = Math.max(a.surfaceArea, b.surfaceArea);
+    if (maxArea > 1e-9 && Math.abs(a.surfaceArea - b.surfaceArea) > maxArea * 0.01) {
+      return b.surfaceArea - a.surfaceArea;
+    }
+    return b.triangles - a.triangles;
+  });
+
+  return candidates[0].node;
 }
 
 function isTransmissiveMaterial(mat: Material): boolean {
@@ -356,9 +544,29 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
   const beforeTriangles = countDocumentTriangles(doc);
   const beforeTextures = doc.getRoot().listTextures().length;
 
+  // 0) Optional node/mesh extraction BEFORE decimation, texture compression & normalization
+  const activeScene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
+  let extracted = false;
+  if (activeScene && options.nodeName) {
+    const targetNode = findNodeByName(activeScene, options.nodeName);
+    extractNodeSubtree(doc, activeScene, targetNode, true);
+    extracted = true;
+  }
+  if (activeScene && options.largestMesh) {
+    const largest = findLargestMeshNode(activeScene);
+    if (largest) {
+      extractNodeSubtree(doc, activeScene, largest, false);
+      extracted = true;
+    }
+  }
+  if (extracted) {
+    await doc.transform(prune());
+  }
+
   // 1) Quantize + weld + decimate if triangles > maxTris with lockBorder: true and error: 0.01
-  if (beforeTriangles > maxTris && maxTris > 0) {
-    const ratio = Math.max(0.01, Math.min(1, maxTris / beforeTriangles));
+  const preSimplifyTriangles = countDocumentTriangles(doc);
+  if (preSimplifyTriangles > maxTris && maxTris > 0) {
+    const ratio = Math.max(0.01, Math.min(1, maxTris / preSimplifyTriangles));
     await doc.transform(
       quantize(),
       weld(),
@@ -407,6 +615,14 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
   const outStat = await fs.stat(outputPath);
   const afterTriangles = countDocumentTriangles(doc);
   const afterTextures = doc.getRoot().listTextures().length;
+  const meshNodeCount = scene ? countMeshNodes(scene) : doc.getRoot().listMeshes().length;
+
+  const warnings: string[] = [];
+  if (maxTris > 0 && afterTriangles > maxTris * 1.25) {
+    warnings.push(
+      `Simplified triangle count (${afterTriangles}) exceeded --max-tris ${maxTris} by >25% across ${meshNodeCount} mesh node(s). Consider using --largest-mesh to isolate the primary mesh or tighter scatter counts.`,
+    );
+  }
 
   const manifest: AssetManifest = {
     id,
@@ -423,6 +639,7 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
       ...(options.resolution ? { resolution: options.resolution } : {}),
     },
     ...(spatial ? { bounds: spatial.bounds, anchors: spatial.anchors } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 
   await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
@@ -443,5 +660,6 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
       triangles: afterTriangles,
       textures: afterTextures,
     },
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }

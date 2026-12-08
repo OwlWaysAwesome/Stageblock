@@ -27,7 +27,18 @@ export interface InitResult {
   registryDir: string;
   availableBlocks: string[];
   installedSkillPath?: string;
+  viteConfigPath?: string;
+  warnings?: string[];
 }
+
+const DEFAULT_VITE_CONFIG = `import { defineConfig } from 'vite';
+
+export default defineConfig({
+  resolve: {
+    dedupe: ['three'],
+  },
+});
+`;
 
 export interface AddOptions {
   blocks: string[];
@@ -149,11 +160,38 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
   }
 
   const config: StagecraftConfig = {
-    version: '0.1.0',
+    version: '0.2.0',
     blocksDir: 'src/stagecraft',
     installedBlocks: existingBlocks,
   };
   await fs.writeFile(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+
+  const warnings: string[] = [];
+  let viteConfigPath: string | undefined;
+  const viteTsPath = path.join(projectDir, 'vite.config.ts');
+  const viteJsPath = path.join(projectDir, 'vite.config.js');
+  const hasViteTs = await exists(viteTsPath);
+  const hasViteJs = await exists(viteJsPath);
+
+  if (!hasViteTs && !hasViteJs) {
+    await fs.writeFile(viteTsPath, DEFAULT_VITE_CONFIG, 'utf8');
+    viteConfigPath = viteTsPath;
+  } else {
+    const existingVitePath = hasViteTs ? viteTsPath : viteJsPath;
+    const existingViteName = path.basename(existingVitePath);
+    try {
+      const content = await fs.readFile(existingVitePath, 'utf8');
+      if (!/dedupe\s*:\s*\[[^\]]*['"]three['"]/s.test(content)) {
+        warnings.push(
+          `Existing ${existingViteName} does not configure resolve.dedupe for 'three'. Add resolve: { dedupe: ['three'] } to prevent duplicate Three.js instances.`,
+        );
+      }
+    } catch {
+      warnings.push(
+        `Could not inspect existing ${existingViteName}; ensure resolve: { dedupe: ['three'] } is configured.`,
+      );
+    }
+  }
 
   let installedSkillPath: string | undefined;
   if (options.installSkill) {
@@ -177,6 +215,8 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
     registryDir,
     availableBlocks: available.map((b) => b.name),
     ...(installedSkillPath ? { installedSkillPath } : {}),
+    ...(viteConfigPath ? { viteConfigPath } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
@@ -244,7 +284,7 @@ export async function addBlocks(options: AddOptions): Promise<AddResult> {
       );
       for (const item of added) merged.add(item.name);
       const updated: StagecraftConfig = {
-        version: parsed.version ?? '0.1.0',
+        version: parsed.version ?? '0.2.0',
         blocksDir: parsed.blocksDir ?? 'src/stagecraft',
         installedBlocks: Array.from(merged),
       };

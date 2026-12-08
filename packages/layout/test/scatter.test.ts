@@ -206,4 +206,171 @@ describe('scatter()', () => {
     assert.equal((out as THREE.InstancedMesh).isInstancedMesh, true);
     assert.ok((out as THREE.InstancedMesh).count > 0);
   });
+
+  it('filters submerged seabeds and high peaks via heightRange without exhausting narrow bands', () => {
+    // Sloped coastal terrain across x in [-20, 20]:
+    // y(x) = (x + 8) * 0.5 -> seabed y=-6 at x=-20, waterline y=0 at x=-8, peak y=+14 at x=+20.
+    // Only x in [-7, 1] (20% of total area) lies inside heightRange [0.5, 4.5].
+    const geo = new THREE.PlaneGeometry(40, 20, 40, 20).rotateX(-Math.PI / 2);
+    const posAttr = geo.attributes.position;
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      posAttr.setY(i, (x + 8) * 0.5);
+    }
+    geo.computeVertexNormals();
+    const coastalTerrain = new THREE.Mesh(
+      geo,
+      new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }),
+    );
+    coastalTerrain.name = 'coastal_terrain';
+    coastalTerrain.updateMatrixWorld(true);
+
+    // Template with bottom at y=0 so instance matrix Y equals exact ground elevation
+    const boxGeo = new THREE.BoxGeometry(0.4, 1, 0.4);
+    boxGeo.translate(0, 0.5, 0);
+    const template = new THREE.Mesh(boxGeo);
+
+    const inst = scatter(
+      template,
+      { minX: -19.5, maxX: 19.5, minZ: -9.5, maxZ: 9.5 },
+      {
+        count: 45,
+        minSpacing: 1.2,
+        seed: 'coastal-height-filter',
+        surface: coastalTerrain,
+        heightRange: [0.5, 4.5],
+      },
+    );
+
+    assert.ok(inst instanceof THREE.InstancedMesh);
+    assert.ok(
+      inst.count >= 25,
+      `expected narrow coastal band to populate reliably, got ${inst.count}`,
+    );
+
+    const pts = getInstancePositions(inst);
+    for (const p of pts) {
+      assert.ok(
+        p.y >= 0.5 - 1e-4,
+        `submerged point leaked below minY=0.5: y=${p.y} at x=${p.x}`,
+      );
+      assert.ok(
+        p.y <= 4.5 + 1e-4,
+        `peak point leaked above maxY=4.5: y=${p.y} at x=${p.x}`,
+      );
+    }
+
+    // Fallback baseY check when no surface is provided (inclusive boundaries)
+    const submergedBounds = new THREE.Box3(
+      new THREE.Vector3(-5, -2, -5),
+      new THREE.Vector3(5, 5, 5),
+    );
+    const rejected = scatter(template, submergedBounds, {
+      count: 10,
+      minSpacing: 1.0,
+      seed: 11,
+      heightRange: [0, 5],
+    });
+    assert.ok(rejected instanceof THREE.InstancedMesh);
+    assert.equal(rejected.count, 0, 'fallback baseY=-2 must be rejected by heightRange [0, 5]');
+
+    const inclusive = scatter(template, submergedBounds, {
+      count: 10,
+      minSpacing: 1.0,
+      seed: 11,
+      heightRange: [-2, 5],
+    });
+    assert.ok(inclusive instanceof THREE.InstancedMesh);
+    assert.ok(inclusive.count > 0, 'inclusive minY=-2 should accept fallback baseY=-2');
+  });
+
+  it('excludes sheer cliffs via maxSlopeDeg standalone and combined with slopeRange', () => {
+    const gentleRad = (20 * Math.PI) / 180;
+    const cliffRad = (65 * Math.PI) / 180;
+
+    // Zone 1: x in [-15, -5], 0 deg flat meadow
+    const flatZone = new THREE.Mesh(
+      new THREE.PlaneGeometry(10, 20).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }),
+    );
+    flatZone.position.set(-10, 0, 0);
+
+    // Zone 2: x in [-5, 5], 20 deg gentle hillside
+    const gentleZone = new THREE.Mesh(
+      new THREE.PlaneGeometry(10 / Math.cos(gentleRad), 20).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }),
+    );
+    gentleZone.rotation.z = gentleRad;
+    gentleZone.position.set(0, 2, 0);
+
+    // Zone 3: x in [5, 15], 65 deg sheer cliff face
+    const cliffZone = new THREE.Mesh(
+      new THREE.PlaneGeometry(10 / Math.cos(cliffRad), 20).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }),
+    );
+    cliffZone.rotation.z = cliffRad;
+    cliffZone.position.set(10, 12, 0);
+
+    const terrain = new THREE.Group();
+    terrain.name = 'cliff_coast';
+    terrain.add(flatZone, gentleZone, cliffZone);
+    terrain.updateMatrixWorld(true);
+
+    const template = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 1, 6));
+    const bounds = { minX: -14.5, maxX: 14.5, minZ: -9.5, maxZ: 9.5 };
+
+    // 1. Standalone maxSlopeDeg=25: allows flat (0 deg) and gentle (20 deg), rejects cliff (65 deg)
+    const standalone = scatter(template, bounds, {
+      count: 60,
+      minSpacing: 1.4,
+      seed: 'slope-standalone',
+      surface: terrain,
+      maxSlopeDeg: 25,
+    });
+    assert.ok(standalone instanceof THREE.InstancedMesh);
+    assert.ok(standalone.count >= 30, `expected instances on flat+gentle zones, got ${standalone.count}`);
+
+    const standalonePts = getInstancePositions(standalone);
+    let flatCount = 0;
+    let gentleCount = 0;
+    for (const p of standalonePts) {
+      assert.ok(p.x <= 5.01, `sheer cliff leaked at x=${p.x}`);
+      if (p.x < -5) flatCount++;
+      else gentleCount++;
+    }
+    assert.ok(flatCount > 0, 'expected instances on 0 deg flat meadow');
+    assert.ok(gentleCount > 0, 'expected instances on 20 deg gentle hillside');
+
+    // 2. Combined slopeRange=[10, 80] + maxSlopeDeg=30 -> effective [10, 30]
+    // Excludes flat (0 deg < 10) AND cliff (65 deg > 30); only gentle hillside (-5..5) survives
+    const combined = scatter(template, bounds, {
+      count: 40,
+      minSpacing: 1.4,
+      seed: 'slope-combined',
+      surface: terrain,
+      slopeRange: [10, 80],
+      maxSlopeDeg: 30,
+    });
+    assert.ok(combined instanceof THREE.InstancedMesh);
+    assert.ok(combined.count >= 20, `expected instances on gentle hillside only, got ${combined.count}`);
+
+    for (const p of getInstancePositions(combined)) {
+      assert.ok(
+        p.x >= -5.01 && p.x <= 5.01,
+        `point outside [10, 30] deg gentle zone leaked at x=${p.x}`,
+      );
+    }
+
+    // 3. Disjoint slopeRange=[30, 80] + maxSlopeDeg=20 -> effective [30, 20] yields 0 cleanly
+    const disjoint = scatter(template, bounds, {
+      count: 20,
+      minSpacing: 1.4,
+      seed: 'slope-disjoint',
+      surface: terrain,
+      slopeRange: [30, 80],
+      maxSlopeDeg: 20,
+    });
+    assert.ok(disjoint instanceof THREE.InstancedMesh);
+    assert.equal(disjoint.count, 0, 'disjoint slopeRange + maxSlopeDeg must return 0 instances');
+  });
 });

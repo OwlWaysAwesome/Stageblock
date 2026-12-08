@@ -10,15 +10,18 @@ import {
   type MoodPreset,
 } from './types.js';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 const HELP_TEXT = `stagecraft v${VERSION} — CC0 3D asset pipeline & Stage Kit CLI
 
 Usage:
   stagecraft fetch <query> [--type hdri|texture|model] [--res 1k|2k] [--out <dir>]
-                           [--max-tris <n>] [--height <m>] [--mood <preset>] [--json]
+                           [--max-tris <n>] [--height <m>] [--mood <preset>]
+                           [--max-download-mb <n>] [--timeout-ms <n>]
+                           [--node <name>] [--largest-mesh] [--json]
   stagecraft ingest <input.glb|.gltf> [--out <dir>] [--name <id>] [--height <m>]
-                                      [--max-tris <n>] [--max-tex <px>] [--mood <preset>] [--json]
+                                      [--max-tris <n>] [--max-tex <px>] [--mood <preset>]
+                                      [--node <name>] [--largest-mesh] [--json]
   stagecraft init [--dir <path>] [--install-skill] [--registry <dir>] [--json]
   stagecraft add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
 
@@ -91,6 +94,10 @@ async function main(): Promise<void> {
       const maxTris = getNumberFlag(flags, 'max-tris');
       const height = getNumberFlag(flags, 'height');
       const mood = parseMood(getStringFlag(flags, 'mood'));
+      const maxDownloadMb = getNumberFlag(flags, 'max-download-mb');
+      const timeoutMs = getNumberFlag(flags, 'timeout-ms');
+      const nodeName = getStringFlag(flags, 'node');
+      const largestMesh = getBoolFlag(flags, 'largest-mesh');
       const cacheDir = getStringFlag(flags, 'cache-dir');
 
       const result = await fetchAsset({
@@ -101,6 +108,10 @@ async function main(): Promise<void> {
         maxTris,
         height,
         mood,
+        maxDownloadMb,
+        timeoutMs,
+        nodeName,
+        largestMesh,
         cacheDir,
       });
 
@@ -120,6 +131,17 @@ async function main(): Promise<void> {
         return;
       }
 
+      if (result.status === 'TOO_LARGE') {
+        console.log(`TOO_LARGE: ${result.message}`);
+        if (result.alternatives.length > 0) {
+          console.log('Alternative candidates:');
+          for (const alt of result.alternatives) {
+            console.log(`  - ${alt.id} (${alt.name}) [score=${alt.score}, categories=${alt.categories.join(',')}]`);
+          }
+        }
+        return;
+      }
+
       const m = result.manifest;
       console.log(`Fetched ${m.type} "${m.id}" (CC0) -> ${result.outputDir}`);
       console.log(`  Manifest: ${result.manifestPath}`);
@@ -129,6 +151,9 @@ async function main(): Promise<void> {
       }
       if (m.bounds) {
         console.log(`  Bounds:   [${m.bounds.size.join(', ')}] m (min.y=${m.bounds.min[1]})`);
+      }
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:  ${w}`);
       }
       return;
     }
@@ -144,6 +169,8 @@ async function main(): Promise<void> {
       const maxTris = getNumberFlag(flags, 'max-tris');
       const maxTex = getNumberFlag(flags, 'max-tex');
       const mood = parseMood(getStringFlag(flags, 'mood'));
+      const nodeName = getStringFlag(flags, 'node');
+      const largestMesh = getBoolFlag(flags, 'largest-mesh');
 
       const result = await ingestAsset({
         inputPath,
@@ -153,6 +180,8 @@ async function main(): Promise<void> {
         maxTris,
         maxTex,
         mood,
+        nodeName,
+        largestMesh,
       });
 
       if (json) {
@@ -167,6 +196,9 @@ async function main(): Promise<void> {
       console.log(`  Textures: ${result.before.textures} -> ${result.after.textures}`);
       if (result.manifest.bounds) {
         console.log(`  Bounds:   [${result.manifest.bounds.size.join(', ')}] m (min.y=${result.manifest.bounds.min[1]})`);
+      }
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:  ${w}`);
       }
       return;
     }
@@ -185,10 +217,16 @@ async function main(): Promise<void> {
       console.log(`Initialized Stagecraft in ${result.projectDir}`);
       console.log(`  Blocks dir: ${result.blocksDir}`);
       console.log(`  Config:     ${result.configPath}`);
+      if (result.viteConfigPath) {
+        console.log(`  Vite cfg:   ${result.viteConfigPath}`);
+      }
       if (result.installedSkillPath) {
         console.log(`  Skill:      ${result.installedSkillPath}`);
       }
       console.log(`  Available:  ${result.availableBlocks.join(', ') || '(none)'}`);
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:    ${w}`);
+      }
       return;
     }
 

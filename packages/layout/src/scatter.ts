@@ -24,6 +24,10 @@ export interface ScatterOptions {
   avoid?: THREE.Object3D[];
   avoidPadding?: number;
   avoidSplines?: AvoidSpline[];
+  /** Inclusive world-space Y elevation range `[minY, maxY]` evaluated after surface sampling (or bounds `baseY`). */
+  heightRange?: [number, number];
+  /** Convenience upper slope limit in degrees (0..90). When combined with `slopeRange`, caps `slopeRange[1]` via `Math.min`. */
+  maxSlopeDeg?: number;
   slopeRange?: [number, number];
   scaleRange?: [number, number];
   yawJitter?: boolean;
@@ -318,7 +322,19 @@ export function scatter(
     surfaceBox = new THREE.Box3().setFromObject(surface);
   }
 
-  const slopeRange = opts.slopeRange;
+  const heightRange = opts.heightRange;
+  const maxSlopeDeg =
+    opts.maxSlopeDeg !== undefined
+      ? Math.max(0, Math.min(90, opts.maxSlopeDeg))
+      : undefined;
+  const effectiveSlopeRange: [number, number] | undefined =
+    opts.slopeRange && maxSlopeDeg !== undefined
+      ? [opts.slopeRange[0], Math.min(opts.slopeRange[1], maxSlopeDeg)]
+      : opts.slopeRange
+        ? [opts.slopeRange[0], opts.slopeRange[1]]
+        : maxSlopeDeg !== undefined
+          ? [0, maxSlopeDeg]
+          : undefined;
   const scaleMin = opts.scaleRange ? opts.scaleRange[0] : 1;
   const scaleMax = opts.scaleRange ? opts.scaleRange[1] : 1;
   const yawJitter = opts.yawJitter ?? true;
@@ -388,10 +404,14 @@ export function scatter(
       normal = sample.normal;
     }
 
-    if (slopeRange) {
+    if (heightRange && (y < heightRange[0] || y > heightRange[1])) {
+      return false;
+    }
+
+    if (effectiveSlopeRange) {
       const clampedY = Math.max(-1, Math.min(1, normal.y));
       const slopeDeg = Math.acos(clampedY) * RAD_TO_DEG;
-      if (slopeDeg < slopeRange[0] || slopeDeg > slopeRange[1]) {
+      if (slopeDeg < effectiveSlopeRange[0] || slopeDeg > effectiveSlopeRange[1]) {
         return false;
       }
     }
@@ -407,9 +427,23 @@ export function scatter(
     return true;
   };
 
-  if (width > 0 && depth > 0 && maxCount > 0) {
-    const kCandidates = 30;
-    const maxSeedFailures = Math.min(2000, Math.max(200, maxCount * 8));
+  const impossibleFilter =
+    (heightRange !== undefined && heightRange[0] > heightRange[1]) ||
+    (effectiveSlopeRange !== undefined &&
+      effectiveSlopeRange[0] > effectiveSlopeRange[1]) ||
+    (!surface &&
+      ((heightRange !== undefined &&
+        (baseY < heightRange[0] || baseY > heightRange[1])) ||
+        (effectiveSlopeRange !== undefined &&
+          (0 < effectiveSlopeRange[0] || 0 > effectiveSlopeRange[1]))));
+
+  if (width > 0 && depth > 0 && maxCount > 0 && !impossibleFilter) {
+    const hasSurfaceFilter =
+      heightRange !== undefined || effectiveSlopeRange !== undefined;
+    const kCandidates = hasSurfaceFilter ? 48 : 30;
+    const maxSeedFailures = hasSurfaceFilter
+      ? Math.min(6000, Math.max(800, maxCount * 24))
+      : Math.min(2000, Math.max(200, maxCount * 8));
     let seedFailures = 0;
 
     while (samples.length < maxCount && seedFailures < maxSeedFailures) {

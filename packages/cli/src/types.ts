@@ -41,6 +41,7 @@ export interface AssetManifest {
     front: [number, number, number];
     back: [number, number, number];
   };
+  warnings?: string[];
 }
 
 export interface ScoredCandidate {
@@ -52,11 +53,29 @@ export interface ScoredCandidate {
   tags: string[];
 }
 
+export interface FetchAlternative {
+  id: string;
+  name: string;
+  score: number;
+  categories: string[];
+}
+
 export interface FetchNoMatchResult {
   status: 'NO_MATCH';
   query: string;
   type: AssetType;
   topCandidates: ScoredCandidate[];
+}
+
+export interface FetchTooLargeResult {
+  status: 'TOO_LARGE';
+  query: string;
+  type: AssetType;
+  id: string;
+  totalMB: number;
+  maxDownloadMb: number;
+  alternatives: FetchAlternative[];
+  message: string;
 }
 
 export interface FetchSuccessResult {
@@ -68,9 +87,10 @@ export interface FetchSuccessResult {
   manifest: AssetManifest;
   rawBytes?: number;
   beforeTriangles?: number;
+  warnings?: string[];
 }
 
-export type FetchResult = FetchSuccessResult | FetchNoMatchResult;
+export type FetchResult = FetchSuccessResult | FetchNoMatchResult | FetchTooLargeResult;
 
 export interface IngestResult {
   status: 'OK';
@@ -88,4 +108,5 @@ export interface IngestResult {
     triangles: number;
     textures: number;
   };
+  warnings?: string[];
 }

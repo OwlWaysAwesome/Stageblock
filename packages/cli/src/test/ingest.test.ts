@@ -310,4 +310,136 @@ describe('stagecraft ingest', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('supports --largest-mesh and --node extraction on a multi-mesh GLB and emits overshoot warnings', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stagecraft-multimesh-'));
+    try {
+      const multiGlb = path.join(tmpDir, 'diorama.glb');
+      const doc = new Document();
+      const buffer = doc.createBuffer('buf');
+      const mat = doc.createMaterial('stone').setBaseColorFactor([0.5, 0.5, 0.5, 1]).setRoughnessFactor(0.7);
+
+      const addBoxMesh = (name: string, sx: number, sy: number, sz: number) => {
+        const hx = sx / 2;
+        const hy = sy / 2;
+        const hz = sz / 2;
+        const verts = new Float32Array([
+          // Front
+          -hx, -hy, hz,  hx, -hy, hz,  hx, hy, hz,  -hx, hy, hz,
+          // Back
+          -hx, -hy, -hz, -hx, hy, -hz, hx, hy, -hz,  hx, -hy, -hz,
+          // Top
+          -hx, hy, -hz,  -hx, hy, hz,  hx, hy, hz,   hx, hy, -hz,
+          // Bottom
+          -hx, -hy, -hz,  hx, -hy, -hz, hx, -hy, hz, -hx, -hy, hz,
+          // Right
+          hx, -hy, -hz,   hx, hy, -hz,  hx, hy, hz,   hx, -hy, hz,
+          // Left
+          -hx, -hy, -hz, -hx, -hy, hz, -hx, hy, hz,  -hx, hy, -hz,
+        ]);
+        const idx = new Uint16Array([
+          0, 1, 2, 0, 2, 3,
+          4, 5, 6, 4, 6, 7,
+          8, 9, 10, 8, 10, 11,
+          12, 13, 14, 12, 14, 15,
+          16, 17, 18, 16, 18, 19,
+          20, 21, 22, 20, 22, 23,
+        ]);
+        const posAcc = doc.createAccessor(`${name}_pos`).setType('VEC3').setArray(verts).setBuffer(buffer);
+        const idxAcc = doc.createAccessor(`${name}_idx`).setType('SCALAR').setArray(idx).setBuffer(buffer);
+        const prim = doc.createPrimitive().setAttribute('POSITION', posAcc).setIndices(idxAcc).setMaterial(mat);
+        return doc.createMesh(name).addPrimitive(prim);
+      };
+
+      const heroMesh = addBoxMesh('hero_monolith_mesh', 2.0, 4.0, 2.0); // volume 16, 12 tris
+      const heroNode = doc.createNode('hero_monolith').setMesh(heroMesh).setTranslation([0, 2, 0]);
+
+      // Far-away loose debris planks that bloat full-scene width to ~18m
+      const debrisParent = doc.createNode('debris_group').setTranslation([10, 0, 0]);
+      const plankMesh = addBoxMesh('debris_plank_mesh', 0.8, 0.2, 0.4); // volume 0.064, 12 tris
+      const plank1 = doc.createNode('debris_plank_1').setMesh(plankMesh).setTranslation([4, 0.1, 0]);
+      const plank2 = doc.createNode('debris_plank_2').setMesh(plankMesh).setTranslation([-14, 0.1, 0]);
+      debrisParent.addChild(plank1).addChild(plank2);
+
+      // Add extra tiny disconnected debris boxes so total multi-mesh triangles (12*8 = 96) cannot simplify below --max-tris 20
+      const extraNodes = [];
+      for (let i = 0; i < 5; i++) {
+        const pebble = doc
+          .createNode(`pebble_${i}`)
+          .setMesh(addBoxMesh(`pebble_mesh_${i}`, 0.25, 0.25, 0.25))
+          .setTranslation([i * 1.5, 0.125, 3]);
+        extraNodes.push(pebble);
+      }
+
+      const scene = doc.createScene('diorama').addChild(heroNode).addChild(debrisParent);
+      for (const n of extraNodes) scene.addChild(n);
+      doc.getRoot().setDefaultScene(scene);
+
+      const io = await createConfiguredIO();
+      await io.write(multiGlb, doc);
+
+      // 1) --largest-mesh isolates hero_monolith (2 x 4 x 2m) and strips all debris
+      const largestOut = path.join(tmpDir, 'largest-out');
+      const { stdout: largestStdout } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'ingest',
+        multiGlb,
+        '--out',
+        largestOut,
+        '--name',
+        'hero_only',
+        '--largest-mesh',
+        '--json',
+      ]);
+      const largestRes = JSON.parse(largestStdout) as IngestResult;
+      assert.equal(largestRes.status, 'OK');
+      assert.equal(largestRes.before.triangles, 96);
+      assert.equal(largestRes.after.triangles, 12);
+      assert.ok(Math.abs((largestRes.manifest.bounds?.size[0] ?? 0) - 2.0) < 0.05);
+      assert.ok(Math.abs((largestRes.manifest.bounds?.size[1] ?? 0) - 4.0) < 0.05);
+      assert.ok(Math.abs((largestRes.manifest.bounds?.size[2] ?? 0) - 2.0) < 0.05);
+
+      // 2) --node debris_plank_1 extracts only the named plank (0.8 x 0.2 x 0.4m)
+      const nodeOut = path.join(tmpDir, 'node-out');
+      const { stdout: nodeStdout } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'ingest',
+        multiGlb,
+        '--out',
+        nodeOut,
+        '--name',
+        'plank_only',
+        '--node',
+        'debris_plank_1',
+        '--json',
+      ]);
+      const nodeRes = JSON.parse(nodeStdout) as IngestResult;
+      assert.equal(nodeRes.status, 'OK');
+      assert.equal(nodeRes.after.triangles, 12);
+      assert.ok(Math.abs((nodeRes.manifest.bounds?.size[0] ?? 0) - 0.8) < 0.05);
+      assert.ok(Math.abs((nodeRes.manifest.bounds?.size[1] ?? 0) - 0.2) < 0.05);
+      assert.ok(Math.abs((nodeRes.manifest.bounds?.size[2] ?? 0) - 0.4) < 0.05);
+
+      // 3) Multi-mesh --max-tris overshoot attaches warnings on both IngestResult & AssetManifest
+      const overshootOut = path.join(tmpDir, 'overshoot-out');
+      const overshootRes = await ingestAsset({
+        inputPath: multiGlb,
+        outDir: overshootOut,
+        name: 'overshoot_diorama',
+        maxTris: 20,
+      });
+      assert.ok(overshootRes.after.triangles > 20 * 1.25);
+      assert.ok(Array.isArray(overshootRes.warnings) && overshootRes.warnings.length >= 1);
+      assert.deepEqual(overshootRes.manifest.warnings, overshootRes.warnings);
+      assert.ok(overshootRes.warnings[0].includes('--largest-mesh'));
+      assert.ok(overshootRes.warnings[0].includes('20'));
+
+      const diskManifest = JSON.parse(
+        await fs.readFile(overshootRes.manifestPath, 'utf8'),
+      ) as AssetManifest;
+      assert.deepEqual(diskManifest.warnings, overshootRes.warnings);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

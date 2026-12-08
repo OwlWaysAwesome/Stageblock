@@ -65,6 +65,14 @@ describe('stagecraft init & add', () => {
       const copiedSkill = await fs.readFile(initRes.installedSkillPath, 'utf8');
       assert.equal(copiedSkill, skillContent);
 
+      // Verify stagecraft.json bumped to 0.2.0 and vite.config.ts auto-emitted
+      const cfg = JSON.parse(await fs.readFile(initRes.configPath, 'utf8')) as { version: string };
+      assert.equal(cfg.version, '0.2.0');
+      assert.equal(initRes.viteConfigPath, path.join(projectDir, 'vite.config.ts'));
+      assert.equal(initRes.warnings, undefined);
+      const viteCfg = await fs.readFile(initRes.viteConfigPath!, 'utf8');
+      assert.ok(viteCfg.includes("dedupe: ['three']"), `Expected dedupe in vite.config.ts, got:\n${viteCfg}`);
+
       // 2) add specific blocks: stage rig
       const { stdout: addSubsetOut } = await execFileAsync(process.execPath, [
         CLI_ENTRY,
@@ -134,6 +142,60 @@ describe('stagecraft init & add', () => {
           return true;
         },
       );
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves existing vite.config untouched and warns when resolve.dedupe lacks three', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stagecraft-vite-warn-'));
+    try {
+      const fakeRegistry = path.join(tmpRoot, 'registry');
+      const projectDir = path.join(tmpRoot, 'existing-app');
+      await fs.mkdir(fakeRegistry, { recursive: true });
+      await fs.mkdir(projectDir, { recursive: true });
+      await fs.writeFile(path.join(fakeRegistry, 'stage.ts'), 'export const s = 1;\n', 'utf8');
+
+      const customVitePath = path.join(projectDir, 'vite.config.js');
+      const customViteContent = "export default { server: { port: 5173 } };\n";
+      await fs.writeFile(customVitePath, customViteContent, 'utf8');
+
+      const { stdout } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'init',
+        '--dir',
+        projectDir,
+        '--registry',
+        fakeRegistry,
+        '--json',
+      ]);
+      const initRes = JSON.parse(stdout) as InitResult;
+      assert.equal(initRes.status, 'OK');
+      assert.equal(initRes.viteConfigPath, undefined);
+      assert.ok(Array.isArray(initRes.warnings) && initRes.warnings.length === 1);
+      assert.ok(initRes.warnings[0].includes('vite.config.js'));
+      assert.ok(initRes.warnings[0].includes('three'));
+
+      // User file must be untouched and no vite.config.ts created alongside vite.config.js
+      assert.equal(await fs.readFile(customVitePath, 'utf8'), customViteContent);
+      await assert.rejects(fs.access(path.join(projectDir, 'vite.config.ts')));
+
+      // Now update vite.config.js to include dedupe: ['three'] and confirm zero warnings
+      const fixedViteContent =
+        "export default { resolve: { dedupe: ['three'] }, server: { port: 5173 } };\n";
+      await fs.writeFile(customVitePath, fixedViteContent, 'utf8');
+      const { stdout: stdout2 } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'init',
+        '--dir',
+        projectDir,
+        '--registry',
+        fakeRegistry,
+        '--json',
+      ]);
+      const initRes2 = JSON.parse(stdout2) as InitResult;
+      assert.equal(initRes2.warnings, undefined);
+      assert.equal(initRes2.viteConfigPath, undefined);
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
