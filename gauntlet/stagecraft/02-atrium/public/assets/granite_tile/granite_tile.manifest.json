@@ -1,0 +1,16 @@
+{
+  "id": "granite_tile",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "granite_tile_diff.webp",
+    "normal": "granite_tile_nor_gl.webp",
+    "arm": "granite_tile_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 204896,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "id": "concrete_floor",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "concrete_floor_diff.webp",
+    "normal": "concrete_floor_nor_gl.webp",
+    "arm": "concrete_floor_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 456384,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

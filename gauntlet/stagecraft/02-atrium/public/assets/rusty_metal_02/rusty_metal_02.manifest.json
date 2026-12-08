@@ -1,0 +1,16 @@
+{
+  "id": "rusty_metal_02",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "rusty_metal_02_diff.webp",
+    "normal": "rusty_metal_02_nor_gl.webp",
+    "arm": "rusty_metal_02_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 273462,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

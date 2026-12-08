@@ -1,0 +1,54 @@
+{
+  "id": "brass_vase_03",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "brass_vase_03.glb"
+  },
+  "metrics": {
+    "totalBytes": 200976,
+    "triangles": 1800,
+    "textures": 3,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      0.371,
+      0.9,
+      0.371
+    ],
+    "min": [
+      -0.1855,
+      0,
+      -0.1855
+    ],
+    "max": [
+      0.1855,
+      0.9,
+      0.1855
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.9,
+      0
+    ],
+    "front": [
+      0,
+      0.45,
+      0.1855
+    ],
+    "back": [
+      0,
+      0.45,
+      -0.1855
+    ]
+  }
+}
