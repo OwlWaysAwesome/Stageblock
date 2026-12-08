@@ -10,6 +10,7 @@ export interface CoupledRigOptions {
   sunElevationDeg?: number;
   sunColor?: THREE.ColorRepresentation;
   sunIntensity?: number;
+  hemiIntensity?: number;
   skyTopColor?: THREE.ColorRepresentation;
   skyHorizonColor?: THREE.ColorRepresentation;
   groundColor?: THREE.ColorRepresentation;
@@ -78,14 +79,14 @@ const RIG_PRESETS: Record<RigPreset, RigPresetConfig> = {
   'golden-hour': {
     sunAzimuthDeg: 38,
     sunElevationDeg: 18,
-    sunColor: '#ffd29d',
+    sunColor: '#ffba6e',
     sunIntensity: 3.4,
     hemiIntensity: 0.65,
-    skyTopColor: '#2d588a',
-    skyHorizonColor: '#f3b784',
+    skyTopColor: '#1a3868',
+    skyHorizonColor: '#f29b54',
     groundColor: '#3a3027',
     fogColor: '#d9b596',
-    fogDensity: 0.0085,
+    fogDensity: 0.0052,
     exposure: 1.0,
     envIntensity: 0.9,
     sunDiscStrength: 6.0,
@@ -111,15 +112,15 @@ const RIG_PRESETS: Record<RigPreset, RigPresetConfig> = {
     sunAzimuthDeg: -45,
     sunElevationDeg: 28,
     sunColor: '#8cb4ff',
-    sunIntensity: 1.15,
-    hemiIntensity: 0.42,
-    skyTopColor: '#070b18',
-    skyHorizonColor: '#1a2744',
+    sunIntensity: 0.70,
+    hemiIntensity: 0.20,
+    skyTopColor: '#050814',
+    skyHorizonColor: '#101a32',
     groundColor: '#0d1019',
-    fogColor: '#121b30',
+    fogColor: '#080e1e',
     fogDensity: 0.014,
-    exposure: 1.08,
-    envIntensity: 0.75,
+    exposure: 0.96,
+    envIntensity: 0.34,
     sunDiscStrength: 2.2,
     mieStrength: 0.22,
   },
@@ -191,7 +192,7 @@ function createSkyMaterial(uniforms: {
         float h = dir.y;
 
         // Smooth linear HDR sky gradient above horizon, grounded bounce below
-        float skyT = pow(clamp(max(h, 0.0), 0.0001, 1.0), 0.55);
+        float skyT = pow(clamp(max(h, 0.0), 0.0001, 1.0), 0.42);
         float groundT = smoothstep(-0.22, 0.02, h);
         vec3 upperSky = mix(uHorizonColor, uTopColor, skyT);
         vec3 baseSky = mix(uGroundColor, upperSky, groundT);
@@ -221,6 +222,7 @@ function createVolumetricShaftMaterial(
     depthWrite: false,
     side: THREE.DoubleSide,
     blending: THREE.AdditiveBlending,
+    premultipliedAlpha: true,
     fog: false,
     uniforms: {
       uColor: { value: new THREE.Color(color) },
@@ -315,6 +317,7 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
   const sunElevationDeg = opts.sunElevationDeg ?? base.sunElevationDeg;
   const sunColor = new THREE.Color(opts.sunColor ?? base.sunColor);
   const sunIntensity = opts.sunIntensity ?? base.sunIntensity;
+  const hemiIntensity = opts.hemiIntensity ?? base.hemiIntensity;
   const skyTopColor = new THREE.Color(opts.skyTopColor ?? base.skyTopColor);
   const skyHorizonColor = new THREE.Color(opts.skyHorizonColor ?? base.skyHorizonColor);
   const groundColor = new THREE.Color(opts.groundColor ?? base.groundColor);
@@ -447,7 +450,7 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
 
   // 4) Matched Hemisphere Bounce Fill
   const hemiSkyColor = skyTopColor.clone().lerp(skyHorizonColor, 0.45);
-  const hemiLight = new THREE.HemisphereLight(hemiSkyColor, groundColor, base.hemiIntensity);
+  const hemiLight = new THREE.HemisphereLight(hemiSkyColor, groundColor, hemiIntensity);
   hemiLight.name = 'stagecraft_hemi_light';
   stage.scene.add(hemiLight);
 
@@ -473,7 +476,7 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
 
     const mat = createVolumetricShaftMaterial(
       shaftOpts.color ?? sunColor,
-      shaftOpts.opacity ?? 0.16,
+      shaftOpts.opacity ?? 0.12,
       shaftOpts.fresnelPower ?? 1.8,
     );
 

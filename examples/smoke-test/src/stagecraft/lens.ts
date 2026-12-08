@@ -22,6 +22,12 @@ interface StagecraftMeta {
 export interface DirectorLensOptions {
   heroRoot?: THREE.Object3D;
   defaultMode?: LensMode | null;
+  /** Slice roof and near enclosing walls during TOP/FRONT/SIDE ortho panels using global renderer.clippingPlanes. Also activatable via ?section=1 or ?section=true. */
+  interiorSection?: boolean;
+  /** Performance budget warning threshold for per-frame draw calls (default: 600). */
+  maxDrawCalls?: number;
+  /** Performance budget warning threshold for steady-state average FPS (default: 55). */
+  minAvgFps?: number;
 }
 
 export interface FloatingIssue {
@@ -58,7 +64,8 @@ export interface AuditReport {
   floating: FloatingIssue[];
   overlaps: OverlapIssue[];
   framing: FramingAudit;
-  perf: StageStats;
+  perf: StageStats & { budgetWarnings: string[] };
+  warnings: string[];
 }
 
 export interface StagecraftGlobalAPI {
@@ -107,6 +114,9 @@ const AUDIT_H = 90;
 const SKY_RADIUS_THRESHOLD = 120;
 const FLOATING_GAP_THRESHOLD = 0.02;
 const OVERLAP_DEPTH_THRESHOLD = 0.03;
+// Shared performance budget defaults matching stage.ts (kept local so lens.ts works standalone)
+const DEFAULT_MAX_DRAW_CALLS = 600;
+const DEFAULT_MIN_AVG_FPS = 55;
 
 const ROLE_COLORS: Record<string, number> = {
   hero: 0x38bdf8,
@@ -126,6 +136,16 @@ function parseQueryLensMode(): LensMode | null {
     return raw as LensMode;
   }
   return null;
+}
+
+function parseQueryInteriorSection(): boolean | undefined {
+  if (typeof window === 'undefined' || !window.location) return undefined;
+  const raw = new URLSearchParams(window.location.search).get('section');
+  if (raw === null) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === '1' || normalized === 'true') return true;
+  if (normalized === '0' || normalized === 'false') return false;
+  return undefined;
 }
 
 function getOwnMeta(obj: THREE.Object3D): StagecraftMeta | undefined {
@@ -319,6 +339,10 @@ export function attachDirectorLens(
   opts?: DirectorLensOptions
 ): DirectorLensHandle {
   const initialMode: LensMode | null = parseQueryLensMode() ?? opts?.defaultMode ?? null;
+  const interiorSectionEnabled: boolean =
+    parseQueryInteriorSection() ?? opts?.interiorSection ?? false;
+  const maxDrawCalls: number = opts?.maxDrawCalls ?? DEFAULT_MAX_DRAW_CALLS;
+  const minAvgFps: number = opts?.minAvgFps ?? DEFAULT_MIN_AVG_FPS;
   let activeMode: LensMode | null = null;
   let disposed = false;
 
@@ -375,6 +399,22 @@ export function attachDirectorLens(
   const tmpWorldMat = new THREE.Matrix4();
   const raycaster = new THREE.Raycaster();
   const downDir = new THREE.Vector3(0, -1, 0);
+  const sectionPlane = new THREE.Plane();
+  const sectionPlaneList: THREE.Plane[] = [sectionPlane];
+  const sectionTopNormal = new THREE.Vector3(0, -1, 0);
+  const sectionFrontNormal = new THREE.Vector3(0, 0, -1);
+  const sectionSideNormal = new THREE.Vector3(-1, 0, 0);
+
+  function computePerfWarnings(stats: StageStats): string[] {
+    const warnings: string[] = [];
+    if (stats.drawCalls > maxDrawCalls) {
+      warnings.push(`High draw calls: ${stats.drawCalls} > ${maxDrawCalls} budget`);
+    }
+    if (stats.avgFps > 0 && stats.avgFps < minAvgFps) {
+      warnings.push(`Low steady FPS: ${stats.avgFps.toFixed(1)} < ${minAvgFps} target`);
+    }
+    return warnings;
+  }
 
   function ensureBlitResources(): void {
     if (blitScene) return;
@@ -716,47 +756,167 @@ export function attachDirectorLens(
 
       if (candidateMeshes.length === 0) continue;
 
-      // For InstancedMesh entities (e.g. scattered props/foliage on slopes), test real instance footprints
+      // For InstancedMesh entities (e.g. scattered props/foliage on slopes), test combined world footprints
+      // across ALL child InstancedMeshes so multi-part props (e.g. bench seat + feet) test from their lowest contact.
       if (ent.meshes.length > 0 && ent.meshes.every((m) => isInstancedMeshObject(m))) {
-        const inst = ent.meshes[0] as THREE.InstancedMesh;
-        const geom = inst.geometry;
-        if (!geom) continue;
-        if (!geom.boundingBox) geom.computeBoundingBox();
-        if (!geom.boundingBox || inst.count <= 0) continue;
+        const validInsts: Array<{ mesh: THREE.InstancedMesh; geomBox: THREE.Box3 }> = [];
+        for (let m = 0; m < ent.meshes.length; m++) {
+          const inst = ent.meshes[m] as THREE.InstancedMesh;
+          const geom = inst.geometry;
+          if (!geom || inst.count <= 0) continue;
+          if (!geom.boundingBox) geom.computeBoundingBox();
+          if (!geom.boundingBox) continue;
+          validInsts.push({ mesh: inst, geomBox: geom.boundingBox });
+        }
+        if (validInsts.length === 0) continue;
 
-        const samples = Math.min(inst.count, 8);
-        const step = Math.max(1, Math.floor(inst.count / samples));
         let worstGap = 0;
         let worstPos: [number, number, number] | null = null;
         let worstSupport: string | null = null;
 
-        for (let idx = 0; idx < inst.count; idx += step) {
-          inst.getMatrixAt(idx, tmpInstMat);
-          tmpWorldMat.multiplyMatrices(inst.matrixWorld, tmpInstMat);
-          tmpBox.copy(geom.boundingBox).applyMatrix4(tmpWorldMat);
-          const iMinY = tmpBox.min.y;
-          const iH = Math.max(0.01, tmpBox.max.y - iMinY);
+        const testInstanceBox = (combinedBox: THREE.Box3, footprintBox: THREE.Box3): void => {
+          if (combinedBox.isEmpty()) return;
+          const iMinY = combinedBox.min.y;
+          const iH = Math.max(0.01, combinedBox.max.y - iMinY);
           const iLift = Math.min(0.15, Math.max(0.05, iH * 0.25));
-          tmpBox.getCenter(tmpCenter);
-          tmpVec.set(tmpCenter.x, iMinY + iLift, tmpCenter.z);
-          raycaster.set(tmpVec, downDir);
-          raycaster.near = 0;
-          raycaster.far = 200;
+          combinedBox.getCenter(tmpCenter);
 
-          const hits = raycaster.intersectObjects(candidateMeshes, false);
+          const fp = footprintBox.isEmpty() ? combinedBox : footprintBox;
+          const fpMinX = fp.min.x;
+          const fpMaxX = fp.max.x;
+          const fpMinZ = fp.min.z;
+          const fpMaxZ = fp.max.z;
+          const fpInsetX = (fpMaxX - fpMinX) * 0.05;
+          const fpInsetZ = (fpMaxZ - fpMinZ) * 0.05;
+          const fpCx = (fpMinX + fpMaxX) * 0.5;
+          const fpCz = (fpMinZ + fpMaxZ) * 0.5;
+
+          const instSamples: Array<[number, number]> = [
+            [tmpCenter.x, tmpCenter.z],
+            [fpCx, fpCz],
+            [fpMinX + fpInsetX, fpMinZ + fpInsetZ],
+            [fpMaxX - fpInsetX, fpMinZ + fpInsetZ],
+            [fpMinX + fpInsetX, fpMaxZ - fpInsetZ],
+            [fpMaxX - fpInsetX, fpMaxZ - fpInsetZ],
+          ];
+
           let instGap = Infinity;
           let instSupport: string | null = null;
-          for (let h = 0; h < hits.length; h++) {
-            const g = hits[h].distance - iLift;
-            if (g < -Math.max(0.25, iH * 0.5)) continue;
-            instGap = Math.max(0, g);
-            instSupport = entityLabel(hits[h].object);
-            break;
+
+          for (let p = 0; p < instSamples.length; p++) {
+            const [px, pz] = instSamples[p];
+            tmpVec.set(px, iMinY + iLift, pz);
+            raycaster.set(tmpVec, downDir);
+            raycaster.near = 0;
+            raycaster.far = 200;
+
+            const hits = raycaster.intersectObjects(candidateMeshes, false);
+            for (let h = 0; h < hits.length; h++) {
+              const g = hits[h].distance - iLift;
+              if (g < -Math.max(0.25, iH * 0.5)) continue;
+              const clamped = Math.max(0, g);
+              if (clamped < instGap) {
+                instGap = clamped;
+                instSupport = entityLabel(hits[h].object);
+              }
+              break;
+            }
+            if (instGap <= FLOATING_GAP_THRESHOLD) break;
           }
+
           if (instGap !== Infinity && instGap > worstGap) {
             worstGap = instGap;
             worstPos = [roundNum(tmpCenter.x, 3), roundNum(iMinY, 3), roundNum(tmpCenter.z, 3)];
             worstSupport = instSupport;
+          }
+        };
+
+        const firstCount = validInsts[0].mesh.count;
+        const allSameCount = validInsts.every((v) => v.mesh.count === firstCount);
+        const combinedBox = new THREE.Box3();
+        const lowestChildBox = new THREE.Box3();
+
+        if (allSameCount) {
+          const samples = Math.min(firstCount, 8);
+          const step = Math.max(1, Math.floor(firstCount / samples));
+
+          for (let idx = 0; idx < firstCount; idx += step) {
+            combinedBox.makeEmpty();
+            lowestChildBox.makeEmpty();
+            let lowestMinY = Infinity;
+
+            for (let m = 0; m < validInsts.length; m++) {
+              const { mesh, geomBox } = validInsts[m];
+              if (idx >= mesh.count) continue;
+              mesh.getMatrixAt(idx, tmpInstMat);
+              tmpWorldMat.multiplyMatrices(mesh.matrixWorld, tmpInstMat);
+              tmpBox.copy(geomBox).applyMatrix4(tmpWorldMat);
+              combinedBox.union(tmpBox);
+              if (tmpBox.min.y < lowestMinY) {
+                lowestMinY = tmpBox.min.y;
+                lowestChildBox.copy(tmpBox);
+              }
+            }
+
+            testInstanceBox(combinedBox, lowestChildBox);
+          }
+        } else {
+          // Child InstancedMesh counts differ (e.g. 8 bench seats + 16 feet, or 20 trunks + 60 canopy tufts).
+          // Find each child's lowest world footprint so elevated sub-parts aren't falsely flagged over base feet.
+          const childMinYs: number[] = new Array(validInsts.length).fill(Infinity);
+          let overallLowestMinY = Infinity;
+
+          for (let m = 0; m < validInsts.length; m++) {
+            const { mesh, geomBox } = validInsts[m];
+            const probeSamples = Math.min(mesh.count, 64);
+            const probeStep = Math.max(1, Math.floor(mesh.count / probeSamples));
+            let cMinY = Infinity;
+            for (let idx = 0; idx < mesh.count; idx += probeStep) {
+              mesh.getMatrixAt(idx, tmpInstMat);
+              tmpWorldMat.multiplyMatrices(mesh.matrixWorld, tmpInstMat);
+              tmpBox.copy(geomBox).applyMatrix4(tmpWorldMat);
+              if (tmpBox.min.y < cMinY) cMinY = tmpBox.min.y;
+            }
+            childMinYs[m] = cMinY;
+            if (cMinY < overallLowestMinY) overallLowestMinY = cMinY;
+          }
+
+          const testedChild = new Uint8Array(validInsts.length);
+          for (let m = 0; m < validInsts.length; m++) {
+            if (testedChild[m]) continue;
+            if (childMinYs[m] > overallLowestMinY + 0.05) continue;
+
+            const baseCount = validInsts[m].mesh.count;
+            const peerIndices: number[] = [];
+            for (let k = 0; k < validInsts.length; k++) {
+              if (validInsts[k].mesh.count === baseCount) {
+                peerIndices.push(k);
+                testedChild[k] = 1;
+              }
+            }
+
+            const samples = Math.min(baseCount, 8);
+            const step = Math.max(1, Math.floor(baseCount / samples));
+            for (let idx = 0; idx < baseCount; idx += step) {
+              combinedBox.makeEmpty();
+              lowestChildBox.makeEmpty();
+              let lowestMinY = Infinity;
+
+              for (let p = 0; p < peerIndices.length; p++) {
+                const { mesh, geomBox } = validInsts[peerIndices[p]];
+                if (idx >= mesh.count) continue;
+                mesh.getMatrixAt(idx, tmpInstMat);
+                tmpWorldMat.multiplyMatrices(mesh.matrixWorld, tmpInstMat);
+                tmpBox.copy(geomBox).applyMatrix4(tmpWorldMat);
+                combinedBox.union(tmpBox);
+                if (tmpBox.min.y < lowestMinY) {
+                  lowestMinY = tmpBox.min.y;
+                  lowestChildBox.copy(tmpBox);
+                }
+              }
+
+              testInstanceBox(combinedBox, lowestChildBox);
+            }
           }
         }
 
@@ -852,13 +1012,13 @@ export function attachDirectorLens(
       }
     }
 
-    // 2. Overlap checks between sibling entities (instance-aware for InstancedMesh / scattered rings)
-    const instanceBoxesCache = new Map<AuditedEntity, THREE.Box3[]>();
+    // 2. Overlap checks between sibling entities (per-child-mesh & per-instance narrow phase)
+    const collisionBoxesCache = new Map<AuditedEntity, THREE.Box3[]>();
     const hasInstancedMesh = (ent: AuditedEntity): boolean =>
       ent.meshes.some((m) => isInstancedMeshObject(m) && m.count > 0);
 
     const getEntityCollisionBoxes = (ent: AuditedEntity): THREE.Box3[] => {
-      const cached = instanceBoxesCache.get(ent);
+      const cached = collisionBoxesCache.get(ent);
       if (cached) return cached;
 
       const boxes: THREE.Box3[] = [];
@@ -879,7 +1039,7 @@ export function attachDirectorLens(
           boxes.push(geom.boundingBox.clone().applyMatrix4(mesh.matrixWorld));
         }
       }
-      instanceBoxesCache.set(ent, boxes);
+      collisionBoxesCache.set(ent, boxes);
       return boxes;
     };
 
@@ -918,18 +1078,19 @@ export function attachDirectorLens(
         const broadDepth = boxOverlapDepth(a.box, b.box);
         if (broadDepth <= OVERLAP_DEPTH_THRESHOLD) continue;
 
-        const aInst = hasInstancedMesh(a);
-        const bInst = hasInstancedMesh(b);
+        const aNarrow = a.meshes.length > 1 || hasInstancedMesh(a);
+        const bNarrow = b.meshes.length > 1 || hasInstancedMesh(b);
 
         let depth = broadDepth;
-        if (aInst || bInst) {
-          // Narrow-phase per-instance AABB check so scattered rings/groups never false-positive on hollow centers
-          const boxesA = aInst ? getEntityCollisionBoxes(a) : [a.box];
-          const boxesB = bInst ? getEntityCollisionBoxes(b) : [b.box];
+        if (aNarrow || bNarrow) {
+          // Narrow-phase per-child-mesh & per-instance AABB check so overhanging eaves,
+          // arches, porticoes, L-shaped storefronts, and scattered rings never false-positive
+          const boxesA = aNarrow ? getEntityCollisionBoxes(a) : [a.box];
+          const boxesB = bNarrow ? getEntityCollisionBoxes(b) : [b.box];
           depth = 0;
           for (let ia = 0; ia < boxesA.length; ia++) {
             const ba = boxesA[ia];
-            if (bInst && boxOverlapDepth(ba, b.box) <= OVERLAP_DEPTH_THRESHOLD) continue;
+            if (boxOverlapDepth(ba, b.box) <= OVERLAP_DEPTH_THRESHOLD) continue;
             for (let ib = 0; ib < boxesB.length; ib++) {
               const d = boxOverlapDepth(ba, boxesB[ib]);
               if (d > depth) depth = d;
@@ -1092,12 +1253,13 @@ export function attachDirectorLens(
 
   function audit(): AuditReport {
     // Snapshot live frame telemetry before the tiny 160x90 auditRT render mutates stage.stats
-    const perf: StageStats = { ...stage.stats };
+    const perfSnapshot: StageStats = { ...stage.stats };
     const exposure = runExposureAudit();
-    Object.assign(stage.stats, perf);
+    Object.assign(stage.stats, perfSnapshot);
 
     const { floating, overlaps } = runSpatialChecks();
     const framing = runFramingAudit();
+    const warnings = computePerfWarnings(perfSnapshot);
     const pass =
       floating.length === 0 &&
       overlaps.length === 0 &&
@@ -1113,7 +1275,11 @@ export function attachDirectorLens(
       floating,
       overlaps,
       framing,
-      perf,
+      perf: {
+        ...perfSnapshot,
+        budgetWarnings: [...warnings],
+      },
+      warnings,
     };
   }
 
@@ -1293,16 +1459,30 @@ export function attachDirectorLens(
     }
 
     const s = stage.stats;
+    const perfWarnings = computePerfWarnings(s);
     const auditColor = cachedFloatCount === 0 && cachedOverlapCount === 0 ? '#4ade80' : '#fbbf24';
+    const perfWarnHtml =
+      perfWarnings.length > 0
+        ? ` <span style="opacity:0.45">|</span> <span style="color:#fbbf24" title="${perfWarnings.join(' ; ')}">${perfWarnings.length} perf warn</span>`
+        : '';
     hudMetricsSpan.innerHTML =
       `<span>${s.avgFps.toFixed(1)} FPS</span>` +
       ` <span style="opacity:0.45">|</span> rAF ${s.rafFrameMs.toFixed(1)}ms` +
       ` <span style="opacity:0.45">|</span> CPU ${s.cpuRenderMs.toFixed(1)}ms` +
       ` <span style="opacity:0.45">|</span> ${s.drawCalls} calls (${s.passes} passes)` +
       ` <span style="opacity:0.45">|</span> ${formatTris(s.triangles)} tris` +
-      ` <span style="opacity:0.45">|</span> <span style="color:${auditColor}">Audit: ${cachedFloatCount} float, ${cachedOverlapCount} overlap</span>`;
+      ` <span style="opacity:0.45">|</span> <span style="color:${auditColor}">Audit: ${cachedFloatCount} float, ${cachedOverlapCount} overlap</span>` +
+      perfWarnHtml;
 
-    hudModeBadge.textContent = activeMode ? `LENS: ${activeMode}` : '';
+    if (activeMode) {
+      const sectionSuffix =
+        interiorSectionEnabled && (activeMode === 'sheet' || activeMode === 'ortho')
+          ? ' [SECTION]'
+          : '';
+      hudModeBadge.textContent = `LENS: ${activeMode}${sectionSuffix}`;
+    } else {
+      hudModeBadge.textContent = '';
+    }
   }
 
   // --- Shared Panel Rendering Helpers ---
@@ -1359,6 +1539,7 @@ export function attachDirectorLens(
     const hiddenSky = collectHiddenAtmosphere();
 
     try {
+      scene.userData.__stagecraftSheetPass = true;
       camera.aspect = panel.w / Math.max(1, panel.h);
       camera.updateProjectionMatrix();
       scene.overrideMaterial = clay;
@@ -1371,6 +1552,7 @@ export function attachDirectorLens(
       renderer.clear(true, true, true);
       renderer.render(scene, camera);
     } finally {
+      scene.userData.__stagecraftSheetPass = false;
       scene.overrideMaterial = prevOverride;
       scene.fog = prevFog;
       scene.background = prevBackground;
@@ -1390,12 +1572,29 @@ export function attachDirectorLens(
     const scene = stage.scene;
     const prevFog = scene.fog;
     const prevBackground = scene.background;
+    const prevClippingPlanes = renderer.clippingPlanes;
+    const prevLocalClipping = renderer.localClippingEnabled;
     const hiddenSky = collectHiddenAtmosphere();
 
     try {
+      scene.userData.__stagecraftSheetPass = true;
       fitOrthoCamera(cam, bounds, axis, panel.w / Math.max(1, panel.h));
       scene.fog = null;
       scene.background = orthoBackdrop;
+
+      if (interiorSectionEnabled) {
+        bounds.getCenter(tmpCenter);
+        bounds.getSize(tmpBoxSize);
+        if (axis === 'top') {
+          sectionPlane.set(sectionTopNormal, tmpCenter.y + tmpBoxSize.y * 0.28);
+        } else if (axis === 'front') {
+          sectionPlane.set(sectionFrontNormal, tmpCenter.z + tmpBoxSize.z * 0.08);
+        } else {
+          sectionPlane.set(sectionSideNormal, tmpCenter.x + tmpBoxSize.x * 0.08);
+        }
+        renderer.clippingPlanes =
+          prevClippingPlanes.length > 0 ? [...prevClippingPlanes, sectionPlane] : sectionPlaneList;
+      }
 
       renderer.setRenderTarget(null);
       renderer.setViewport(panel.x, panel.y, panel.w, panel.h);
@@ -1403,6 +1602,9 @@ export function attachDirectorLens(
       renderer.clear(true, true, true);
       renderer.render(scene, cam);
     } finally {
+      scene.userData.__stagecraftSheetPass = false;
+      renderer.clippingPlanes = prevClippingPlanes;
+      renderer.localClippingEnabled = prevLocalClipping;
       scene.fog = prevFog;
       scene.background = prevBackground;
       restoreObjectsVisible(hiddenSky);
@@ -1558,6 +1760,7 @@ export function attachDirectorLens(
   }
 
   function teardownMode(): void {
+    stage.scene.userData.__stagecraftSheetPass = false;
     stage.setRenderOverride(null);
     if (unsubTick) {
       unsubTick();
