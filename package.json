@@ -1,0 +1,13 @@
+{
+  "name": "stagecraft",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "starter:dev": "npm --prefix starter run dev",
+    "starter:build": "npm --prefix starter run build"
+  }
+}
