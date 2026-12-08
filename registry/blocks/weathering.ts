@@ -44,11 +44,22 @@ export interface MacroVariationOptions {
   roughnessJitter?: number;
 }
 
+export interface SpecularAAOptions {
+  /** Strength multiplier for UV-derivative + grazing + distance normal filtering & roughness variance boost (default 1.0). */
+  strength?: number;
+  /** Minimum roughness floor inside wet/heightBand regions to suppress specular needle fireflies (default 0.14). */
+  wetRoughnessFloor?: number;
+}
+
 export interface SurfaceWeatheringOptions {
   triplanar?: TriplanarOptions;
   heightBand?: HeightBandOptions;
   slopeBlend?: SlopeBlendOptions;
   macroVariation?: MacroVariationOptions;
+  /** Normal-map specular anti-aliasing (defaults to `true` whenever `material.normalMap` or `heightBand` is present). */
+  specularAA?: boolean | SpecularAAOptions;
+  /** UV channel index for `material.aoMap` (default `0` so procedural geometries without `uv1` sample ARM AO from `uv0`). */
+  aoChannel?: 0 | 1;
 }
 
 const WEATHERING_GLSL_NOISE = /* glsl */ `
@@ -116,20 +127,63 @@ function ensureRepeatWrapping(tex: THREE.Texture | null | undefined): void {
 }
 
 /**
+ * Ensures `material.aoMap` samples from a valid UV channel (`0` when `geometry` has no `uv1`
+ * attribute or when no geometry is provided). Safe no-op if the material has no `aoMap`.
+ */
+export function ensureAoMapChannel(
+  material: THREE.Material,
+  geometry?: THREE.BufferGeometry,
+  channel?: 0 | 1,
+): void {
+  const mat = material as THREE.MeshStandardMaterial;
+  const aoMap = mat.aoMap;
+  if (!aoMap) return;
+
+  if (channel !== undefined) {
+    if (aoMap.channel !== channel) {
+      aoMap.channel = channel;
+    }
+    return;
+  }
+
+  if (geometry) {
+    const hasUv1 = Boolean(geometry.getAttribute('uv1'));
+    if (!hasUv1 && aoMap.channel !== 0) {
+      aoMap.channel = 0;
+    }
+    return;
+  }
+
+  if (aoMap.channel !== 0) {
+    aoMap.channel = 0;
+  }
+}
+
+/**
  * Strictly general PBR `onBeforeCompile` weathering modifier for Three.js 0.174.0
  * `MeshStandardMaterial` and `MeshPhysicalMaterial` with a deterministic
  * `customProgramCacheKey`. Supports combinable world-space triplanar sampling,
- * height-band wetness/snow/splash, slope blending, and 3D FBM macro breakup.
+ * height-band wetness/snow/splash, slope blending, 3D FBM macro breakup,
+ * and normal-map specular anti-aliasing.
  */
 export function applySurfaceWeathering<
   T extends THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
 >(material: T, opts: SurfaceWeatheringOptions): T {
+  // Always ensure ARM aoMap samples uv0 by default so procedural geometries without uv1 receive AO
+  if (material.aoMap) {
+    ensureAoMapChannel(material, undefined, opts.aoChannel ?? 0);
+  }
+
   const hasTriplanar = Boolean(opts.triplanar);
   const hasHeightBand = Boolean(opts.heightBand);
   const hasSlopeBlend = Boolean(opts.slopeBlend);
   const hasMacro = Boolean(opts.macroVariation);
+  const hasSpecularAA =
+    opts.specularAA !== undefined
+      ? opts.specularAA !== false
+      : Boolean(material.normalMap || opts.heightBand);
 
-  if (!hasTriplanar && !hasHeightBand && !hasSlopeBlend && !hasMacro) {
+  if (!hasTriplanar && !hasHeightBand && !hasSlopeBlend && !hasMacro && !hasSpecularAA) {
     return material;
   }
 
@@ -141,11 +195,12 @@ export function applySurfaceWeathering<
     ensureRepeatWrapping(material.metalnessMap);
   }
 
-  const keyParts = ['sc_weather_v1'];
+  const keyParts = ['sc_weather_v2'];
   if (hasTriplanar) keyParts.push('tri');
   if (hasHeightBand) keyParts.push('hband');
   if (hasSlopeBlend) keyParts.push('slope');
   if (hasMacro) keyParts.push('macro');
+  if (hasSpecularAA) keyParts.push('saa');
   const cacheKey = keyParts.join('_');
 
   const uniforms: Record<string, THREE.IUniform<unknown>> = {};
@@ -193,6 +248,16 @@ export function applySurfaceWeathering<
     uniforms.uScMacroStrength = { value: strength };
     uniforms.uScMacroRoughJitter = {
       value: THREE.MathUtils.clamp(opts.macroVariation.roughnessJitter ?? strength * 0.45, 0.0, 0.6),
+    };
+  }
+
+  if (hasSpecularAA) {
+    const saaOpts = typeof opts.specularAA === 'object' ? opts.specularAA : undefined;
+    uniforms.uScSpecAaStrength = {
+      value: THREE.MathUtils.clamp(saaOpts?.strength ?? 1.0, 0.0, 3.0),
+    };
+    uniforms.uScWetRoughFloor = {
+      value: THREE.MathUtils.clamp(saaOpts?.wetRoughnessFloor ?? 0.14, 0.04, 0.85),
     };
   }
 
@@ -290,6 +355,12 @@ varying vec3 vScWorldNormal;`,
         'uniform float uScMacroRoughJitter;',
       );
     }
+    if (hasSpecularAA) {
+      fragDecls.push(
+        'uniform float uScSpecAaStrength;',
+        'uniform float uScWetRoughFloor;',
+      );
+    }
 
     if (hasHeightBand || hasSlopeBlend || hasMacro) {
       fragDecls.push(WEATHERING_GLSL_NOISE);
@@ -305,6 +376,37 @@ varying vec3 vScWorldNormal;`,
 
     // --- Fragment Triplanar Texture Sampling ---
     if (hasTriplanar) {
+      const triObjectSpaceSaa = hasSpecularAA
+        ? /* glsl */ `
+  {
+    float scNormalPerturb = length( normal - nonPerturbedNormal );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    normal = normalize( mix( nonPerturbedNormal, normal, scNormalAtten ) );
+    float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
+    roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
+  }`
+        : '';
+      const triTangentSpaceSaa = hasSpecularAA
+        ? /* glsl */ `
+    float scNormalPerturb = length( scNx.xy ) * scTriW.x + length( scNy.xy ) * scTriW.y + length( scNz.xy ) * scTriW.z;
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    scNx.xy *= scNormalAtten;
+    scNy.xy *= scNormalAtten;
+    scNz.xy *= scNormalAtten;
+    float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
+    roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );`
+        : '';
+      const triBumpSaa = hasSpecularAA
+        ? /* glsl */ `
+  {
+    float scNormalPerturb = length( normal - nonPerturbedNormal );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    normal = normalize( mix( nonPerturbedNormal, normal, scNormalAtten ) );
+    float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
+    roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
+  }`
+        : '';
+
       shader.fragmentShader = shader.fragmentShader
         .replace(
           '#include <map_fragment>',
@@ -343,7 +445,7 @@ varying vec3 vScWorldNormal;`,
   #ifdef DOUBLE_SIDED
     normal = normal * faceDirection;
   #endif
-  normal = normalize( normalMatrix * normal );
+  normal = normalize( normalMatrix * normal );${triObjectSpaceSaa}
 #elif defined( USE_NORMALMAP_TANGENTSPACE )
   {
     vec3 scWorldNBase = normalize( vScWorldNormal );
@@ -355,7 +457,7 @@ varying vec3 vScWorldNormal;`,
     vec3 scNz = texture2D( normalMap, scUvZ ).xyz * 2.0 - 1.0;
     scNx.xy *= normalScale;
     scNy.xy *= normalScale;
-    scNz.xy *= normalScale;
+    scNz.xy *= normalScale;${triTangentSpaceSaa}
     vec3 scWorldNx = vec3( scWorldNBase.x, scWorldNBase.y + scNx.y, scWorldNBase.z + scNx.x );
     vec3 scWorldNy = vec3( scWorldNBase.x + scNy.x, scWorldNBase.y, scWorldNBase.z + scNy.y );
     vec3 scWorldNz = vec3( scWorldNBase.x + scNz.x, scWorldNBase.y + scNz.y, scWorldNBase.z );
@@ -366,7 +468,7 @@ varying vec3 vScWorldNormal;`,
     #endif
   }
 #elif defined( USE_BUMPMAP )
-  normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );
+  normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );${triBumpSaa}
 #endif`,
         )
         .replace(
@@ -386,6 +488,47 @@ varying vec3 vScWorldNormal;`,
   #endif
 #endif`,
         );
+    } else if (hasSpecularAA) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <normal_fragment_maps>',
+        /* glsl */ `#ifdef USE_NORMALMAP_OBJECTSPACE
+  normal = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;
+  #ifdef FLIP_SIDED
+    normal = - normal;
+  #endif
+  #ifdef DOUBLE_SIDED
+    normal = normal * faceDirection;
+  #endif
+  normal = normalize( normalMatrix * normal );
+  {
+    float scNormalPerturb = length( normal - nonPerturbedNormal );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    normal = normalize( mix( nonPerturbedNormal, normal, scNormalAtten ) );
+    float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
+    roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
+  }
+#elif defined( USE_NORMALMAP_TANGENTSPACE )
+  vec3 mapN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;
+  mapN.xy *= normalScale;
+  {
+    float scNormalPerturb = length( mapN.xy );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    mapN.xy *= scNormalAtten;
+    float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
+    roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
+  }
+  normal = normalize( tbn * mapN );
+#elif defined( USE_BUMPMAP )
+  normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );
+  {
+    float scNormalPerturb = length( normal - nonPerturbedNormal );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    normal = normalize( mix( nonPerturbedNormal, normal, scNormalAtten ) );
+    float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
+    roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
+  }
+#endif`,
+      );
     }
 
     // --- Fragment Albedo & Roughness Weathering ---
@@ -433,6 +576,43 @@ vec3 scBandAlbedo = mix( diffuseColor.rgb * uScBandDarken, uScBandTint, uScBandT
 diffuseColor.rgb = mix( diffuseColor.rgb, scBandAlbedo, scBandMask );`);
       roughInject.push(/* glsl */ `
 roughnessFactor = mix( roughnessFactor, uScBandRoughness, scBandMask );`);
+    }
+
+    if (hasSpecularAA) {
+      const uvFootprintGlsl = hasTriplanar
+        ? /* glsl */ `
+float scUvFootprint =
+  length( fwidth( vScWorldPos.zy * uScTriScale ) ) * scTriW.x +
+  length( fwidth( vScWorldPos.xz * uScTriScale ) ) * scTriW.y +
+  length( fwidth( vScWorldPos.xy * uScTriScale ) ) * scTriW.z;`
+        : /* glsl */ `
+#if defined( USE_NORMALMAP )
+  float scUvFootprint = length( fwidth( vNormalMapUv ) );
+#elif defined( USE_MAP )
+  float scUvFootprint = length( fwidth( vMapUv ) );
+#elif defined( USE_UV )
+  float scUvFootprint = length( fwidth( vUv ) );
+#else
+  float scUvFootprint = length( fwidth( vScWorldPos.xz ) ) * 0.25;
+#endif`;
+      const roughFloorGlsl = hasHeightBand
+        ? `float scRoughFloor = mix( 0.04, uScWetRoughFloor, scBandMask );`
+        : `float scRoughFloor = 0.04;`;
+
+      roughInject.push(/* glsl */ `
+${uvFootprintGlsl}
+vec3 scToCam = cameraPosition - vScWorldPos;
+float scCamDist = max( length( scToCam ), 0.0001 );
+vec3 scViewW = scToCam / scCamDist;
+vec3 scNormW = normalize( vScWorldNormal );
+float scGrazing = clamp( 1.0 - abs( dot( scNormW, scViewW ) ), 0.0, 1.0 );
+float scDistFade = smoothstep( 5.0, 28.0, scCamDist );
+float scFootprintFactor = clamp( scUvFootprint * 6.0, 0.0, 1.0 );
+float scAaVarianceDrive = clamp( scFootprintFactor * 0.55 + scGrazing * 0.45 + scDistFade * 0.45, 0.0, 1.5 );
+float scAaFilter = clamp( ( scFootprintFactor * 0.65 + scGrazing * scGrazing * 0.55 + scDistFade * 0.55 ) * uScSpecAaStrength, 0.0, 1.0 );
+${roughFloorGlsl}
+float scBaseSpecVar = scAaFilter * scAaFilter * 0.06 * uScSpecAaStrength;
+roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scBaseSpecVar ), scRoughFloor, 1.0 );`);
     }
 
     if (colorInject.length > 1) {

@@ -1,5 +1,7 @@
 export {
   createStage,
+  DEFAULT_MAX_DRAW_CALLS,
+  DEFAULT_MIN_AVG_FPS,
   type StageHandle,
   type StageOptions,
   type StageStats,
@@ -15,9 +17,11 @@ export {
 
 export {
   applySurfaceWeathering,
+  ensureAoMapChannel,
   type HeightBandOptions,
   type MacroVariationOptions,
   type SlopeBlendOptions,
+  type SpecularAAOptions,
   type SurfaceWeatheringOptions,
   type TriplanarOptions,
 } from './weathering';

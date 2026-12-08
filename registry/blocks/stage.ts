@@ -8,6 +8,9 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 
+export const DEFAULT_MAX_DRAW_CALLS = 600;
+export const DEFAULT_MIN_AVG_FPS = 55;
+
 export interface StageStats {
   drawCalls: number;
   triangles: number;
@@ -112,6 +115,7 @@ const BlitCopyShader = {
 };
 
 const ROLLING_WINDOW = 90;
+const WARMUP_FRAMES = 10;
 
 function readContainerSize(container: HTMLElement): { width: number; height: number } {
   if (container === document.body || container === document.documentElement) {
@@ -456,10 +460,16 @@ export function createStage(opts: StageOptions = {}): StageHandle {
   let disposed = false;
 
   const frameWindowMs: number[] = [];
+  let recordedFrames = 0;
 
   function recordFrameTiming(rawFrameMs: number): void {
-    if (rawFrameMs <= 0 || rawFrameMs > 500) return;
-    stats.rafFrameMs = rawFrameMs;
+    if (rawFrameMs <= 0) return;
+    recordedFrames++;
+    if (rawFrameMs <= 500) {
+      stats.rafFrameMs = rawFrameMs;
+    }
+    if (recordedFrames <= WARMUP_FRAMES) return;
+    if (rawFrameMs > 500) return;
     frameWindowMs.push(rawFrameMs);
     if (frameWindowMs.length > ROLLING_WINDOW) {
       frameWindowMs.shift();
@@ -559,6 +569,8 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     if (disposed || rafId !== null) return;
     lastTimestamp = 0;
     startTimestamp = 0;
+    recordedFrames = 0;
+    frameWindowMs.length = 0;
     rafId = window.requestAnimationFrame(tick);
   }
 
