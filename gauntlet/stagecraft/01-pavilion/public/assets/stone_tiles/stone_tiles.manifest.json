@@ -1,0 +1,16 @@
+{
+  "id": "stone_tiles",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "stone_tiles_diff.webp",
+    "normal": "stone_tiles_nor_gl.webp",
+    "arm": "stone_tiles_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 425532,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

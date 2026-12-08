@@ -1,0 +1,54 @@
+{
+  "id": "grass_bermuda_01",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "grass_bermuda_01.glb"
+  },
+  "metrics": {
+    "totalBytes": 275364,
+    "triangles": 941,
+    "textures": 3,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      3.7298,
+      0.35,
+      0.3144
+    ],
+    "min": [
+      -1.8649,
+      0,
+      -0.1572
+    ],
+    "max": [
+      1.8649,
+      0.35,
+      0.1572
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.35,
+      0
+    ],
+    "front": [
+      0,
+      0.175,
+      0.1572
+    ],
+    "back": [
+      0,
+      0.175,
+      -0.1572
+    ]
+  }
+}

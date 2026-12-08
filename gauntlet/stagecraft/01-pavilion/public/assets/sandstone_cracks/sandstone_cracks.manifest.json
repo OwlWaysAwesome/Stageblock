@@ -1,0 +1,16 @@
+{
+  "id": "sandstone_cracks",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "sandstone_cracks_diff.webp",
+    "normal": "sandstone_cracks_nor_gl.webp",
+    "arm": "sandstone_cracks_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 823450,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}
