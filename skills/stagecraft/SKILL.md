@@ -73,11 +73,11 @@ applySurfaceWeathering(material, {
 
 // water.ts — 'reflective-pool' (reflectionScale: 0.5, secondary, reflectionExcludeLayers) | 'open-sea' (terrain / depthSampler shoreline foam)
 const water = createWater({ mode: 'reflective-pool', waterLevel: 0, size: [18, 28], reflectionScale: 0.5, reflectionExcludeLayers: [2], sunDirection: rig.sunDirection });
-const sea = createWater({ mode: 'open-sea', waterLevel: 0, size: [120, 120], terrain: islandMesh, depthSampler: (x, z) => 0 - sampleHeight(x, z), sunDirection: rig.sunDirection });
+const sea = createWater({ mode: 'open-sea', waterLevel: 0, size: [120, 120], terrain: islandMesh, depthSampler: (x, z) => sampleHeight(x, z), sunDirection: rig.sunDirection });
 stage.onTick((dt, elapsed) => water.update(dt, elapsed));
 
 // lens.ts — modes: ?lens=sheet | clay | ortho | bounds | hud; interiorSection slices ceiling/roof for ortho views
-const lens = attachDirectorLens(stage, { heroRoot, interiorSection: { ceilingY: 3.8 } });
+const lens = attachDirectorLens(stage, { heroRoot, interiorSection: true });
 // Runtime API: window.__stagecraft.{ audit(), setLens(mode | null), getStats() }
 ```
 

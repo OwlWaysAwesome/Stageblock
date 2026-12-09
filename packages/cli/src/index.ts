@@ -10,7 +10,7 @@ import {
   type MoodPreset,
 } from './types.js';
 
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 
 const HELP_TEXT = `stagecraft v${VERSION} — CC0 3D asset pipeline & Stage Kit CLI
 

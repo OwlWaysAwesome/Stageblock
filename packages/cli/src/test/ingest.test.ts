@@ -442,4 +442,113 @@ describe('stagecraft ingest', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('preserves source/license/resolution on re-ingest and omits --largest-mesh hint when already passed', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stagecraft-reingest-'));
+    try {
+      const assetDir = path.join(tmpDir, 'assets');
+      await fs.mkdir(assetDir, { recursive: true });
+      const glbPath = path.join(assetDir, 'boulder_sample.glb');
+      const manifestPath = path.join(assetDir, 'boulder_sample.manifest.json');
+
+      const doc = new Document();
+      const buf = doc.createBuffer('buf');
+      const mat = doc.createMaterial('rock').setBaseColorFactor([0.4, 0.4, 0.4, 1]).setRoughnessFactor(0.8);
+      const makeBox = (name: string, s: number) => {
+        const h = s / 2;
+        const verts = new Float32Array([
+          -h, -h, h,  h, -h, h,  h, h, h,  -h, h, h,
+          -h, -h, -h, -h, h, -h, h, h, -h,  h, -h, -h,
+          -h, h, -h,  -h, h, h,  h, h, h,   h, h, -h,
+          -h, -h, -h,  h, -h, -h, h, -h, h, -h, -h, h,
+          h, -h, -h,   h, h, -h,  h, h, h,   h, -h, h,
+          -h, -h, -h, -h, -h, h, -h, h, h,  -h, h, -h,
+        ]);
+        const idx = new Uint16Array([
+          0, 1, 2, 0, 2, 3,
+          4, 5, 6, 4, 6, 7,
+          8, 9, 10, 8, 10, 11,
+          12, 13, 14, 12, 14, 15,
+          16, 17, 18, 16, 18, 19,
+          20, 21, 22, 20, 22, 23,
+        ]);
+        const pos = doc.createAccessor(`${name}_p`).setType('VEC3').setArray(verts).setBuffer(buf);
+        const id = doc.createAccessor(`${name}_i`).setType('SCALAR').setArray(idx).setBuffer(buf);
+        return doc.createMesh(name).addPrimitive(doc.createPrimitive().setAttribute('POSITION', pos).setIndices(id).setMaterial(mat));
+      };
+
+      const hero = doc.createNode('hero').setMesh(makeBox('hero_box', 2.0)).setTranslation([0, 1, 0]);
+      const extra = doc.createNode('extra').setMesh(makeBox('extra_box', 0.4)).setTranslation([3, 0.2, 0]);
+      const scene = doc.createScene('scene').addChild(hero).addChild(extra);
+      doc.getRoot().setDefaultScene(scene);
+
+      const io = await createConfiguredIO();
+      await io.write(glbPath, doc);
+
+      // Write an existing Poly Haven CC0 manifest alongside the GLB
+      await fs.writeFile(
+        manifestPath,
+        JSON.stringify(
+          {
+            id: 'boulder_sample',
+            source: 'polyhaven',
+            type: 'model',
+            license: 'CC0',
+            files: { glb: 'boulder_sample.glb' },
+            metrics: { totalBytes: 100, resolution: '1k' },
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+
+      // 1) Re-ingest in-place via CLI without source/license overrides -> preserves polyhaven / CC0 / 1k
+      const { stdout: inPlaceOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'ingest',
+        glbPath,
+        '--out',
+        assetDir,
+        '--max-tex',
+        '512',
+        '--json',
+      ]);
+      const inPlaceRes = JSON.parse(inPlaceOut) as IngestResult;
+      assert.equal(inPlaceRes.manifest.source, 'polyhaven');
+      assert.equal(inPlaceRes.manifest.license, 'CC0');
+      assert.equal(inPlaceRes.manifest.metrics.resolution, '1k');
+
+      // 2) Re-ingest with --name into another dir -> preserves sibling manifest source/license/resolution
+      const renamedOutDir = path.join(tmpDir, 'renamed');
+      const renamedRes = await ingestAsset({
+        inputPath: glbPath,
+        outDir: renamedOutDir,
+        name: 'boulder_renamed',
+        maxTris: 4,
+        largestMesh: true,
+      });
+      assert.equal(renamedRes.manifest.source, 'polyhaven');
+      assert.equal(renamedRes.manifest.license, 'CC0');
+      assert.equal(renamedRes.manifest.metrics.resolution, '1k');
+
+      // 3) --largest-mesh overshoot warning must NOT suggest "--largest-mesh" again
+      assert.ok(renamedRes.after.triangles > 4 * 1.25);
+      assert.ok(Array.isArray(renamedRes.warnings) && renamedRes.warnings.length === 1);
+      assert.ok(!renamedRes.warnings[0].includes('--largest-mesh'));
+      assert.ok(renamedRes.warnings[0].includes('lockBorder'));
+
+      // 4) Explicit source/license overrides still win over preserved manifest
+      const overrideRes = await ingestAsset({
+        inputPath: glbPath,
+        outDir: path.join(tmpDir, 'override'),
+        source: 'local',
+        license: 'custom',
+      });
+      assert.equal(overrideRes.manifest.source, 'local');
+      assert.equal(overrideRes.manifest.license, 'custom');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

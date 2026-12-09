@@ -160,7 +160,7 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
   }
 
   const config: StagecraftConfig = {
-    version: '0.2.0',
+    version: '0.2.1',
     blocksDir: 'src/stagecraft',
     installedBlocks: existingBlocks,
   };

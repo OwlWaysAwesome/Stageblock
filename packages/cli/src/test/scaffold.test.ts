@@ -65,9 +65,9 @@ describe('stagecraft init & add', () => {
       const copiedSkill = await fs.readFile(initRes.installedSkillPath, 'utf8');
       assert.equal(copiedSkill, skillContent);
 
-      // Verify stagecraft.json bumped to 0.2.0 and vite.config.ts auto-emitted
+      // Verify stagecraft.json bumped to 0.2.1 and vite.config.ts auto-emitted
       const cfg = JSON.parse(await fs.readFile(initRes.configPath, 'utf8')) as { version: string };
-      assert.equal(cfg.version, '0.2.0');
+      assert.equal(cfg.version, '0.2.1');
       assert.equal(initRes.viteConfigPath, path.join(projectDir, 'vite.config.ts'));
       assert.equal(initRes.warnings, undefined);
       const viteCfg = await fs.readFile(initRes.viteConfigPath!, 'utf8');

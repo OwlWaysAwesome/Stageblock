@@ -525,6 +525,25 @@ export function sanitizeId(raw: string): string {
     .replace(/^_+|_+$/g, '') || 'asset';
 }
 
+async function readExistingManifest(paths: string[]): Promise<Partial<AssetManifest> | null> {
+  const seen = new Set<string>();
+  for (const candidate of paths) {
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    try {
+      const raw = await fs.readFile(resolved, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Partial<AssetManifest>;
+      }
+    } catch {
+      // ignore missing or malformed manifest
+    }
+  }
+  return null;
+}
+
 export async function ingestAsset(options: IngestOptions): Promise<IngestResult> {
   const inputPath = path.resolve(options.inputPath);
   const outDir = path.resolve(options.outDir);
@@ -609,6 +628,11 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
   const manifestFilename = `${id}.manifest.json`;
   const outputPath = path.join(outDir, glbFilename);
   const manifestPath = path.join(outDir, manifestFilename);
+  const siblingInputManifestPath = path.join(
+    path.dirname(inputPath),
+    `${path.basename(inputPath, path.extname(inputPath))}.manifest.json`,
+  );
+  const existing = await readExistingManifest([manifestPath, siblingInputManifestPath]);
 
   await io.write(outputPath, doc);
 
@@ -619,16 +643,36 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
 
   const warnings: string[] = [];
   if (maxTris > 0 && afterTriangles > maxTris * 1.25) {
-    warnings.push(
-      `Simplified triangle count (${afterTriangles}) exceeded --max-tris ${maxTris} by >25% across ${meshNodeCount} mesh node(s). Consider using --largest-mesh to isolate the primary mesh or tighter scatter counts.`,
-    );
+    if (options.largestMesh || meshNodeCount <= 1) {
+      warnings.push(
+        `Simplified triangle count (${afterTriangles}) exceeded --max-tris ${maxTris} by >25% across ${meshNodeCount} mesh node(s). Meshopt lockBorder simplification floor reached; consider tighter scatter counts or raising --max-tris.`,
+      );
+    } else {
+      warnings.push(
+        `Simplified triangle count (${afterTriangles}) exceeded --max-tris ${maxTris} by >25% across ${meshNodeCount} mesh node(s). Consider using --largest-mesh to isolate the primary mesh or tighter scatter counts.`,
+      );
+    }
   }
+
+  const preservedSource =
+    existing?.source === 'polyhaven' || existing?.source === 'local'
+      ? existing.source
+      : undefined;
+  const preservedLicense =
+    existing?.license === 'CC0' || existing?.license === 'custom'
+      ? existing.license
+      : undefined;
+  const resolution =
+    options.resolution ??
+    (typeof existing?.metrics?.resolution === 'string'
+      ? existing.metrics.resolution
+      : undefined);
 
   const manifest: AssetManifest = {
     id,
-    source: options.source ?? 'local',
+    source: options.source ?? preservedSource ?? 'local',
     type: 'model',
-    license: options.license ?? 'custom',
+    license: options.license ?? preservedLicense ?? 'custom',
     files: {
       glb: glbFilename,
     },
@@ -636,7 +680,7 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
       totalBytes: outStat.size,
       triangles: afterTriangles,
       textures: afterTextures,
-      ...(options.resolution ? { resolution: options.resolution } : {}),
+      ...(resolution ? { resolution } : {}),
     },
     ...(spatial ? { bounds: spatial.bounds, anchors: spatial.anchors } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
