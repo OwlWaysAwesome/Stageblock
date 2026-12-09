@@ -2,9 +2,11 @@ import * as THREE from 'three';
 import {
   createStage,
   createCoupledRig,
-  applySurfaceWeathering,
   createWater,
   attachDirectorLens,
+  loadPbrMaterial,
+  loadModel,
+  resolveHdriUrl,
 } from './stageblock/index';
 import {
   place,
@@ -18,7 +20,13 @@ import {
 
 const params = new URLSearchParams(window.location.search);
 const presetParam = params.get('preset');
-const isNocturnal = presetParam === 'nocturnal';
+const presetMode: 'golden' | 'nocturnal' | 'gallery' =
+  presetParam === 'nocturnal'
+    ? 'nocturnal'
+    : presetParam === 'gallery'
+      ? 'gallery'
+      : 'golden';
+
 const rawMaxDrawCalls = params.get('maxDrawCalls');
 const customMaxDrawCalls =
   rawMaxDrawCalls !== null && Number.isFinite(Number(rawMaxDrawCalls))
@@ -27,17 +35,11 @@ const customMaxDrawCalls =
 
 const container = document.getElementById('app') ?? document.body;
 
-// Shared Poly Haven CC0 WebP PBR maps (rustic_stone_wall_02)
-// NOTE: Intentionally NOT setting stoneArm.channel = 0 manually — v0.2.0 applySurfaceWeathering auto-handles aoChannel: 0.
-const texLoader = new THREE.TextureLoader();
-const stoneDiff = texLoader.load('/assets/rustic_stone_wall_02/rustic_stone_wall_02_diff.webp');
-stoneDiff.colorSpace = THREE.SRGBColorSpace;
-const stoneNor = texLoader.load('/assets/rustic_stone_wall_02/rustic_stone_wall_02_nor_gl.webp');
-stoneNor.colorSpace = THREE.NoColorSpace;
-const stoneArm = texLoader.load('/assets/rustic_stone_wall_02/rustic_stone_wall_02_arm.webp');
-stoneArm.colorSpace = THREE.NoColorSpace;
+const STONE_MANIFEST = '/assets/rustic_stone_wall_02/rustic_stone_wall_02.manifest.json';
+const HDRI_MANIFEST = '/assets/belfast_sunset_puresky.manifest.json';
+const BOULDER_MANIFEST = '/assets/boulder_01.manifest.json';
 
-if (!isNocturnal) {
+async function runGoldenHourPreset(): Promise<void> {
   // =========================================================================
   // PRESET A (DEFAULT): GOLDEN-HOUR + OPEN-SEA ISLAND PORTAL
   // =========================================================================
@@ -55,59 +57,54 @@ if (!isNocturnal) {
     shadows: true,
   });
 
-  // Vivid golden-hour procedural sky + real HDRI IBL (hdriBackground: false)
+  // Load HDRI URL, PBR materials, and boulder model straight from Stageblock manifests
+  const [{ url: hdriUrl }, stoneLoaded, terrainLoaded, boulderLoaded] = await Promise.all([
+    resolveHdriUrl(HDRI_MANIFEST),
+    loadPbrMaterial(STONE_MANIFEST, {
+      aoMapIntensity: 0.85,
+      weathering: {
+        triplanar: { scale: 0.45 },
+        heightBand: { level: 0, height: 0.65, tint: '#1f2326', roughness: 0.16 },
+        slopeBlend: { topColor: '#5c6648', topRoughness: 0.88, threshold: 0.68 },
+        macroVariation: { scale: 0.25, strength: 0.14 },
+      },
+    }),
+    loadPbrMaterial(STONE_MANIFEST, {
+      color: '#968d7f',
+      weathering: {
+        triplanar: { scale: 0.28 },
+        heightBand: { level: 0, height: 0.5, tint: '#1d2428', roughness: 0.22 },
+        slopeBlend: { topColor: '#4c5b3b', topRoughness: 0.9, threshold: 0.7 },
+        macroVariation: { scale: 0.14, strength: 0.16 },
+      },
+    }),
+    loadModel(BOULDER_MANIFEST, {
+      gltfLoader: stage.gltfLoader,
+      name: 'boulder_west_shore',
+      role: 'prop',
+    }),
+  ]);
+
+  const stoneMat = stoneLoaded.material;
+  const terrainMat = terrainLoaded.material;
+
+  // Upgraded v0.4.0 golden-hour procedural sky gradient + real HDRI IBL (hdriBackground: false)
   const rig = createCoupledRig(stage, {
     preset: 'golden-hour',
-    hdriUrl: '/assets/belfast_sunset_puresky.hdr',
+    hdriUrl,
     hdriBackground: false,
   });
+  await rig.ready;
 
-  // Sun-aligned volumetric shaft without any manual premultipliedAlpha override
+  // Sun-aligned volumetric shaft with optional v0.4.0 elevationOffsetDeg
   rig.addVolumetricShaft({
     origin: [0, 8.5, 0],
     length: 10,
     topRadius: 0.8,
     bottomRadius: 2.2,
     opacity: 0.24,
+    elevationOffsetDeg: 14,
   });
-
-  const stoneMat = applySurfaceWeathering(
-    new THREE.MeshStandardMaterial({
-      map: stoneDiff,
-      normalMap: stoneNor,
-      normalScale: new THREE.Vector2(1.0, 1.0),
-      aoMap: stoneArm,
-      aoMapIntensity: 0.85,
-      roughnessMap: stoneArm,
-      roughness: 1.0,
-      metalnessMap: stoneArm,
-      metalness: 0.0,
-    }),
-    {
-      triplanar: { scale: 0.45 },
-      heightBand: { level: 0, height: 0.65, tint: '#1f2326', roughness: 0.16 },
-      slopeBlend: { topColor: '#5c6648', topRoughness: 0.88, threshold: 0.68 },
-      macroVariation: { scale: 0.25, strength: 0.14 },
-    },
-  );
-
-  const terrainMat = applySurfaceWeathering(
-    new THREE.MeshStandardMaterial({
-      color: '#968d7f',
-      map: stoneDiff,
-      normalMap: stoneNor,
-      aoMap: stoneArm,
-      roughnessMap: stoneArm,
-      roughness: 1.0,
-      metalness: 0.0,
-    }),
-    {
-      triplanar: { scale: 0.28 },
-      heightBand: { level: 0, height: 0.5, tint: '#1d2428', roughness: 0.22 },
-      slopeBlend: { topColor: '#4c5b3b', topRoughness: 0.9, threshold: 0.7 },
-      macroVariation: { scale: 0.14, strength: 0.16 },
-    },
-  );
 
   // Sculpted sloped island terrain: y from -2.0m submerged seabed to +3.5m hill flanking the portal
   const islandGeo = new THREE.PlaneGeometry(80, 80, 96, 96);
@@ -117,11 +114,8 @@ if (!isNocturnal) {
     const x = posAttr.getX(i);
     const z = posAttr.getZ(i);
     const rSq = x * x + z * z;
-    // Central coastal headland plateau around (0, 0) dipping below sea level around r ~ 9-11m
     const islandMound = 2.95 * Math.exp(-((x - 0.5) * (x - 0.5) + (z + 0.5) * (z + 0.5)) / 78);
-    // Scenic +3.5m coastal hill behind-left of the portal (leaving golden sunset horizon open on the right)
     const backHill = 4.45 * Math.exp(-((x - 5.5) * (x - 5.5) + (z + 9.2) * (z + 9.2)) / 42);
-    // Foreground cove indentation so open-sea shoreline + lacy foam curves right across the foreground
     const coveDip = 0.65 * Math.exp(-((x + 6.5) * (x + 6.5) + (z - 2.0) * (z - 2.0)) / 28);
     const undulation = 0.16 * Math.sin(x * 0.24) * Math.cos(z * 0.21) * Math.exp(-rSq / 360);
     const y = THREE.MathUtils.clamp(-2.0 + islandMound + backHill - coveDip + undulation, -2.0, 3.5);
@@ -135,7 +129,6 @@ if (!isNocturnal) {
   stage.scene.add(islandTerrain);
   islandTerrain.updateMatrixWorld(true);
 
-  // Open-sea water with fast 48x48 depth baking & lacy shoreline-only foam
   const water = createWater({
     mode: 'open-sea',
     terrain: islandTerrain,
@@ -153,7 +146,6 @@ if (!isNocturnal) {
   stage.scene.add(water.mesh);
   stage.onTick((dt, elapsed) => water.update(dt, elapsed));
 
-  // Hero architectural portal: plinth + 2 piers + capitals + overhanging lintel/eave group + stone altar underneath
   const heroRoot = new THREE.Group();
   heroRoot.name = 'hero_portal';
   stage.scene.add(heroRoot);
@@ -188,7 +180,6 @@ if (!isNocturnal) {
   const capRight = makeStoneBox('cap_right', 0.96, 0.44, 0.96);
   place(capRight).on(pierRight, { x: 1.75, z: -0.25, role: 'support' });
 
-  // Overhanging lintel + cornice eave group spanning above the altar
   const lintelEaveGroup = new THREE.Group();
   lintelEaveGroup.name = 'portal_lintel_eave';
   heroRoot.add(lintelEaveGroup);
@@ -204,15 +195,11 @@ if (!isNocturnal) {
   const eaveSlab = makeStoneBox('overhanging_eave', 5.4, 0.28, 2.35, lintelEaveGroup);
   place(eaveSlab).on(lintelBeam, { x: 0, z: 0.15, role: 'support' });
 
-  // Stone altar tucked directly underneath the overhanging lintel/eave
   const altar = makeStoneBox('center_altar', 1.22, 0.66, 0.84);
   place(altar).on(plinth, { x: 0, z: 0.05, role: 'hero' });
 
-  // Multi-InstancedMesh bench group where benchSeatsInst is added BEFORE benchFeetInst
-  // Proves v0.2.0 lens.ts tests lowest minY across ALL child InstancedMeshes -> 0 floats, 0 overlaps
   plinth.updateMatrixWorld(true);
-  const plinthBox = new THREE.Box3().setFromObject(plinth);
-  const plinthTopY = plinthBox.max.y;
+  const plinthTopY = new THREE.Box3().setFromObject(plinth).max.y;
 
   const benchGroup = new THREE.Group();
   benchGroup.name = 'stone_benches';
@@ -229,16 +216,20 @@ if (!isNocturnal) {
   const footHeight = 0.38;
   const seatHeight = 0.12;
 
-  // 1) Add seats FIRST (elevated at plinthTopY + footHeight)
-  const seatGeo = new THREE.BoxGeometry(1.36, seatHeight, 0.46);
-  const benchSeatsInst = new THREE.InstancedMesh(seatGeo, stoneMat, benchCenters.length);
+  const benchSeatsInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1.36, seatHeight, 0.46),
+    stoneMat,
+    benchCenters.length,
+  );
   benchSeatsInst.name = 'bench_seats_inst';
   benchSeatsInst.castShadow = true;
   benchSeatsInst.receiveShadow = true;
 
-  // 2) Add feet SECOND (resting flush on plinthTopY)
-  const footGeo = new THREE.BoxGeometry(0.22, footHeight, 0.38);
-  const benchFeetInst = new THREE.InstancedMesh(footGeo, stoneMat, benchCenters.length * 2);
+  const benchFeetInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(0.22, footHeight, 0.38),
+    stoneMat,
+    benchCenters.length * 2,
+  );
   benchFeetInst.name = 'bench_feet_inst';
   benchFeetInst.castShadow = true;
   benchFeetInst.receiveShadow = true;
@@ -256,12 +247,56 @@ if (!isNocturnal) {
   });
   benchSeatsInst.instanceMatrix.needsUpdate = true;
   benchFeetInst.instanceMatrix.needsUpdate = true;
+  benchGroup.add(benchSeatsInst, benchFeetInst);
 
-  // Deliberate order: seats added BEFORE feet
-  benchGroup.add(benchSeatsInst);
-  benchGroup.add(benchFeetInst);
+  const boulderA = boulderLoaded.object;
+  stage.scene.add(boulderA);
+  embed(boulderA).into(islandTerrain, {
+    x: -4.4,
+    z: 4.5,
+    depth: 0.35,
+    alignNormal: 0.35,
+    role: 'prop',
+  });
 
-  // Cinematic camera looking 3/4 toward the golden sunset, volumetric shaft, portal, and lacy shore foam
+  const boulderB = boulderA.clone(true);
+  boulderB.name = 'boulder_east_shore';
+  boulderB.scale.setScalar(0.82);
+  boulderB.rotation.y = 1.9;
+  stage.scene.add(boulderB);
+  embed(boulderB).into(islandTerrain, {
+    x: 3.8,
+    z: -5.4,
+    depth: 0.35,
+    alignNormal: 0.35,
+    role: 'prop',
+  });
+
+  const cobbleGeo = new THREE.DodecahedronGeometry(0.24, 1);
+  cobbleGeo.scale(1.15, 0.62, 0.95);
+  const cobbleTemplate = new THREE.Mesh(cobbleGeo, stoneMat);
+  const cobbles = scatter(
+    cobbleTemplate,
+    { minX: -16, maxX: 16, minZ: -16, maxZ: 16 },
+    {
+      count: 40,
+      minSpacing: 1.55,
+      seed: 2026,
+      surface: islandTerrain,
+      heightRange: [0.15, 3.0],
+      maxSlopeDeg: 28,
+      avoid: [heroRoot, boulderA, boulderB],
+      avoidPadding: 0.85,
+      scaleRange: [0.7, 1.45],
+      yawJitter: true,
+      alignNormal: 0.45,
+      sink: 0.08,
+      role: 'prop',
+      name: 'island_cobbles',
+    },
+  );
+  stage.scene.add(cobbles);
+
   stage.camera.position.set(-12.6, 2.75, -6.4);
   const orbit = createObstacleSafeOrbit(stage.camera, stage.renderer.domElement, {
     target: { x: -0.6, y: 3.15, z: -0.8 },
@@ -269,77 +304,12 @@ if (!isNocturnal) {
     minFloorY: 0.65,
     minDistance: 5.0,
     maxDistance: 30,
-    colliders: [plinth, pierLeft, pierRight],
+    colliders: [plinth, pierLeft, pierRight, boulderA, boulderB],
     clearance: 0.45,
   });
   stage.onTick(() => orbit.update());
 
-  fitShadowFrustum(rig.sunLight, [heroRoot], { padding: 3.5, texelSnap: true });
-
-  // Load real Poly Haven boulder_01.glb + v0.2.0 heightRange & maxSlopeDeg scatter on islandTerrain
-  async function populateDaylightProps(): Promise<void> {
-    const gltf = await stage.gltfLoader.loadAsync('/assets/boulder_01.glb');
-    const boulderA = gltf.scene;
-    boulderA.name = 'boulder_west_shore';
-    boulderA.traverse((child) => {
-      if (child instanceof THREE.Mesh) {
-        child.castShadow = true;
-        child.receiveShadow = true;
-      }
-    });
-    stage.scene.add(boulderA);
-    embed(boulderA).into(islandTerrain, {
-      x: -4.4,
-      z: 4.5,
-      depth: 0.35,
-      alignNormal: 0.35,
-      role: 'prop',
-    });
-
-    const boulderB = boulderA.clone(true);
-    boulderB.name = 'boulder_east_shore';
-    boulderB.scale.setScalar(0.82);
-    boulderB.rotation.y = 1.9;
-    stage.scene.add(boulderB);
-    embed(boulderB).into(islandTerrain, {
-      x: 3.8,
-      z: -5.4,
-      depth: 0.35,
-      alignNormal: 0.35,
-      role: 'prop',
-    });
-
-    // Scatter coastal rocks/cobbles strictly above water and below cliffs using v0.2.0 heightRange + maxSlopeDeg
-    const cobbleGeo = new THREE.DodecahedronGeometry(0.24, 1);
-    cobbleGeo.scale(1.15, 0.62, 0.95);
-    const cobbleTemplate = new THREE.Mesh(cobbleGeo, stoneMat);
-    const cobbles = scatter(
-      cobbleTemplate,
-      { minX: -16, maxX: 16, minZ: -16, maxZ: 16 },
-      {
-        count: 40,
-        minSpacing: 1.55,
-        seed: 2026,
-        surface: islandTerrain,
-        heightRange: [0.15, 3.0],
-        maxSlopeDeg: 28,
-        avoid: [heroRoot, boulderA, boulderB],
-        avoidPadding: 0.85,
-        scaleRange: [0.7, 1.45],
-        yawJitter: true,
-        alignNormal: 0.45,
-        sink: 0.08,
-        role: 'prop',
-        name: 'island_cobbles',
-      },
-    );
-    stage.scene.add(cobbles);
-
-    orbit.setColliders([plinth, pierLeft, pierRight, boulderA, boulderB]);
-    fitShadowFrustum(rig.sunLight, [heroRoot, boulderA, boulderB], { padding: 3.0, texelSnap: true });
-  }
-
-  void populateDaylightProps();
+  fitShadowFrustum(rig.sunLight, [heroRoot, boulderA, boulderB], { padding: 3.0, texelSnap: true });
 
   attachDirectorLens(stage, {
     heroRoot,
@@ -347,7 +317,9 @@ if (!isNocturnal) {
   });
 
   stage.start();
-} else {
+}
+
+async function runNocturnalPreset(): Promise<void> {
   // =========================================================================
   // PRESET B: NOCTURNAL / MULTI-PUDDLE + INTERIOR SECTION CHAMBER
   // =========================================================================
@@ -365,34 +337,24 @@ if (!isNocturnal) {
     shadows: true,
   });
 
-  // Deep midnight shadow contrast
   const rig = createCoupledRig(stage, {
     preset: 'nocturnal-neon',
     hemiIntensity: 0.22,
   });
 
-  // Wet brutalist stone material with specularAA: true to suppress wet grazing firefly sparkles
-  const wetStoneMat = applySurfaceWeathering(
-    new THREE.MeshStandardMaterial({
-      color: '#9aa4b0',
-      map: stoneDiff,
-      normalMap: stoneNor,
-      normalScale: new THREE.Vector2(1.05, 1.05),
-      aoMap: stoneArm,
-      aoMapIntensity: 0.9,
-      roughnessMap: stoneArm,
-      roughness: 1.0,
-      metalness: 0.0,
-    }),
-    {
+  const wetStoneLoaded = await loadPbrMaterial(STONE_MANIFEST, {
+    color: '#9aa4b0',
+    normalScale: 1.05,
+    aoMapIntensity: 0.9,
+    weathering: {
       triplanar: { scale: 0.55 },
       heightBand: { level: 0, height: 0.5, tint: '#161b22', roughness: 0.14 },
       specularAA: true,
       macroVariation: { scale: 0.22, strength: 0.14 },
     },
-  );
+  });
+  const wetStoneMat = wetStoneLoaded.material;
 
-  // Enclosed brutalist stone chamber: floor + 4 surrounding walls + 4-beam roof slab with central skylight opening
   const chamberGroup = new THREE.Group();
   chamberGroup.name = 'brutalist_chamber';
   stage.scene.add(chamberGroup);
@@ -426,13 +388,11 @@ if (!isNocturnal) {
     return mesh;
   };
 
-  // 4 enclosing walls (inner clear span 10.4m x 10.4m, height 4.2m)
   const wallNorth = makeChamberSlab('wall_north', 11.2, 4.2, 0.4, 0, 2.1, -5.4);
   const wallSouth = makeChamberSlab('wall_south', 11.2, 4.2, 0.4, 0, 2.1, 5.4);
   const wallWest = makeChamberSlab('wall_west', 0.4, 4.2, 10.4, -5.4, 2.1, 0);
   const wallEast = makeChamberSlab('wall_east', 0.4, 4.2, 10.4, 5.4, 2.1, 0);
 
-  // 4-part roof slab framing a 3.6m x 3.6m central skylight opening at y = 4.2..4.55
   const makeRoofSlab = (name: string, w: number, h: number, d: number, x: number, z: number): THREE.Mesh => {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wetStoneMat);
     mesh.name = name;
@@ -453,7 +413,6 @@ if (!isNocturnal) {
   makeRoofSlab('roof_west', 3.8, 0.35, 3.6, -3.7, 0);
   makeRoofSlab('roof_east', 3.8, 0.35, 3.6, 3.7, 0);
 
-  // Subtle architectural pilasters inside the chamber to catch warm lantern & cyan rim grazing light
   const pilasterNW = makeChamberSlab('pilaster_nw', 0.55, 4.2, 0.55, -3.6, 2.1, -4.92);
   const pilasterNE = makeChamberSlab('pilaster_ne', 0.55, 4.2, 0.55, 3.6, 2.1, -4.92);
   const pilasterSW = makeChamberSlab('pilaster_sw', 0.55, 4.2, 0.55, -4.92, 2.1, -1.8);
@@ -461,7 +420,6 @@ if (!isNocturnal) {
   setStageblockMeta(pilasterNE, { role: 'support', allowOverlap: true });
   setStageblockMeta(pilasterSW, { role: 'support', allowOverlap: true });
 
-  // Hero central lantern shrine inside chamber
   const heroRoot = new THREE.Group();
   heroRoot.name = 'nocturnal_shrine';
   stage.scene.add(heroRoot);
@@ -480,7 +438,6 @@ if (!isNocturnal) {
   heroRoot.add(shrineColumn);
   place(shrineColumn).on(shrinePlinth, { x: -1.1, z: -1.35, role: 'hero' });
 
-  // Warm AgX-calibrated amber lantern core (#ff5a0a, emissiveIntensity: 1.8) + frame cap
   const lanternMat = new THREE.MeshStandardMaterial({
     color: '#ff7a29',
     emissive: new THREE.Color('#ff5a0a'),
@@ -490,8 +447,6 @@ if (!isNocturnal) {
   });
   const lanternCore = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.58, 0.46), lanternMat);
   lanternCore.name = 'amber_lantern_core';
-  lanternCore.castShadow = false;
-  lanternCore.receiveShadow = false;
   heroRoot.add(lanternCore);
   place(lanternCore).on(shrineColumn, { x: -1.1, z: -1.35, role: 'hero' });
 
@@ -502,7 +457,6 @@ if (!isNocturnal) {
   heroRoot.add(lanternCap);
   place(lanternCap).on(lanternCore, { x: -1.1, z: -1.35, role: 'support' });
 
-  // Warm local PointLight inside/beside amber lantern + subtle cyan rim accent across chamber
   const lanternPos = new THREE.Vector3();
   lanternCore.getWorldPosition(lanternPos);
   const warmLanternLight = new THREE.PointLight('#ff8b3d', 22, 16, 1.75);
@@ -513,7 +467,6 @@ if (!isNocturnal) {
   warmLanternLight.shadow.normalBias = 0.025;
   stage.scene.add(warmLanternLight);
 
-  // Subtle cool cyan architectural rim accent + emissive wall sconce strip
   const cyanStripMat = new THREE.MeshStandardMaterial({
     color: '#4de3ff',
     emissive: new THREE.Color('#19b8ff'),
@@ -536,14 +489,12 @@ if (!isNocturnal) {
   cyanRimLight.position.set(-4.3, 2.2, -1.35);
   stage.scene.add(cyanRimLight);
 
-  // Subtle moonlight fill shaft through skylight
   const skylightFill = new THREE.SpotLight('#8eb8ff', 10, 14, Math.PI * 0.34, 0.65, 1.6);
   skylightFill.position.set(0.6, 5.2, 0.4);
   skylightFill.target.position.set(0.4, 0, 0.2);
   stage.scene.add(skylightFill);
   stage.scene.add(skylightFill.target);
 
-  // Primary reflective puddle (0.5x scale)
   const primaryPool = createWater({
     mode: 'reflective-pool',
     waterLevel: 0.02,
@@ -564,7 +515,6 @@ if (!isNocturnal) {
   setStageblockMeta(primaryPool.mesh, { role: 'water' });
   stage.scene.add(primaryPool.mesh);
 
-  // Secondary reflective puddle (0.25x every-2nd-frame on HERO, auto-skipped on ?lens=sheet ortho passes)
   const secondaryPool = createWater({
     mode: 'reflective-pool',
     secondary: true,
@@ -590,12 +540,12 @@ if (!isNocturnal) {
     secondaryPool.update(dt, elapsed);
   });
 
-  // Interior camera inside the enclosed chamber looking across BOTH puddles toward the glowing shrine
   stage.camera.position.set(3.55, 2.15, 4.15);
   const orbit = createObstacleSafeOrbit(stage.camera, stage.renderer.domElement, {
     target: { x: -0.95, y: 1.15, z: -0.75 },
     fov: 42,
     minFloorY: 0.55,
+    maxCeilingY: 4.2,
     minDistance: 2.8,
     maxDistance: 6.4,
     colliders: [wallNorth, wallSouth, wallWest, wallEast],
@@ -613,3 +563,220 @@ if (!isNocturnal) {
 
   stage.start();
 }
+
+async function runGalleryPreset(): Promise<void> {
+  // =========================================================================
+  // PRESET C (v0.4.0): NEUTRAL GALLERY-MATTE WHITE-CUBE + CYLINDER BOUNDS
+  // =========================================================================
+  const stage = createStage({
+    container,
+    fov: 38,
+    near: 0.15,
+    far: 120,
+    exposure: 1.0,
+    gtao: true,
+    gtaoScale: 0.5,
+    bloom: true,
+    bloomThreshold: 1.25,
+    bloomStrength: 0.14,
+    shadows: true,
+  });
+
+  // Neutral gallery-matte lighting with NO RectAreaLightUniformsLib required
+  const rig = createCoupledRig(stage, {
+    preset: 'gallery-matte',
+    sunAzimuthDeg: 34,
+    sunElevationDeg: 52,
+  });
+
+  const [plinthStoneLoaded, boulderLoaded] = await Promise.all([
+    loadPbrMaterial(STONE_MANIFEST, {
+      color: '#d8d4cc',
+      aoMapIntensity: 0.65,
+      weathering: {
+        triplanar: { scale: 0.6 },
+        macroVariation: { scale: 0.2, strength: 0.08 },
+      },
+    }),
+    loadModel(BOULDER_MANIFEST, {
+      gltfLoader: stage.gltfLoader,
+      name: 'basalt_sculpture',
+      role: 'hero',
+    }),
+  ]);
+
+  const plasterMat = new THREE.MeshStandardMaterial({
+    color: '#efeee9',
+    roughness: 0.9,
+    metalness: 0.0,
+  });
+  const oakFloorMat = new THREE.MeshStandardMaterial({
+    color: '#c9b89c',
+    roughness: 0.68,
+    metalness: 0.0,
+  });
+  const darkBronzeMat = new THREE.MeshStandardMaterial({
+    color: '#5a4630',
+    roughness: 0.36,
+    metalness: 0.85,
+  });
+
+  const roomGroup = new THREE.Group();
+  roomGroup.name = 'gallery_room';
+  stage.scene.add(roomGroup);
+
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(10.8, 0.25, 10.8), oakFloorMat);
+  floor.name = 'gallery_floor';
+  floor.position.set(0, -0.125, 0);
+  floor.receiveShadow = true;
+  setStageblockMeta(floor, { role: 'terrain' });
+  roomGroup.add(floor);
+
+  const makeWall = (
+    name: string,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    z: number,
+  ): THREE.Mesh => {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), plasterMat);
+    mesh.name = name;
+    mesh.position.set(x, h * 0.5, z);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    setStageblockMeta(mesh, {
+      role: 'support',
+      relation: { kind: 'groundedOn', targetName: floor.name },
+    });
+    roomGroup.add(mesh);
+    return mesh;
+  };
+
+  const ceilingY = 4.1;
+  const wallNorth = makeWall('gallery_wall_north', 10.8, ceilingY, 0.35, 0, -5.225);
+  const wallSouth = makeWall('gallery_wall_south', 10.8, ceilingY, 0.35, 0, 5.225);
+  const wallWest = makeWall('gallery_wall_west', 0.35, ceilingY, 10.1, -5.225, 0);
+  const wallEast = makeWall('gallery_wall_east', 0.35, ceilingY, 10.1, 5.225, 0);
+
+  // Coffered overhead white soffit with central skylight opening + louvers so ceiling underside is prominently visible
+  const makeCeiling = (name: string, w: number, h: number, d: number, x: number, z: number): THREE.Mesh => {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), plasterMat);
+    mesh.name = name;
+    mesh.position.set(x, ceilingY + h * 0.5, z);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    setStageblockMeta(mesh, {
+      role: 'support',
+      allowFloat: true,
+      relation: { kind: 'alignedTo', targetName: wallNorth.name, side: 'top' },
+    });
+    roomGroup.add(mesh);
+    return mesh;
+  };
+
+  makeCeiling('soffit_north', 10.8, 0.3, 3.4, 0, -3.7);
+  makeCeiling('soffit_south', 10.8, 0.3, 3.4, 0, 3.7);
+  makeCeiling('soffit_west', 3.4, 0.3, 4.0, -3.7, 0);
+  makeCeiling('soffit_east', 3.4, 0.3, 4.0, 3.7, 0);
+
+  // Skylight louvers casting crisp diagonal daylight bands onto the floor & north plaster wall
+  for (let i = -2; i <= 2; i++) {
+    const louver = new THREE.Mesh(new THREE.BoxGeometry(4.0, 0.24, 0.08), plasterMat);
+    louver.name = `skylight_louver_${i + 2}`;
+    louver.position.set(0, ceilingY + 0.14, i * 0.72);
+    louver.castShadow = true;
+    louver.receiveShadow = true;
+    setStageblockMeta(louver, {
+      role: 'support',
+      allowFloat: true,
+      allowOverlap: true,
+    });
+    roomGroup.add(louver);
+  }
+
+  // Hero circular stone dais (boundsShape: 'cylinder') + manifest-loaded sculpture + radially clear pedestal
+  const heroRoot = new THREE.Group();
+  heroRoot.name = 'gallery_centerpiece';
+  stage.scene.add(heroRoot);
+
+  const circularDais = new THREE.Mesh(
+    new THREE.CylinderGeometry(1.7, 1.75, 0.32, 48),
+    plinthStoneLoaded.material,
+  );
+  circularDais.name = 'circular_stone_dais';
+  circularDais.castShadow = true;
+  circularDais.receiveShadow = true;
+  heroRoot.add(circularDais);
+  place(circularDais).on(floor, {
+    x: 0,
+    z: -0.6,
+    role: 'support',
+    boundsShape: 'cylinder',
+  });
+
+  const sculpture = boulderLoaded.object;
+  sculpture.scale.setScalar(0.85);
+  heroRoot.add(sculpture);
+  place(sculpture).on(circularDais, {
+    x: 0,
+    z: -0.6,
+    sink: 0.02,
+    role: 'hero',
+  });
+
+  // Flanking bronze accent column placed inside the dais's square AABB corner (dx=1.45, dz=1.45 => r=2.05 > 1.75)
+  // Proves v0.4.0 lens.ts cylindrical overlap check reports 0 false-positive overlaps!
+  const accentColumn = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 1.15, 24), darkBronzeMat);
+  accentColumn.name = 'flanking_bronze_stele';
+  accentColumn.castShadow = true;
+  accentColumn.receiveShadow = true;
+  heroRoot.add(accentColumn);
+  place(accentColumn).on(floor, {
+    x: 1.48,
+    z: -0.6 + 1.48,
+    role: 'prop',
+    boundsShape: 'cylinder',
+  });
+
+  const galleryBench = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.44, 0.56), oakFloorMat);
+  galleryBench.name = 'gallery_bench';
+  galleryBench.castShadow = true;
+  galleryBench.receiveShadow = true;
+  stage.scene.add(galleryBench);
+  place(galleryBench).on(floor, { x: -2.4, z: 1.6, role: 'prop' });
+
+  // View angled slightly upward so the white overhead skylight coffer soffit is prominently visible
+  stage.camera.position.set(2.9, 1.55, 3.9);
+  const orbit = createObstacleSafeOrbit(stage.camera, stage.renderer.domElement, {
+    target: { x: 0.0, y: 1.75, z: -0.6 },
+    fov: 38,
+    minFloorY: 0.45,
+    maxCeilingY: ceilingY,
+    minPolarAngle: 0.25,
+    minDistance: 2.2,
+    maxDistance: 6.2,
+    colliders: [wallNorth, wallSouth, wallWest, wallEast],
+    clearance: 0.45,
+  });
+  stage.onTick(() => orbit.update());
+
+  fitShadowFrustum(rig.sunLight, [roomGroup, heroRoot, galleryBench], { padding: 1.5, texelSnap: true });
+
+  attachDirectorLens(stage, {
+    heroRoot,
+    interiorSection: true,
+    maxDrawCalls: customMaxDrawCalls,
+  });
+
+  stage.start();
+}
+
+const runner =
+  presetMode === 'nocturnal'
+    ? runNocturnalPreset
+    : presetMode === 'gallery'
+      ? runGalleryPreset
+      : runGoldenHourPreset;
+
+void runner();

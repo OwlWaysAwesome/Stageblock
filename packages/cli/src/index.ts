@@ -6,6 +6,7 @@ import {
   getStringFlag,
   parseArgv,
 } from './args.js';
+import { runDoctor } from './doctor.js';
 import { ingestAsset } from './ingest.js';
 import { packCard } from './packCard.js';
 import { packPbr } from './packPbr.js';
@@ -17,8 +18,9 @@ import {
   type AssetType,
   type MoodPreset,
 } from './types.js';
+import { CLI_VERSION } from './version.js';
 
-const VERSION = '0.3.0';
+const VERSION = CLI_VERSION;
 
 const HELP_TEXT = `stageblock v${VERSION} — CC0 & hybrid 3D asset pipeline + Stage Kit CLI
 
@@ -26,10 +28,10 @@ Usage:
   stageblock fetch <query> [--type hdri|texture|model] [--res 1k|2k] [--out <dir>]
                            [--max-tris <n>] [--height <m>] [--mood <preset>]
                            [--max-download-mb <n>] [--timeout-ms <n>]
-                           [--node <name>] [--largest-mesh] [--json]
+                           [--node <name>] [--largest-mesh] [--unlock-border] [--json]
   stageblock ingest <input.glb|.gltf> [--out <dir>] [--name <id>] [--height <m>]
                                       [--max-tris <n>] [--max-tex <px>] [--mood <preset>]
-                                      [--node <name>] [--largest-mesh] [--json]
+                                      [--node <name>] [--largest-mesh] [--unlock-border] [--json]
   stageblock pack-card <input.png> [--out <dir>] [--name <id>] [--size <px>]
                                    [--bleed-px <n>] [--alpha-test <n>] [--json]
   stageblock pack-pbr --albedo <file> --height <file> [--out <dir>] [--name <id>]
@@ -38,6 +40,7 @@ Usage:
                       [--mood <preset>] [--json]
   stageblock init [--dir <path>] [--install-skill] [--registry <dir>] [--json]
   stageblock add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
+  stageblock doctor [--dir <path>] [--assets <dir>] [--max-assets-mb <n>] [--registry <dir>] [--json]
 
 Mood presets:
   golden-hour | overcast-mist | nocturnal-neon | gallery-matte
@@ -112,6 +115,7 @@ async function main(): Promise<void> {
       const timeoutMs = getNumberFlag(flags, 'timeout-ms');
       const nodeName = getStringFlag(flags, 'node');
       const largestMesh = getBoolFlag(flags, 'largest-mesh');
+      const unlockBorder = getBoolFlag(flags, 'unlock-border');
       const cacheDir = getStringFlag(flags, 'cache-dir');
 
       const result = await fetchAsset({
@@ -126,6 +130,7 @@ async function main(): Promise<void> {
         timeoutMs,
         nodeName,
         largestMesh,
+        unlockBorder,
         cacheDir,
       });
 
@@ -185,6 +190,7 @@ async function main(): Promise<void> {
       const mood = parseMood(getStringFlag(flags, 'mood'));
       const nodeName = getStringFlag(flags, 'node');
       const largestMesh = getBoolFlag(flags, 'largest-mesh');
+      const unlockBorder = getBoolFlag(flags, 'unlock-border');
 
       const result = await ingestAsset({
         inputPath,
@@ -196,6 +202,7 @@ async function main(): Promise<void> {
         mood,
         nodeName,
         largestMesh,
+        unlockBorder,
       });
 
       if (json) {
@@ -343,6 +350,28 @@ async function main(): Promise<void> {
       );
       for (const w of result.warnings ?? []) {
         console.log(`  Warning:     ${w}`);
+      }
+      return;
+    }
+
+    if (command === 'doctor') {
+      const dir = getStringFlag(flags, 'dir');
+      const assetsDir = getStringFlag(flags, 'assets');
+      const maxAssetsMb = getNumberFlag(flags, 'max-assets-mb');
+      const registryDir = getStringFlag(flags, 'registry');
+
+      const result = await runDoctor({ dir, assetsDir, maxAssetsMb, registryDir });
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(`Stageblock Doctor (v${result.cliVersion}) — ${result.status} [${result.projectDir}]`);
+        for (const c of result.checks) {
+          const badge = c.status === 'pass' ? 'PASS' : c.status === 'warn' ? 'WARN' : 'FAIL';
+          console.log(`  [${badge}] ${c.id}: ${c.message}`);
+        }
+      }
+      if (result.status === 'ERROR') {
+        process.exitCode = 1;
       }
       return;
     }

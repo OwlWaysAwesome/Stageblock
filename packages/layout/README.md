@@ -1,6 +1,6 @@
 # @stageblock/layout
 
-Deterministic spatial placement, seeded Poisson-disk scattering, tight directional shadow frustum fitting, and obstacle-safe `OrbitControls` for Three.js.
+Deterministic spatial placement, seeded Poisson-disk scattering, tight directional shadow frustum fitting, and obstacle/ceiling-safe `OrbitControls` for Three.js (`v0.4.0`).
 
 ## Install
 
@@ -12,12 +12,13 @@ npm install @stageblock/layout three
 
 ### Semantic Placement (`place`, `align`, `span`, `embed`)
 
-Every helper updates world matrices cleanly and tags `userData.stageblock` metadata (`groundedOn`, `alignedTo`, `spannedBetween`, `embeddedIn`) so spatial audits understand intentional architectural connections.
+Every helper updates world matrices cleanly and tags `userData.stageblock` metadata (`groundedOn`, `alignedTo`, `spannedBetween`, `embeddedIn`, plus optional `boundsShape: 'cylinder'` for circular terraces/columns) so spatial audits understand intentional architectural connections. Use `anchor: 'origin'` on `place()` / `embed()` when positioning asymmetric piers or cantilevered geometry by authored pivot instead of AABB center.
 
 ```ts
 import { place, align, span, embed } from '@stageblock/layout';
 
-place(plinth).on(terrain, { x: 0, z: 0, sink: 0.02, role: 'support' });
+place(plinth).on(terrain, { x: 0, z: 0, sink: 0.02, role: 'support', boundsShape: 'cylinder' });
+place(pier).on(floor, { x: 4, z: -2, anchor: 'origin', role: 'support' });
 align(bench).against(wall, { side: 'front', margin: 0.12, role: 'prop' });
 span(lintel).between(pierLeft, pierRight, { scaleToFit: true, role: 'support' });
 embed(boulder).into(terrain, { x: -4, z: 3, depth: 0.35, alignNormal: 0.5, role: 'prop' });
@@ -55,6 +56,8 @@ const orbit = createObstacleSafeOrbit(camera, renderer.domElement, {
   target: { x: 0, y: 1.4, z: 0 },
   fov: 38,
   minFloorY: 0.4,
+  maxCeilingY: 4.0,
+  minPolarAngle: 0.25,
   colliders: [courtyardWalls],
   clearance: 0.45,
 });

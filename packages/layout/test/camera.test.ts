@@ -83,4 +83,30 @@ describe('createObstacleSafeOrbit()', () => {
 
     orbit.dispose();
   });
+
+  it('clamps camera below maxCeilingY - clearance and applies minPolarAngle', () => {
+    const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 100);
+    camera.position.set(0, 3.9, 4);
+    const dom = createMockDomElement();
+
+    const orbit = createObstacleSafeOrbit(camera, dom, {
+      target: { x: 0, y: 1.5, z: 0 },
+      minFloorY: 0.4,
+      maxCeilingY: 4.0,
+      clearance: 0.45,
+      minPolarAngle: 0.35,
+    });
+
+    assert.equal(orbit.controls.minPolarAngle, 0.35);
+
+    // Ceiling is 4.0m with 0.45m clearance => camera.y must stay <= 3.55m
+    camera.position.set(0, 3.95, 2.0);
+    orbit.update();
+    assert.ok(
+      camera.position.y <= 3.55 + 1e-4,
+      `expected camera.y <= 3.55, got ${camera.position.y}`,
+    );
+
+    orbit.dispose();
+  });
 });

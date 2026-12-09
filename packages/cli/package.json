@@ -1,6 +1,6 @@
 {
   "name": "stageblock",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Stageblock CLI for CC0 3D fetching, glTF/GLB Meshopt ingest, deterministic pack-card/pack-pbr compilers, and Stage Kit scaffolding",
   "license": "MIT",
   "keywords": [
@@ -42,7 +42,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "prepack": "npm run build",
-    "test": "npm run build && node --test dist/test/*.test.js"
+    "test": "npm run build && node --test dist/test/doctor.test.js dist/test/fetch.test.js dist/test/ingest.test.js dist/test/pack.test.js dist/test/scaffold.test.js",
+    "test:live": "npm run build && node --test dist/test/fetch.live.test.js"
   },
   "dependencies": {
     "@gltf-transform/core": "^4.1.0",

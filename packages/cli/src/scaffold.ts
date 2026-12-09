@@ -1,11 +1,22 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CLI_VERSION, LAYOUT_SEMVER_RANGE } from './version.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CLI_PKG_ROOT = path.resolve(__dirname, '..');
-const LAYOUT_SEMVER_RANGE = '^0.3.0';
+
+export const VITE_CONFIG_CANDIDATES = [
+  'vite.config.ts',
+  'vite.config.mts',
+  'vite.config.js',
+  'vite.config.mjs',
+] as const;
+
+export const BLOCK_DEPENDENCIES: Record<string, readonly string[]> = {
+  assets: ['weathering', 'foliage'],
+};
 
 export interface BlockEntry {
   name: string;
@@ -161,7 +172,7 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
   }
 
   const config: StageblockConfig = {
-    version: '0.3.0',
+    version: CLI_VERSION,
     blocksDir: 'src/stageblock',
     installedBlocks: existingBlocks,
   };
@@ -192,15 +203,19 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
   const warnings: string[] = [];
   let viteConfigPath: string | undefined;
   const viteTsPath = path.join(projectDir, 'vite.config.ts');
-  const viteJsPath = path.join(projectDir, 'vite.config.js');
-  const hasViteTs = await exists(viteTsPath);
-  const hasViteJs = await exists(viteJsPath);
+  let existingVitePath: string | null = null;
+  for (const candidate of VITE_CONFIG_CANDIDATES) {
+    const p = path.join(projectDir, candidate);
+    if (await exists(p)) {
+      existingVitePath = p;
+      break;
+    }
+  }
 
-  if (!hasViteTs && !hasViteJs) {
+  if (!existingVitePath) {
     await fs.writeFile(viteTsPath, DEFAULT_VITE_CONFIG, 'utf8');
     viteConfigPath = viteTsPath;
   } else {
-    const existingVitePath = hasViteTs ? viteTsPath : viteJsPath;
     const existingViteName = path.basename(existingVitePath);
     try {
       const content = await fs.readFile(existingVitePath, 'utf8');
@@ -267,15 +282,25 @@ export async function addBlocks(options: AddOptions): Promise<AddResult> {
     const missing: string[] = [];
     const seen = new Set<string>();
     selected = [];
+    const addWithDependencies = (name: string): void => {
+      if (seen.has(name)) return;
+      const entry = byName.get(name);
+      if (!entry) return;
+      seen.add(name);
+      const deps = BLOCK_DEPENDENCIES[name] ?? [];
+      for (const dep of deps) {
+        addWithDependencies(dep);
+      }
+      selected.push(entry);
+    };
+
     for (const raw of options.blocks) {
       const normalized = raw.trim().replace(/\.ts$/i, '');
-      if (!normalized || seen.has(normalized)) continue;
-      const entry = byName.get(normalized);
-      if (!entry) {
+      if (!normalized) continue;
+      if (!byName.has(normalized)) {
         missing.push(raw);
       } else {
-        seen.add(normalized);
-        selected.push(entry);
+        addWithDependencies(normalized);
       }
     }
     if (missing.length > 0) {
@@ -307,7 +332,7 @@ export async function addBlocks(options: AddOptions): Promise<AddResult> {
       );
       for (const item of added) merged.add(item.name);
       const updated: StageblockConfig = {
-        version: parsed.version ?? '0.3.0',
+        version: parsed.version ?? CLI_VERSION,
         blocksDir: parsed.blocksDir ?? 'src/stageblock',
         installedBlocks: Array.from(merged),
       };

@@ -37,6 +37,7 @@ describe('stageblock init & add', () => {
       );
 
       const blocks: Record<string, string> = {
+        'assets.ts': 'export const assets = true;\n',
         'stage.ts': 'export const stage = true;\n',
         'rig.ts': 'export const rig = true;\n',
         'weathering.ts': 'export const weathering = true;\n',
@@ -65,6 +66,7 @@ describe('stageblock init & add', () => {
       const initRes = JSON.parse(initOut) as InitResult;
       assert.equal(initRes.status, 'OK');
       assert.deepEqual(initRes.availableBlocks, [
+        'assets',
         'foliage',
         'lens',
         'rig',
@@ -77,12 +79,12 @@ describe('stageblock init & add', () => {
       const copiedSkill = await fs.readFile(initRes.installedSkillPath, 'utf8');
       assert.equal(copiedSkill, skillContent);
 
-      // Verify stageblock.json bumped to 0.3.0, package.json gets semver range ^0.3.0, and vite.config.ts auto-emitted
+      // Verify stageblock.json bumped to 0.4.0, package.json gets semver range ^0.4.0, and vite.config.ts auto-emitted
       const cfg = JSON.parse(await fs.readFile(initRes.configPath, 'utf8')) as { version: string };
-      assert.equal(cfg.version, '0.3.0');
+      assert.equal(cfg.version, '0.4.0');
       const projectPkgRaw = await fs.readFile(path.join(projectDir, 'package.json'), 'utf8');
       const projectPkg = JSON.parse(projectPkgRaw) as { dependencies?: Record<string, string> };
-      assert.equal(projectPkg.dependencies?.['@stageblock/layout'], '^0.3.0');
+      assert.equal(projectPkg.dependencies?.['@stageblock/layout'], '^0.4.0');
       assert.ok(!projectPkgRaw.includes('file:'), 'stageblock init must never write a file: path for @stageblock/layout');
       assert.equal(initRes.viteConfigPath, path.join(projectDir, 'vite.config.ts'));
       assert.equal(initRes.warnings, undefined);
@@ -124,6 +126,32 @@ describe('stageblock init & add', () => {
         fs.access(path.join(projectDir, 'src', 'stageblock', 'water.ts')),
       );
 
+      // 2b) add assets automatically pulls in its runtime dependencies (weathering, foliage)
+      const { stdout: addAssetsOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'add',
+        'assets',
+        '--dir',
+        projectDir,
+        '--registry',
+        fakeRegistry,
+        '--json',
+      ]);
+      const assetsRes = JSON.parse(addAssetsOut) as AddResult;
+      assert.equal(assetsRes.status, 'OK');
+      assert.deepEqual(
+        assetsRes.added.map((a) => a.name),
+        ['weathering', 'foliage', 'assets'],
+      );
+      assert.equal(
+        await fs.readFile(path.join(projectDir, 'src', 'stageblock', 'weathering.ts'), 'utf8'),
+        blocks['weathering.ts'],
+      );
+      assert.equal(
+        await fs.readFile(path.join(projectDir, 'src', 'stageblock', 'assets.ts'), 'utf8'),
+        blocks['assets.ts'],
+      );
+
       // 3) add --all
       const { stdout: addAllOut } = await execFileAsync(process.execPath, [
         CLI_ENTRY,
@@ -137,7 +165,7 @@ describe('stageblock init & add', () => {
       ]);
       const allRes = JSON.parse(addAllOut) as AddResult;
       assert.equal(allRes.status, 'OK');
-      assert.equal(allRes.added.length, 7);
+      assert.equal(allRes.added.length, 8);
       for (const [file, content] of Object.entries(blocks)) {
         const dest = path.join(projectDir, 'src', 'stageblock', file);
         assert.equal(await fs.readFile(dest, 'utf8'), content);
@@ -222,10 +250,11 @@ describe('stageblock init & add', () => {
     }
   });
 
-  it('prefers bundled package-local registry/blocks (including foliage.ts) and SKILL.md when no override is given', async () => {
+  it('prefers bundled package-local registry/blocks (including assets.ts and foliage.ts) and SKILL.md when no override is given', async () => {
     const cliRoot = path.resolve(__dirname, '../..');
     const registryDir = await resolveRegistryDir();
     assert.equal(registryDir, path.join(cliRoot, 'registry', 'blocks'));
+    await fs.access(path.join(registryDir, 'assets.ts'));
     await fs.access(path.join(registryDir, 'foliage.ts'));
 
     const skillPath = await resolveSkillPath(registryDir);

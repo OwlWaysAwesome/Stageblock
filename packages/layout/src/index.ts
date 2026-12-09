@@ -11,6 +11,7 @@ export {
   span,
   embed,
   sampleSurfaceDown,
+  type PlacementAnchor,
   type PlaceOnOptions,
   type AlignSide,
   type AlignAgainstOptions,

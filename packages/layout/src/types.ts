@@ -12,6 +12,8 @@ export interface StageblockMeta {
   relation?: PlacementRelation;
   allowFloat?: boolean;
   allowOverlap?: boolean;
+  /** Optional collision hull hint for Director's Lens overlap narrow-phase (`'box'` default, `'cylinder'` for circular terraces/columns). */
+  boundsShape?: 'box' | 'cylinder';
   anchors?: Record<string, [number, number, number]>;
 }
 

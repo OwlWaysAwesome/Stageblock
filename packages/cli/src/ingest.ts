@@ -42,6 +42,8 @@ export interface IngestOptions {
   mood?: MoodPreset;
   nodeName?: string;
   largestMesh?: boolean;
+  /** Relax Meshopt `lockBorder: true` simplification floor (explicit opt-in; default `false`). */
+  unlockBorder?: boolean;
   source?: AssetSource;
   license?: AssetLicense;
   resolution?: string;
@@ -582,7 +584,8 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
     await doc.transform(prune());
   }
 
-  // 1) Quantize + weld + decimate if triangles > maxTris with lockBorder: true and error: 0.01
+  // 1) Quantize + weld + decimate if triangles > maxTris (lockBorder: true by default unless --unlock-border is passed)
+  const unlockBorder = Boolean(options.unlockBorder);
   const preSimplifyTriangles = countDocumentTriangles(doc);
   if (preSimplifyTriangles > maxTris && maxTris > 0) {
     const ratio = Math.max(0.01, Math.min(1, maxTris / preSimplifyTriangles));
@@ -592,8 +595,8 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
       simplify({
         simplifier: MeshoptSimplifier,
         ratio,
-        error: 0.01,
-        lockBorder: true,
+        error: unlockBorder ? 0.05 : 0.01,
+        lockBorder: !unlockBorder,
       }),
     );
   }
@@ -643,13 +646,17 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
 
   const warnings: string[] = [];
   if (maxTris > 0 && afterTriangles > maxTris * 1.25) {
-    if (options.largestMesh || meshNodeCount <= 1) {
+    if (unlockBorder) {
       warnings.push(
-        `Simplified triangle count (${afterTriangles}) exceeded --max-tris ${maxTris} by >25% across ${meshNodeCount} mesh node(s). Meshopt lockBorder simplification floor reached; consider tighter scatter counts or raising --max-tris.`,
+        `Simplified triangle count (${afterTriangles}) exceeded --max-tris ${maxTris} by >25% across ${meshNodeCount} mesh node(s) even with --unlock-border; consider tighter scatter counts or raising --max-tris.`,
+      );
+    } else if (options.largestMesh || meshNodeCount <= 1) {
+      warnings.push(
+        `Simplified triangle count (${afterTriangles}) exceeded --max-tris ${maxTris} by >25% across ${meshNodeCount} mesh node(s). Meshopt lockBorder simplification floor reached; retry with --unlock-border or consider tighter scatter counts / raising --max-tris.`,
       );
     } else {
       warnings.push(
-        `Simplified triangle count (${afterTriangles}) exceeded --max-tris ${maxTris} by >25% across ${meshNodeCount} mesh node(s). Consider using --largest-mesh to isolate the primary mesh or tighter scatter counts.`,
+        `Simplified triangle count (${afterTriangles}) exceeded --max-tris ${maxTris} by >25% across ${meshNodeCount} mesh node(s). Consider using --largest-mesh to isolate the primary mesh, passing --unlock-border to relax lockBorder, or tighter scatter counts.`,
       );
     }
   }

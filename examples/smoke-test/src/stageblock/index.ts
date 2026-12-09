@@ -34,6 +34,29 @@ export {
 } from './water';
 
 export {
+  createFoliageCards,
+  type FoliageCardHandle,
+  type FoliageCardMode,
+  type FoliageCardOptions,
+} from './foliage';
+
+export {
+  loadAssetManifest,
+  loadPbrMaterial,
+  loadFoliageCard,
+  loadModel,
+  resolveHdriUrl,
+  resolveManifestRelativeUrl,
+  type LoadedFoliageCard,
+  type LoadedModel,
+  type LoadedPbrMaterial,
+  type LoadFoliageCardOptions,
+  type LoadModelOptions,
+  type LoadPbrMaterialOptions,
+  type StageblockAssetManifest,
+} from './assets';
+
+export {
   attachDirectorLens,
   type AuditReport,
   type DirectorLensHandle,

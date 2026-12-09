@@ -47,7 +47,7 @@ describe('StageblockMeta helpers', () => {
     const obj = new THREE.Object3D();
     assert.equal(getStageblockMeta(obj), undefined);
 
-    setStageblockMeta(obj, { role: 'hero', anchors: { top: [0, 2, 0] } });
+    setStageblockMeta(obj, { role: 'hero', boundsShape: 'cylinder', anchors: { top: [0, 2, 0] } });
     setStageblockMeta(obj, {
       allowFloat: false,
       anchors: { base: [0, 0, 0] },
@@ -56,6 +56,7 @@ describe('StageblockMeta helpers', () => {
     const meta = getStageblockMeta(obj);
     assert.deepEqual(meta, {
       role: 'hero',
+      boundsShape: 'cylinder',
       allowFloat: false,
       anchors: { top: [0, 2, 0], base: [0, 0, 0] },
     });
@@ -139,6 +140,36 @@ describe('place().on()', () => {
     place(cup).on(table, { x: 50, z: 50 });
     const cupBox = new THREE.Box3().setFromObject(cup);
     approx(cupBox.min.y, 1.0, 1e-4, 'fallback max.y in world space');
+  });
+
+  it('supports anchor: "origin" for asymmetric architectural piers and preserves boundsShape', () => {
+    const floor = makeFlatFloor(12, 0, 'atrium_floor');
+    // Asymmetric L-shaped pier whose authored pivot is at (0, 0, 0) while geometry extends [+0.2, +2.2] in X
+    const pier = new THREE.Group();
+    const shaft = new THREE.Mesh(new THREE.BoxGeometry(2.0, 4.0, 0.8));
+    shaft.position.set(1.2, 2.0, 0);
+    pier.add(shaft);
+
+    place(pier).on(floor, {
+      x: 3.0,
+      z: -1.5,
+      anchor: 'origin',
+      role: 'support',
+      boundsShape: 'cylinder',
+    });
+
+    const worldPos = pier.getWorldPosition(new THREE.Vector3());
+    const box = new THREE.Box3().setFromObject(pier);
+    approx(worldPos.x, 3.0, 1e-4, 'authored origin.x aligned');
+    approx(worldPos.z, -1.5, 1e-4, 'authored origin.z aligned');
+    approx(box.min.y, 0.0, 1e-4, 'bottom grounded flush');
+    approx(box.min.x, 3.2, 1e-4, 'asymmetric geometry offset preserved');
+    assert.equal(getStageblockMeta(pier)?.boundsShape, 'cylinder');
+
+    // Inset clamping with anchor: "origin" keeps asymmetric max.x inside floor [-6, 6] with 0.5m inset (max.x <= 5.5)
+    place(pier).on(floor, { x: 5.0, z: 0, inset: 0.5, anchor: 'origin' });
+    const clampedBox = new THREE.Box3().setFromObject(pier);
+    approx(clampedBox.max.x, 5.5, 1e-4, 'asymmetric inset clamps max.x cleanly');
   });
 });
 

@@ -5,8 +5,11 @@ export interface ObstacleSafeOrbitOptions {
   target?: THREE.Vector3Like;
   fov?: number;
   minFloorY?: number;
+  /** Optional ceiling height in world meters; camera is clamped to `<= maxCeilingY - clearance`. */
+  maxCeilingY?: number;
   minDistance?: number;
   maxDistance?: number;
+  minPolarAngle?: number;
   maxPolarAngle?: number;
   dampingFactor?: number;
   colliders?: THREE.Object3D[];
@@ -40,6 +43,7 @@ export function createObstacleSafeOrbit(
   controls.dampingFactor = opts.dampingFactor ?? 0.06;
   controls.minDistance = opts.minDistance ?? 1.5;
   controls.maxDistance = opts.maxDistance ?? 120;
+  controls.minPolarAngle = opts.minPolarAngle ?? 0.05;
   controls.maxPolarAngle = opts.maxPolarAngle ?? Math.PI * 0.49;
 
   if (opts.target) {
@@ -52,6 +56,7 @@ export function createObstacleSafeOrbit(
       : controls.target.y < 0
         ? -Infinity
         : 0.2;
+  const maxCeilingY = opts.maxCeilingY !== undefined ? opts.maxCeilingY : Infinity;
   const clearance = Math.max(0, opts.clearance ?? 0.45);
   let colliders: THREE.Object3D[] = opts.colliders ? [...opts.colliders] : [];
 
@@ -90,6 +95,15 @@ export function createObstacleSafeOrbit(
 
     if (Number.isFinite(minFloorY) && camera.position.y < minFloorY) {
       camera.position.y = minFloorY;
+    }
+
+    if (Number.isFinite(maxCeilingY)) {
+      const ceilingLimit = Number.isFinite(minFloorY)
+        ? Math.max(minFloorY, maxCeilingY - clearance)
+        : maxCeilingY - clearance;
+      if (camera.position.y > ceilingLimit) {
+        camera.position.y = ceilingLimit;
+      }
     }
 
     camera.lookAt(controls.target);

@@ -16,6 +16,7 @@ interface StageblockMeta {
   relation?: PlacementRelation;
   allowFloat?: boolean;
   allowOverlap?: boolean;
+  boundsShape?: 'box' | 'cylinder';
   anchors?: Record<string, [number, number, number]>;
 }
 
@@ -250,6 +251,43 @@ function boxOverlapDepth(a: THREE.Box3, b: THREE.Box3): number {
   const oz = Math.min(a.max.z, b.max.z) - Math.max(a.min.z, b.min.z);
   if (oz <= 0) return 0;
   return Math.min(ox, oy, oz);
+}
+
+function shapeOverlapDepth(
+  a: THREE.Box3,
+  shapeA: 'box' | 'cylinder' | undefined,
+  b: THREE.Box3,
+  shapeB: 'box' | 'cylinder' | undefined,
+): number {
+  const isCylA = shapeA === 'cylinder';
+  const isCylB = shapeB === 'cylinder';
+  if (!isCylA && !isCylB) {
+    return boxOverlapDepth(a, b);
+  }
+
+  const oy = Math.min(a.max.y, b.max.y) - Math.max(a.min.y, b.min.y);
+  if (oy <= 0) return 0;
+
+  if (isCylA && isCylB) {
+    const cxA = (a.min.x + a.max.x) * 0.5;
+    const czA = (a.min.z + a.max.z) * 0.5;
+    const rA = Math.min(a.max.x - a.min.x, a.max.z - a.min.z) * 0.5;
+    const cxB = (b.min.x + b.max.x) * 0.5;
+    const czB = (b.min.z + b.max.z) * 0.5;
+    const rB = Math.min(b.max.x - b.min.x, b.max.z - b.min.z) * 0.5;
+    const penXZ = rA + rB - Math.hypot(cxA - cxB, czA - czB);
+    return penXZ > 0 ? Math.min(oy, penXZ) : 0;
+  }
+
+  const cyl = isCylA ? a : b;
+  const box = isCylA ? b : a;
+  const cx = (cyl.min.x + cyl.max.x) * 0.5;
+  const cz = (cyl.min.z + cyl.max.z) * 0.5;
+  const r = Math.min(cyl.max.x - cyl.min.x, cyl.max.z - cyl.min.z) * 0.5;
+  const qx = Math.max(box.min.x, Math.min(cx, box.max.x));
+  const qz = Math.max(box.min.z, Math.min(cz, box.max.z));
+  const penXZ = r - Math.hypot(cx - qx, cz - qz);
+  return penXZ > 0 ? Math.min(oy, penXZ) : 0;
 }
 
 function computeObjectBoxExcludingHelpers(root: THREE.Object3D, target: THREE.Box3): THREE.Box3 {
@@ -1074,8 +1112,11 @@ export function attachDirectorLens(
         if (isAncestorOrDescendant(a.object, b.object)) continue;
         if (areLinkedByRelation(a, b)) continue;
 
-        // Fast broad-phase rejection using aggregate AABBs
-        const broadDepth = boxOverlapDepth(a.box, b.box);
+        const shapeA = a.meta?.boundsShape;
+        const shapeB = b.meta?.boundsShape;
+
+        // Fast broad-phase rejection using aggregate AABBs (respecting cylinder hulls)
+        const broadDepth = shapeOverlapDepth(a.box, shapeA, b.box, shapeB);
         if (broadDepth <= OVERLAP_DEPTH_THRESHOLD) continue;
 
         const aNarrow = a.meshes.length > 1 || hasInstancedMesh(a);
@@ -1083,16 +1124,16 @@ export function attachDirectorLens(
 
         let depth = broadDepth;
         if (aNarrow || bNarrow) {
-          // Narrow-phase per-child-mesh & per-instance AABB check so overhanging eaves,
-          // arches, porticoes, L-shaped storefronts, and scattered rings never false-positive
+          // Narrow-phase per-child-mesh & per-instance check so overhanging eaves,
+          // arches, circular terraces, L-shaped storefronts, and scattered rings never false-positive
           const boxesA = aNarrow ? getEntityCollisionBoxes(a) : [a.box];
           const boxesB = bNarrow ? getEntityCollisionBoxes(b) : [b.box];
           depth = 0;
           for (let ia = 0; ia < boxesA.length; ia++) {
             const ba = boxesA[ia];
-            if (boxOverlapDepth(ba, b.box) <= OVERLAP_DEPTH_THRESHOLD) continue;
+            if (shapeOverlapDepth(ba, shapeA, b.box, shapeB) <= OVERLAP_DEPTH_THRESHOLD) continue;
             for (let ib = 0; ib < boxesB.length; ib++) {
-              const d = boxOverlapDepth(ba, boxesB[ib]);
+              const d = shapeOverlapDepth(ba, shapeA, boxesB[ib], shapeB);
               if (d > depth) depth = d;
             }
           }

@@ -1,6 +1,6 @@
 {
   "name": "@stageblock/layout",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Deterministic semantic 3D placement, Poisson-disk scatter, shadow frustum fitting, and obstacle-safe OrbitControls for Three.js",
   "license": "MIT",
   "publishConfig": {

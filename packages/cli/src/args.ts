@@ -8,6 +8,7 @@ const BOOLEAN_FLAGS = new Set([
   'all',
   'install-skill',
   'largest-mesh',
+  'unlock-border',
   'no-tile',
   'help',
   'h',

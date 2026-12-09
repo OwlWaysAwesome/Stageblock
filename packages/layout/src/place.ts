@@ -5,13 +5,18 @@ import {
   type StageblockMeta,
 } from './types.js';
 
+export type PlacementAnchor = 'center' | 'origin';
+
 export interface PlaceOnOptions {
   x?: number;
   z?: number;
   inset?: number;
   sink?: number;
   alignNormal?: number;
+  /** Horizontal reference aligned to `(x, z)`: `'center'` (AABB center, default) or `'origin'` (authored object pivot). */
+  anchor?: PlacementAnchor;
   role?: StageblockMeta['role'];
+  boundsShape?: StageblockMeta['boundsShape'];
 }
 
 export type AlignSide = 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom';
@@ -34,7 +39,10 @@ export interface EmbedIntoOptions {
   z?: number;
   depth: number;
   alignNormal?: number;
+  /** Horizontal reference aligned to `(x, z)`: `'center'` (AABB center, default) or `'origin'` (authored object pivot). */
+  anchor?: PlacementAnchor;
   role?: StageblockMeta['role'];
+  boundsShape?: StageblockMeta['boundsShape'];
 }
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
@@ -216,6 +224,7 @@ function groundObjectOnSurface<T extends THREE.Object3D>(
     inset?: number;
     sink: number;
     alignNormal?: number;
+    anchor?: PlacementAnchor;
   },
 ): SurfaceSample {
   obj.updateWorldMatrix(true, true);
@@ -224,37 +233,38 @@ function groundObjectOnSurface<T extends THREE.Object3D>(
   const surfaceBox = new THREE.Box3().setFromObject(surface);
   const initialObjBox = new THREE.Box3().setFromObject(obj);
   const initialCenter = getWorldCenter(obj, initialObjBox);
+  const anchor: PlacementAnchor = opts.anchor ?? 'center';
+  const initialRef =
+    anchor === 'origin' ? obj.getWorldPosition(new THREE.Vector3()) : initialCenter;
 
-  let targetX = opts.x ?? initialCenter.x;
-  let targetZ = opts.z ?? initialCenter.z;
+  let targetX = opts.x ?? initialRef.x;
+  let targetZ = opts.z ?? initialRef.z;
 
   if (opts.inset !== undefined && !surfaceBox.isEmpty()) {
-    const halfX = initialObjBox.isEmpty()
-      ? 0
-      : (initialObjBox.max.x - initialObjBox.min.x) * 0.5;
-    const halfZ = initialObjBox.isEmpty()
-      ? 0
-      : (initialObjBox.max.z - initialObjBox.min.z) * 0.5;
+    const negExtX = initialObjBox.isEmpty() ? 0 : Math.max(0, initialRef.x - initialObjBox.min.x);
+    const posExtX = initialObjBox.isEmpty() ? 0 : Math.max(0, initialObjBox.max.x - initialRef.x);
+    const negExtZ = initialObjBox.isEmpty() ? 0 : Math.max(0, initialRef.z - initialObjBox.min.z);
+    const posExtZ = initialObjBox.isEmpty() ? 0 : Math.max(0, initialObjBox.max.z - initialRef.z);
 
-    const minX = surfaceBox.min.x + halfX + opts.inset;
-    const maxX = surfaceBox.max.x - halfX - opts.inset;
+    const minX = surfaceBox.min.x + negExtX + opts.inset;
+    const maxX = surfaceBox.max.x - posExtX - opts.inset;
     targetX =
       minX <= maxX
         ? clamp(targetX, minX, maxX)
-        : (surfaceBox.min.x + surfaceBox.max.x) * 0.5;
+        : (surfaceBox.min.x + surfaceBox.max.x) * 0.5 + (negExtX - posExtX) * 0.5;
 
-    const minZ = surfaceBox.min.z + halfZ + opts.inset;
-    const maxZ = surfaceBox.max.z - halfZ - opts.inset;
+    const minZ = surfaceBox.min.z + negExtZ + opts.inset;
+    const maxZ = surfaceBox.max.z - posExtZ - opts.inset;
     targetZ =
       minZ <= maxZ
         ? clamp(targetZ, minZ, maxZ)
-        : (surfaceBox.min.z + surfaceBox.max.z) * 0.5;
+        : (surfaceBox.min.z + surfaceBox.max.z) * 0.5 + (negExtZ - posExtZ) * 0.5;
   }
 
   // Move horizontally first so raycast and grounding match target footprint.
   translateWorld(
     obj,
-    new THREE.Vector3(targetX - initialCenter.x, 0, targetZ - initialCenter.z),
+    new THREE.Vector3(targetX - initialRef.x, 0, targetZ - initialRef.z),
   );
 
   const sample = sampleSurfaceDown(surface, targetX, targetZ, surfaceBox);
@@ -294,6 +304,7 @@ export function place<T extends THREE.Object3D>(obj: T) {
         inset: opts.inset,
         sink,
         alignNormal: opts.alignNormal,
+        anchor: opts.anchor,
       });
 
       const relation: PlacementRelation =
@@ -303,6 +314,7 @@ export function place<T extends THREE.Object3D>(obj: T) {
 
       setStageblockMeta(obj, {
         ...(opts.role !== undefined ? { role: opts.role } : {}),
+        ...(opts.boundsShape !== undefined ? { boundsShape: opts.boundsShape } : {}),
         relation,
       });
 
@@ -451,10 +463,12 @@ export function embed<T extends THREE.Object3D>(obj: T) {
         z: opts.z,
         sink: opts.depth,
         alignNormal: opts.alignNormal,
+        anchor: opts.anchor,
       });
 
       setStageblockMeta(obj, {
         ...(opts.role !== undefined ? { role: opts.role } : {}),
+        ...(opts.boundsShape !== undefined ? { boundsShape: opts.boundsShape } : {}),
         relation: {
           kind: 'embeddedIn',
           targetName: getTargetName(surface),

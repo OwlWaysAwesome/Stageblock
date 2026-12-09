@@ -38,6 +38,10 @@ export interface VolumetricShaftOptions {
   color?: THREE.ColorRepresentation;
   opacity?: number;
   fresnelPower?: number;
+  /** Optional azimuth offset in degrees relative to the sun (clamped to `[-35, 35]`). */
+  azimuthOffsetDeg?: number;
+  /** Optional elevation offset in degrees relative to the sun (clamped to `[-35, 35]`). */
+  elevationOffsetDeg?: number;
 }
 
 export interface CoupledRigHandle {
@@ -82,8 +86,8 @@ const RIG_PRESETS: Record<RigPreset, RigPresetConfig> = {
     sunColor: '#ffba6e',
     sunIntensity: 3.4,
     hemiIntensity: 0.65,
-    skyTopColor: '#1a3868',
-    skyHorizonColor: '#f29b54',
+    skyTopColor: '#12468f',
+    skyHorizonColor: '#f5984c',
     groundColor: '#3a3027',
     fogColor: '#d9b596',
     fogDensity: 0.0052,
@@ -127,18 +131,18 @@ const RIG_PRESETS: Record<RigPreset, RigPresetConfig> = {
   'gallery-matte': {
     sunAzimuthDeg: 32,
     sunElevationDeg: 54,
-    sunColor: '#fff6ea',
+    sunColor: '#fffaf2',
     sunIntensity: 2.5,
-    hemiIntensity: 0.85,
-    skyTopColor: '#cfd6de',
-    skyHorizonColor: '#eceae4',
-    groundColor: '#6e6a64',
-    fogColor: '#e6e4de',
-    fogDensity: 0.003,
+    hemiIntensity: 0.9,
+    skyTopColor: '#e8ecf0',
+    skyHorizonColor: '#f4f3ef',
+    groundColor: '#d6d6d4',
+    fogColor: '#efeee9',
+    fogDensity: 0.0025,
     exposure: 1.0,
     envIntensity: 1.0,
     sunDiscStrength: 2.4,
-    mieStrength: 0.18,
+    mieStrength: 0.16,
   },
 };
 
@@ -189,22 +193,36 @@ function createSkyMaterial(uniforms: {
 
       void main() {
         vec3 dir = normalize(vDir);
+        vec3 sunDir = normalize(uSunDir);
         float h = dir.y;
+        float elev = clamp(h, 0.0, 1.0);
 
-        // Smooth linear HDR sky gradient above horizon, grounded bounce below
-        float skyT = pow(clamp(max(h, 0.0), 0.0001, 1.0), 0.42);
+        // Perceptually balanced twilight gradient: stays crisp cobalt-blue in upper camera view (elev 0.18..0.40)
+        // while keeping warm golden-amber tight along the solar horizon instead of linear-RGB mauve wash.
+        float zenithT = smoothstep(0.03, 0.36, elev);
+        vec3 upperLifted = uTopColor * mix(1.55, 1.0, smoothstep(0.18, 0.72, elev));
+        vec3 midBridge = mix(uHorizonColor, upperLifted, pow(zenithT, 0.68));
+        vec3 upperSky = mix(midBridge, upperLifted, smoothstep(0.16, 0.58, elev));
+
+        // Directional solar-side horizon belt concentrated near the sun azimuth
+        float sunCos = clamp(dot(dir, sunDir), -1.0, 1.0);
+        float sunPos = max(sunCos, 0.0);
+        vec2 dirXZ = normalize(dir.xz + vec2(1e-5, 0.0));
+        vec2 sunXZ = normalize(sunDir.xz + vec2(1e-5, 0.0));
+        float sunAzimuthAlign = clamp(dot(dirXZ, sunXZ) * 0.5 + 0.5, 0.0, 1.0);
+        float horizonBand = pow(1.0 - elev, 6.2);
+        float warmBelt = horizonBand * (0.24 + 0.76 * pow(sunAzimuthAlign, 2.8));
+        upperSky = mix(upperSky, uHorizonColor * 1.12, clamp(warmBelt * 0.75, 0.0, 0.85));
+
         float groundT = smoothstep(-0.22, 0.02, h);
-        vec3 upperSky = mix(uHorizonColor, uTopColor, skyT);
         vec3 baseSky = mix(uGroundColor, upperSky, groundT);
 
         // Coupled Mie scatter halo + crisp solar disc aligned to uSunDir
-        float sunCos = clamp(dot(dir, normalize(uSunDir)), -1.0, 1.0);
-        float sunPos = max(sunCos, 0.0);
-        float horizonGlow = pow(1.0 - clamp(abs(h), 0.0, 1.0), 4.0) * (0.25 + 0.75 * pow(max(sunPos, 0.0001), 3.0));
-        float mieHalo = pow(max(sunPos, 0.0001), 16.0) * uMieStrength;
+        float horizonGlow = pow(1.0 - clamp(abs(h), 0.0, 1.0), 6.5) * (0.10 + 0.90 * pow(max(sunPos, 0.0001), 3.5));
+        float mieHalo = pow(max(sunPos, 0.0001), 24.0) * uMieStrength;
         float sunCore = smoothstep(0.9982, 0.9995, sunCos) * uSunDiscStrength;
 
-        vec3 skyColor = baseSky + uSunColor * (horizonGlow * 0.22 + mieHalo + sunCore);
+        vec3 skyColor = baseSky + uSunColor * (horizonGlow * 0.24 + mieHalo + sunCore);
         gl_FragColor = vec4(max(skyColor, vec3(0.0)), 1.0);
       }
     `,
@@ -313,8 +331,8 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
   const preset: RigPreset = opts.preset ?? 'golden-hour';
   const base = RIG_PRESETS[preset];
 
-  const sunAzimuthDeg = opts.sunAzimuthDeg ?? base.sunAzimuthDeg;
-  const sunElevationDeg = opts.sunElevationDeg ?? base.sunElevationDeg;
+  let currentAzimuthDeg = opts.sunAzimuthDeg ?? base.sunAzimuthDeg;
+  let currentElevationDeg = opts.sunElevationDeg ?? base.sunElevationDeg;
   const sunColor = new THREE.Color(opts.sunColor ?? base.sunColor);
   const sunIntensity = opts.sunIntensity ?? base.sunIntensity;
   const hemiIntensity = opts.hemiIntensity ?? base.hemiIntensity;
@@ -334,7 +352,7 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
     stage.renderer.toneMappingExposure = base.exposure;
   }
 
-  const sunDirection = computeSunDirection(sunAzimuthDeg, sunElevationDeg, new THREE.Vector3());
+  const sunDirection = computeSunDirection(currentAzimuthDeg, currentElevationDeg, new THREE.Vector3());
 
   // 1) Procedural Gradient + Sun-Disc Sky Dome
   const skyUniforms = {
@@ -458,19 +476,33 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
   const fog = new THREE.FogExp2(fogColor, fogDensity);
   stage.scene.fog = fog;
 
-  // 6) Sun-Aligned Volumetric Shafts
+  // 6) Sun-Aligned Volumetric Shafts (with optional clamped angle offset for interior oculi)
   const shafts: THREE.Mesh[] = [];
+  const shaftOffsets = new WeakMap<THREE.Mesh, { azOffset: number; elOffset: number }>();
+  const tmpShaftDir = new THREE.Vector3();
 
   function orientShaftToSun(shaft: THREE.Mesh): void {
     // Cylinder geometry is translated so y=0 is origin and y=-length is beam end,
-    // so aligning local +Y to +sunDirection aims local -Y along -sunDirection.
-    shaft.quaternion.setFromUnitVectors(UP_AXIS, sunDirection);
+    // so aligning local +Y to +shaftDir aims local -Y along -shaftDir.
+    const offset = shaftOffsets.get(shaft);
+    if (offset && (offset.azOffset !== 0 || offset.elOffset !== 0)) {
+      computeSunDirection(
+        currentAzimuthDeg + offset.azOffset,
+        currentElevationDeg + offset.elOffset,
+        tmpShaftDir,
+      );
+      shaft.quaternion.setFromUnitVectors(UP_AXIS, tmpShaftDir);
+    } else {
+      shaft.quaternion.setFromUnitVectors(UP_AXIS, sunDirection);
+    }
   }
 
   function addVolumetricShaft(shaftOpts: VolumetricShaftOptions): THREE.Mesh {
     const length = Math.max(0.1, shaftOpts.length);
     const topRadius = Math.max(0.02, shaftOpts.topRadius);
     const bottomRadius = Math.max(0.02, shaftOpts.bottomRadius);
+    const azOffset = THREE.MathUtils.clamp(shaftOpts.azimuthOffsetDeg ?? 0, -35, 35);
+    const elOffset = THREE.MathUtils.clamp(shaftOpts.elevationOffsetDeg ?? 0, -35, 35);
     const geom = new THREE.CylinderGeometry(topRadius, bottomRadius, length, 28, 1, true);
     geom.translate(0, -length * 0.5, 0);
 
@@ -487,6 +519,7 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
     } else {
       mesh.position.copy(shaftOpts.origin);
     }
+    shaftOffsets.set(mesh, { azOffset, elOffset });
     orientShaftToSun(mesh);
     mesh.castShadow = false;
     mesh.receiveShadow = false;
@@ -503,7 +536,9 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
   }
 
   function setSunAngles(azimuthDeg: number, elevationDeg: number): void {
-    computeSunDirection(azimuthDeg, elevationDeg, sunDirection);
+    currentAzimuthDeg = azimuthDeg;
+    currentElevationDeg = elevationDeg;
+    computeSunDirection(currentAzimuthDeg, currentElevationDeg, sunDirection);
     skyUniforms.uSunDir.value.copy(sunDirection);
     sunLight.position.copy(sunDirection).multiplyScalar(60);
     for (const shaft of shafts) {

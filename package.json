@@ -1,6 +1,6 @@
 {
   "name": "stageblock-monorepo",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -9,6 +9,7 @@
   "scripts": {
     "build": "npm run build --workspaces",
     "test": "npm run test --workspaces",
+    "test:live": "npm --workspace=stageblock run test:live",
     "starter:dev": "npm --prefix starter run dev",
     "starter:build": "npm --prefix starter run build",
     "bundle:demos": "node scripts/bundle-demos.mjs",

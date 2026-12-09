@@ -55,47 +55,6 @@ export interface AssetManifest {
   warnings?: string[];
 }
 
-export interface PackCardResult {
-  status: 'OK';
-  inputPath: string;
-  outputPath: string;
-  manifestPath: string;
-  manifest: AssetManifest;
-  beforeBytes: number;
-  afterBytes: number;
-  width: number;
-  height: number;
-  coveragePct: number;
-  bleedPx: number;
-  warnings?: string[];
-}
-
-export interface SeamMetrics {
-  leftRightMad: number;
-  topBottomMad: number;
-}
-
-export interface PackPbrResult {
-  status: 'OK';
-  albedoInputPath: string;
-  heightInputPath: string;
-  outputDir: string;
-  manifestPath: string;
-  manifest: AssetManifest;
-  size: number;
-  tiled: boolean;
-  normalMeanRGB: [number, number, number];
-  seamBefore: {
-    albedo: SeamMetrics;
-    height: SeamMetrics;
-  };
-  seamAfter: {
-    albedo: SeamMetrics;
-    height: SeamMetrics;
-  };
-  warnings?: string[];
-}
-
 export interface ScoredCandidate {
   id: string;
   name: string;
@@ -139,47 +98,6 @@ export interface FetchSuccessResult {
   manifest: AssetManifest;
   rawBytes?: number;
   beforeTriangles?: number;
-  warnings?: string[];
-}
-
-export interface PackCardResult {
-  status: 'OK';
-  inputPath: string;
-  outputPath: string;
-  manifestPath: string;
-  manifest: AssetManifest;
-  beforeBytes: number;
-  afterBytes: number;
-  width: number;
-  height: number;
-  coveragePct: number;
-  bleedPx: number;
-  warnings?: string[];
-}
-
-export interface SeamMetrics {
-  leftRightMad: number;
-  topBottomMad: number;
-}
-
-export interface PackPbrResult {
-  status: 'OK';
-  albedoInputPath: string;
-  heightInputPath: string;
-  outputDir: string;
-  manifestPath: string;
-  manifest: AssetManifest;
-  size: number;
-  tiled: boolean;
-  normalMeanRGB: [number, number, number];
-  seamBefore: {
-    albedo: SeamMetrics;
-    height: SeamMetrics;
-  };
-  seamAfter: {
-    albedo: SeamMetrics;
-    height: SeamMetrics;
-  };
   warnings?: string[];
 }
 
@@ -243,4 +161,38 @@ export interface PackPbrResult {
     height: SeamMetrics;
   };
   warnings?: string[];
+}
+
+export type DoctorCheckStatus = 'pass' | 'warn' | 'fail';
+
+export interface DoctorCheck {
+  id: string;
+  status: DoctorCheckStatus;
+  message: string;
+}
+
+export interface DoctorAssetEntry {
+  id: string;
+  type: ManifestAssetType;
+  manifestPath: string;
+  totalBytes: number;
+  missingFiles: string[];
+  warnings: string[];
+}
+
+export interface DoctorResult {
+  status: 'OK' | 'WARN' | 'ERROR';
+  cliVersion: string;
+  projectDir: string;
+  assetsDir: string;
+  checks: DoctorCheck[];
+  assets: {
+    exists: boolean;
+    count: number;
+    totalBytes: number;
+    totalMB: number;
+    budgetMB: number;
+    missingFiles: string[];
+    manifests: DoctorAssetEntry[];
+  };
 }

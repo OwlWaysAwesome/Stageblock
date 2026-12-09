@@ -532,11 +532,73 @@ describe('stageblock ingest', () => {
       assert.equal(renamedRes.manifest.license, 'CC0');
       assert.equal(renamedRes.manifest.metrics.resolution, '1k');
 
-      // 3) --largest-mesh overshoot warning must NOT suggest "--largest-mesh" again
+      // 3) --largest-mesh overshoot warning must NOT suggest "--largest-mesh" again, and must suggest --unlock-border
       assert.ok(renamedRes.after.triangles > 4 * 1.25);
       assert.ok(Array.isArray(renamedRes.warnings) && renamedRes.warnings.length === 1);
       assert.ok(!renamedRes.warnings[0].includes('--largest-mesh'));
       assert.ok(renamedRes.warnings[0].includes('lockBorder'));
+      assert.ok(renamedRes.warnings[0].includes('--unlock-border'));
+
+      // 3b) --unlock-border boolean CLI flag parses cleanly and relaxes border locking on an open-border grid mesh
+      const gridGlb = path.join(tmpDir, 'open_grid.glb');
+      const gridDoc = new Document();
+      const gridBuf = gridDoc.createBuffer('gbuf');
+      const gridMat = gridDoc.createMaterial('ground').setRoughnessFactor(0.8);
+      const segs = 32; // 32 * 32 * 2 = 2048 tris with 128 boundary edges
+      const gVerts = new Float32Array((segs + 1) * (segs + 1) * 3);
+      for (let z = 0; z <= segs; z++) {
+        for (let x = 0; x <= segs; x++) {
+          const i = (z * (segs + 1) + x) * 3;
+          gVerts[i] = (x / segs - 0.5) * 4;
+          gVerts[i + 1] = Math.sin(x * 0.4) * Math.cos(z * 0.4) * 0.25;
+          gVerts[i + 2] = (z / segs - 0.5) * 4;
+        }
+      }
+      const gIdx = new Uint16Array(segs * segs * 6);
+      let gi = 0;
+      for (let z = 0; z < segs; z++) {
+        for (let x = 0; x < segs; x++) {
+          const a = z * (segs + 1) + x;
+          const b = a + segs + 1;
+          gIdx[gi++] = a;
+          gIdx[gi++] = b;
+          gIdx[gi++] = a + 1;
+          gIdx[gi++] = b;
+          gIdx[gi++] = b + 1;
+          gIdx[gi++] = a + 1;
+        }
+      }
+      const gPos = gridDoc.createAccessor('gp').setType('VEC3').setArray(gVerts).setBuffer(gridBuf);
+      const gInd = gridDoc.createAccessor('gi').setType('SCALAR').setArray(gIdx).setBuffer(gridBuf);
+      const gMesh = gridDoc.createMesh('grid').addPrimitive(gridDoc.createPrimitive().setAttribute('POSITION', gPos).setIndices(gInd).setMaterial(gridMat));
+      gridDoc.getRoot().setDefaultScene(gridDoc.createScene('s').addChild(gridDoc.createNode('gn').setMesh(gMesh)));
+      await io.write(gridGlb, gridDoc);
+
+      const lockedRes = await ingestAsset({
+        inputPath: gridGlb,
+        outDir: path.join(tmpDir, 'grid-locked'),
+        name: 'grid_locked',
+        maxTris: 60,
+      });
+      const { stdout: unlockedOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'ingest',
+        gridGlb,
+        '--out',
+        path.join(tmpDir, 'grid-unlocked'),
+        '--name',
+        'grid_unlocked',
+        '--max-tris',
+        '60',
+        '--unlock-border',
+        '--json',
+      ]);
+      const unlockedRes = JSON.parse(unlockedOut) as IngestResult;
+      assert.equal(unlockedRes.status, 'OK');
+      assert.ok(
+        unlockedRes.after.triangles < lockedRes.after.triangles,
+        `Expected --unlock-border (${unlockedRes.after.triangles}) < lockBorder (${lockedRes.after.triangles})`,
+      );
 
       // 4) Explicit source/license overrides still win over preserved manifest
       const overrideRes = await ingestAsset({

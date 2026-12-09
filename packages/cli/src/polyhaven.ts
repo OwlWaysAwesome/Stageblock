@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import { ingestAsset } from './ingest.js';
+import { CLI_VERSION } from './version.js';
 import type {
   AssetManifest,
   AssetType,
@@ -14,7 +15,7 @@ import type {
 } from './types.js';
 
 const POLYHAVEN_API = 'https://api.polyhaven.com';
-const USER_AGENT = 'Stageblock-CLI/0.2';
+const USER_AGENT = `Stageblock-CLI/${CLI_VERSION}`;
 const CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_DOWNLOAD_MB = 40;
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -31,6 +32,7 @@ export interface FetchOptions {
   timeoutMs?: number;
   nodeName?: string;
   largestMesh?: boolean;
+  unlockBorder?: boolean;
   cacheDir?: string;
 }
 
@@ -191,7 +193,97 @@ export const SYNONYM_GROUPS: Record<string, readonly string[]> = {
   lichen: ['moss', 'mossy', 'rock'],
   plaster: ['stucco', 'wall', 'concrete'],
   stucco: ['plaster', 'wall', 'concrete'],
+  concrete: ['cement', 'plaster', 'stucco'],
+  cement: ['concrete', 'plaster'],
+  steel: ['metal', 'iron', 'aluminum'],
+  aluminum: ['metal', 'steel'],
+  chrome: ['metal', 'steel'],
+  smooth: ['clean', 'polished', 'flat'],
 };
+
+const CLEAN_FINISH_QUALIFIERS = new Set([
+  'smooth',
+  'clean',
+  'bare',
+  'polished',
+  'brushed',
+  'honed',
+  'raw',
+  'new',
+  'satin',
+  'flat',
+]);
+
+// Undesired texture condition/pattern tags penalized when NOT explicitly queried.
+const STRONG_NEGATIVE_TEXTURE_TAGS = new Set([
+  'rust',
+  'rusty',
+  'corroded',
+  'corrode',
+  'oxidized',
+  'verdigris',
+  'patina',
+  'diamond',
+  'tread',
+  'corrugated',
+  'checkered',
+  'perforated',
+  'grate',
+  'shutter',
+]);
+
+const MODERATE_NEGATIVE_TEXTURE_TAGS = new Set([
+  'dirty',
+  'dirt',
+  'grime',
+  'grimy',
+  'damaged',
+  'damage',
+  'peeling',
+  'painted',
+  'paint',
+  'green',
+  'blue',
+  'red',
+  'yellow',
+  'moss',
+  'mold',
+  'algae',
+  'burned',
+  'charred',
+]);
+
+function computeTextureNegativePenalty(
+  queryTokenSet: Set<string>,
+  hasCleanQualifier: boolean,
+  idAndNameTokens: Set<string>,
+  tagTokens: Set<string>,
+): number {
+  let penalty = 0;
+  const multiplier = hasCleanQualifier ? 1.85 : 1.0;
+
+  for (const bad of STRONG_NEGATIVE_TEXTURE_TAGS) {
+    const badStem = stemToken(bad);
+    if (queryTokenSet.has(bad) || queryTokenSet.has(badStem)) continue;
+    if (idAndNameTokens.has(bad) || idAndNameTokens.has(badStem)) {
+      penalty += 7.5 * multiplier;
+    } else if (tagTokens.has(bad) || tagTokens.has(badStem)) {
+      penalty += 5.0 * multiplier;
+    }
+  }
+
+  for (const bad of MODERATE_NEGATIVE_TEXTURE_TAGS) {
+    const badStem = stemToken(bad);
+    if (queryTokenSet.has(bad) || queryTokenSet.has(badStem)) continue;
+    if (idAndNameTokens.has(bad) || idAndNameTokens.has(badStem)) {
+      penalty += 4.5 * multiplier;
+    } else if (tagTokens.has(bad) || tagTokens.has(badStem)) {
+      penalty += 2.5 * multiplier;
+    }
+  }
+
+  return penalty;
+}
 
 function getSynonymsForToken(qt: string, qs: string): readonly string[] {
   return SYNONYM_GROUPS[qt] ?? SYNONYM_GROUPS[qs] ?? [];
@@ -307,12 +399,23 @@ export function rankCatalog(
       ? nonNumericTokens[nonNumericTokens.length - 1]
       : queryTokens[queryTokens.length - 1];
 
+  const queryTokenSet = new Set<string>();
+  for (const qt of queryTokens) {
+    queryTokenSet.add(qt);
+    queryTokenSet.add(stemToken(qt));
+  }
+  const hasCleanQualifier = queryTokens.some(
+    (qt) => CLEAN_FINISH_QUALIFIERS.has(qt) || CLEAN_FINISH_QUALIFIERS.has(stemToken(qt)),
+  );
+
   interface InternalScored extends ScoredCandidate {
     rawScore: number;
+    positiveScore: number;
     exactName: boolean;
     directHits: number;
     strongHits: number;
     headMatched: boolean;
+    headMatchedOrSyn: boolean;
     coverage: number;
   }
 
@@ -323,14 +426,16 @@ export function rankCatalog(
     const exactName = name.toLowerCase() === normName;
     const idTokens = buildTokenSet([id]);
     const nameTokens = buildTokenSet([name]);
+    const idAndNameTokens = new Set<string>([...idTokens, ...nameTokens]);
     const tagTokens = buildTokenSet(entry.tags ?? []);
     const catTokens = buildTokenSet(entry.categories ?? []);
 
-    let rawScore = exactName ? 500 : 0;
+    let positiveScore = exactName ? 500 : 0;
     const matchedTokens: string[] = [];
     let directHits = 0;
     let strongHits = 0;
     let headMatched = exactName;
+    let headMatchedOrSyn = exactName;
 
     for (const qt of queryTokens) {
       const qs = stemToken(qt);
@@ -379,17 +484,32 @@ export function rankCatalog(
       }
 
       if (tokScore > 0) {
-        rawScore += tokScore;
+        positiveScore += tokScore;
         matchedTokens.push(qt);
         if (isDirect) directHits++;
         if (isStrong) strongHits++;
         if (qt === headToken && isStrong) {
           headMatched = true;
         }
+        if (qt === headToken && (isStrong || tokScore >= 3.5)) {
+          headMatchedOrSyn = true;
+        }
       }
     }
 
-    if (rawScore <= 0) continue;
+    if (positiveScore <= 0) continue;
+
+    // For multi-token texture queries, require the head material noun (or its synonym) to match
+    // so modifier-only collisions (e.g. "brushed brass" -> "brushed_concrete_04") are rejected.
+    if (type === 'texture' && !exactName && queryTokens.length >= 2 && !headMatchedOrSyn) {
+      continue;
+    }
+
+    const penalty =
+      type === 'texture' && !exactName
+        ? computeTextureNegativePenalty(queryTokenSet, hasCleanQualifier, idAndNameTokens, tagTokens)
+        : 0;
+    const rawScore = positiveScore - penalty;
 
     const coverage = matchedTokens.length / queryTokens.length;
     const downloads = entry.download_count ?? 0;
@@ -401,6 +521,7 @@ export function rankCatalog(
       name,
       score: totalScore,
       rawScore,
+      positiveScore,
       matchedTokens,
       categories: entry.categories ?? [],
       tags: entry.tags ?? [],
@@ -408,6 +529,7 @@ export function rankCatalog(
       directHits,
       strongHits,
       headMatched,
+      headMatchedOrSyn,
       coverage,
     });
   }
@@ -1050,6 +1172,7 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
     mood: options.mood,
     nodeName: options.nodeName,
     largestMesh: options.largestMesh,
+    unlockBorder: options.unlockBorder,
     source: 'polyhaven',
     license: 'CC0',
     resolution: pickedRes.res,
