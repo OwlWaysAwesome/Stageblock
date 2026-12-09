@@ -1,0 +1,56 @@
+{
+  "id": "boulder_mossy",
+  "source": "local",
+  "type": "model",
+  "license": "custom",
+  "files": {
+    "glb": "boulder_mossy.glb"
+  },
+  "metrics": {
+    "totalBytes": 279432,
+    "triangles": 7362,
+    "textures": 3
+  },
+  "bounds": {
+    "size": [
+      1.895,
+      1.5,
+      2.737
+    ],
+    "min": [
+      -0.9475,
+      0,
+      -1.3685
+    ],
+    "max": [
+      0.9475,
+      1.5,
+      1.3685
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      1.5,
+      0
+    ],
+    "front": [
+      0,
+      0.75,
+      1.3685
+    ],
+    "back": [
+      0,
+      0.75,
+      -1.3685
+    ]
+  },
+  "warnings": [
+    "Simplified triangle count (7362) exceeded --max-tris 1800 by >25% across 1 mesh node(s). Consider using --largest-mesh to isolate the primary mesh or tighter scatter counts."
+  ]
+}

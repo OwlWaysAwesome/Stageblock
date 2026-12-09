@@ -1,0 +1,16 @@
+{
+  "id": "cobblestone_floor_04",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "cobblestone_floor_04_diff.webp",
+    "normal": "cobblestone_floor_04_nor_gl.webp",
+    "arm": "cobblestone_floor_04_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 544536,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

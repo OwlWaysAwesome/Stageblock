@@ -1,0 +1,16 @@
+{
+  "id": "dark_wooden_planks",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "dark_wooden_planks_diff.webp",
+    "normal": "dark_wooden_planks_nor_gl.webp",
+    "arm": "dark_wooden_planks_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 277210,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

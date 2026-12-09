@@ -1,0 +1,13 @@
+{
+  "id": "overcast_soil_puresky",
+  "source": "polyhaven",
+  "type": "hdri",
+  "license": "CC0",
+  "files": {
+    "hdri": "overcast_soil_puresky.hdr"
+  },
+  "metrics": {
+    "totalBytes": 1195816,
+    "resolution": "1k"
+  }
+}

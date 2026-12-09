@@ -1,0 +1,16 @@
+{
+  "id": "dark_rock",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "dark_rock_diff.webp",
+    "normal": "dark_rock_nor_gl.webp",
+    "arm": "dark_rock_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 339574,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

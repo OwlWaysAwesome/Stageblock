@@ -1,0 +1,16 @@
+{
+  "id": "roof_tiles",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "roof_tiles_diff.webp",
+    "normal": "roof_tiles_nor_gl.webp",
+    "arm": "roof_tiles_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 691244,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

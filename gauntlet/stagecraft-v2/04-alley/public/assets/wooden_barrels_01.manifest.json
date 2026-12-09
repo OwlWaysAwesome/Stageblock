@@ -1,0 +1,56 @@
+{
+  "id": "wooden_barrels_01",
+  "source": "local",
+  "type": "model",
+  "license": "custom",
+  "files": {
+    "glb": "wooden_barrels_01.glb"
+  },
+  "metrics": {
+    "totalBytes": 148492,
+    "triangles": 3023,
+    "textures": 3
+  },
+  "bounds": {
+    "size": [
+      0.6886,
+      0.85,
+      0.6904
+    ],
+    "min": [
+      -0.3443,
+      0,
+      -0.3452
+    ],
+    "max": [
+      0.3443,
+      0.85,
+      0.3452
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.85,
+      0
+    ],
+    "front": [
+      0,
+      0.425,
+      0.3452
+    ],
+    "back": [
+      0,
+      0.425,
+      -0.3452
+    ]
+  },
+  "warnings": [
+    "Simplified triangle count (3023) exceeded --max-tris 1800 by >25% across 1 mesh node(s). Consider using --largest-mesh to isolate the primary mesh or tighter scatter counts."
+  ]
+}

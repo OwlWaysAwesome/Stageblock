@@ -1,0 +1,16 @@
+{
+  "id": "pine_bark",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "pine_bark_diff.webp",
+    "normal": "pine_bark_nor_gl.webp",
+    "arm": "pine_bark_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 597562,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

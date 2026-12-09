@@ -1,0 +1,16 @@
+{
+  "id": "weathered_brown_planks",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "weathered_brown_planks_diff.webp",
+    "normal": "weathered_brown_planks_nor_gl.webp",
+    "arm": "weathered_brown_planks_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 431482,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

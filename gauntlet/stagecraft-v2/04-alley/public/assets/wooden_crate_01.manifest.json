@@ -1,0 +1,53 @@
+{
+  "id": "wooden_crate_01",
+  "source": "local",
+  "type": "model",
+  "license": "custom",
+  "files": {
+    "glb": "wooden_crate_01.glb"
+  },
+  "metrics": {
+    "totalBytes": 114248,
+    "triangles": 1600,
+    "textures": 3
+  },
+  "bounds": {
+    "size": [
+      1.4088,
+      0.55,
+      0.6954
+    ],
+    "min": [
+      -0.7044,
+      0,
+      -0.3477
+    ],
+    "max": [
+      0.7044,
+      0.55,
+      0.3477
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.55,
+      0
+    ],
+    "front": [
+      0,
+      0.275,
+      0.3477
+    ],
+    "back": [
+      0,
+      0.275,
+      -0.3477
+    ]
+  }
+}
