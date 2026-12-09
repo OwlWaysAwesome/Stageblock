@@ -1,6 +1,14 @@
 #!/usr/bin/env node
-import { getBoolFlag, getNumberFlag, getStringFlag, parseArgv } from './args.js';
+import {
+  getBoolFlag,
+  getNonNegativeNumberFlag,
+  getNumberFlag,
+  getStringFlag,
+  parseArgv,
+} from './args.js';
 import { ingestAsset } from './ingest.js';
+import { packCard } from './packCard.js';
+import { packPbr } from './packPbr.js';
 import { fetchAsset } from './polyhaven.js';
 import { addBlocks, initProject } from './scaffold.js';
 import {
@@ -10,9 +18,9 @@ import {
   type MoodPreset,
 } from './types.js';
 
-const VERSION = '0.2.1';
+const VERSION = '0.3.0';
 
-const HELP_TEXT = `stageblock v${VERSION} — CC0 3D asset pipeline & Stage Kit CLI
+const HELP_TEXT = `stageblock v${VERSION} — CC0 & hybrid 3D asset pipeline + Stage Kit CLI
 
 Usage:
   stageblock fetch <query> [--type hdri|texture|model] [--res 1k|2k] [--out <dir>]
@@ -22,6 +30,12 @@ Usage:
   stageblock ingest <input.glb|.gltf> [--out <dir>] [--name <id>] [--height <m>]
                                       [--max-tris <n>] [--max-tex <px>] [--mood <preset>]
                                       [--node <name>] [--largest-mesh] [--json]
+  stageblock pack-card <input.png> [--out <dir>] [--name <id>] [--size <px>]
+                                   [--bleed-px <n>] [--alpha-test <n>] [--json]
+  stageblock pack-pbr --albedo <file> --height <file> [--out <dir>] [--name <id>]
+                      [--size <px>] [--normal-strength <n>] [--roughness-min <n>]
+                      [--roughness-max <n>] [--metalness <n>] [--no-tile]
+                      [--mood <preset>] [--json]
   stageblock init [--dir <path>] [--install-skill] [--registry <dir>] [--json]
   stageblock add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
 
@@ -244,6 +258,91 @@ async function main(): Promise<void> {
       console.log(`Added ${result.added.length} Stageblock block(s) into ${result.blocksDir}:`);
       for (const item of result.added) {
         console.log(`  - ${item.name} -> ${item.destPath}`);
+      }
+      return;
+    }
+
+    if (command === 'pack-card') {
+      const inputPath = positionals[1];
+      if (!inputPath) {
+        throw new Error('Missing <input.png>. Usage: stageblock pack-card <input.png> [--out <dir>]');
+      }
+      const outDir = getStringFlag(flags, 'out') ?? './assets';
+      const name = getStringFlag(flags, 'name');
+      const size = getNumberFlag(flags, 'size');
+      const bleedPx = getNonNegativeNumberFlag(flags, 'bleed-px');
+      const alphaTest = getNumberFlag(flags, 'alpha-test');
+
+      const result = await packCard({
+        inputPath,
+        outDir,
+        name,
+        size,
+        bleedPx,
+        alphaTest,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      console.log(`Packed RGBA card "${result.manifest.id}" -> ${result.outputPath}`);
+      console.log(`  Manifest: ${result.manifestPath}`);
+      console.log(`  Size:     ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)} (${result.width}x${result.height})`);
+      console.log(`  Coverage: ${result.coveragePct}% opaque (bleed=${result.bleedPx}px, alphaTest=${result.manifest.card?.alphaTest})`);
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:  ${w}`);
+      }
+      return;
+    }
+
+    if (command === 'pack-pbr') {
+      const albedoPath = getStringFlag(flags, 'albedo');
+      const heightPath = getStringFlag(flags, 'height');
+      if (!albedoPath || !heightPath) {
+        throw new Error(
+          'Missing --albedo or --height. Usage: stageblock pack-pbr --albedo <file> --height <file> [--out <dir>]',
+        );
+      }
+      const outDir = getStringFlag(flags, 'out') ?? './assets';
+      const name = getStringFlag(flags, 'name');
+      const size = getNumberFlag(flags, 'size');
+      const normalStrength = getNumberFlag(flags, 'normal-strength');
+      const roughnessMin = getNonNegativeNumberFlag(flags, 'roughness-min');
+      const roughnessMax = getNonNegativeNumberFlag(flags, 'roughness-max');
+      const metalness = getNonNegativeNumberFlag(flags, 'metalness');
+      const noTile = getBoolFlag(flags, 'no-tile');
+      const mood = parseMood(getStringFlag(flags, 'mood'));
+
+      const result = await packPbr({
+        albedoPath,
+        heightPath,
+        outDir,
+        name,
+        size,
+        normalStrength,
+        roughnessMin,
+        roughnessMax,
+        metalness,
+        tile: !noTile,
+        mood,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      console.log(`Packed PBR set "${result.manifest.id}" (${result.size}px) -> ${result.outputDir}`);
+      console.log(`  Manifest:    ${result.manifestPath}`);
+      console.log(`  Size:        ${formatBytes(result.manifest.metrics.totalBytes)} (3 WebP maps)`);
+      console.log(`  Normal Mean: RGB(${result.normalMeanRGB.join(', ')})`);
+      console.log(
+        `  Seam L/R:    ${result.seamBefore.albedo.leftRightMad} -> ${result.seamAfter.albedo.leftRightMad}`,
+      );
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:     ${w}`);
       }
       return;
     }

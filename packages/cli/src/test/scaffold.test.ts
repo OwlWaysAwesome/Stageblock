@@ -36,6 +36,7 @@ describe('stageblock init & add', () => {
         'rig.ts': 'export const rig = true;\n',
         'weathering.ts': 'export const weathering = true;\n',
         'water.ts': 'export const water = true;\n',
+        'foliage.ts': 'export const foliage = true;\n',
         'lens.ts': 'export const lens = true;\n',
         'index.ts': "export * from './stage';\n",
       };
@@ -59,6 +60,7 @@ describe('stageblock init & add', () => {
       const initRes = JSON.parse(initOut) as InitResult;
       assert.equal(initRes.status, 'OK');
       assert.deepEqual(initRes.availableBlocks, [
+        'foliage',
         'lens',
         'rig',
         'stage',
@@ -70,20 +72,21 @@ describe('stageblock init & add', () => {
       const copiedSkill = await fs.readFile(initRes.installedSkillPath, 'utf8');
       assert.equal(copiedSkill, skillContent);
 
-      // Verify stageblock.json bumped to 0.2.1 and vite.config.ts auto-emitted
+      // Verify stageblock.json bumped to 0.3.0 and vite.config.ts auto-emitted
       const cfg = JSON.parse(await fs.readFile(initRes.configPath, 'utf8')) as { version: string };
-      assert.equal(cfg.version, '0.2.1');
+      assert.equal(cfg.version, '0.3.0');
       assert.equal(initRes.viteConfigPath, path.join(projectDir, 'vite.config.ts'));
       assert.equal(initRes.warnings, undefined);
       const viteCfg = await fs.readFile(initRes.viteConfigPath!, 'utf8');
       assert.ok(viteCfg.includes("dedupe: ['three']"), `Expected dedupe in vite.config.ts, got:\n${viteCfg}`);
 
-      // 2) add specific blocks: stage rig
+      // 2) add specific blocks: stage rig foliage
       const { stdout: addSubsetOut } = await execFileAsync(process.execPath, [
         CLI_ENTRY,
         'add',
         'stage',
         'rig',
+        'foliage',
         '--dir',
         projectDir,
         '--registry',
@@ -94,7 +97,7 @@ describe('stageblock init & add', () => {
       assert.equal(subsetRes.status, 'OK');
       assert.deepEqual(
         subsetRes.added.map((a) => a.name),
-        ['stage', 'rig'],
+        ['stage', 'rig', 'foliage'],
       );
       assert.equal(
         await fs.readFile(path.join(projectDir, 'src', 'stageblock', 'stage.ts'), 'utf8'),
@@ -103,6 +106,10 @@ describe('stageblock init & add', () => {
       assert.equal(
         await fs.readFile(path.join(projectDir, 'src', 'stageblock', 'rig.ts'), 'utf8'),
         blocks['rig.ts'],
+      );
+      assert.equal(
+        await fs.readFile(path.join(projectDir, 'src', 'stageblock', 'foliage.ts'), 'utf8'),
+        blocks['foliage.ts'],
       );
       await assert.rejects(
         fs.access(path.join(projectDir, 'src', 'stageblock', 'water.ts')),
@@ -121,7 +128,7 @@ describe('stageblock init & add', () => {
       ]);
       const allRes = JSON.parse(addAllOut) as AddResult;
       assert.equal(allRes.status, 'OK');
-      assert.equal(allRes.added.length, 6);
+      assert.equal(allRes.added.length, 7);
       for (const [file, content] of Object.entries(blocks)) {
         const dest = path.join(projectDir, 'src', 'stageblock', file);
         assert.equal(await fs.readFile(dest, 'utf8'), content);
@@ -206,10 +213,11 @@ describe('stageblock init & add', () => {
     }
   });
 
-  it('prefers bundled package-local registry/blocks and SKILL.md when no override is given', async () => {
+  it('prefers bundled package-local registry/blocks (including foliage.ts) and SKILL.md when no override is given', async () => {
     const cliRoot = path.resolve(__dirname, '../..');
     const registryDir = await resolveRegistryDir();
     assert.equal(registryDir, path.join(cliRoot, 'registry', 'blocks'));
+    await fs.access(path.join(registryDir, 'foliage.ts'));
 
     const skillPath = await resolveSkillPath(registryDir);
     assert.equal(skillPath, path.join(cliRoot, 'skills', 'stageblock', 'SKILL.md'));

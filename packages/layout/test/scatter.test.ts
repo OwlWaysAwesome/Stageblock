@@ -373,4 +373,46 @@ describe('scatter()', () => {
     assert.ok(disjoint instanceof THREE.InstancedMesh);
     assert.equal(disjoint.count, 0, 'disjoint slopeRange + maxSlopeDeg must return 0 instances');
   });
+
+  it('forwards customDepthMaterial and customDistanceMaterial onto generated InstancedMesh(es)', () => {
+    const bounds = { minX: -4, maxX: 4, minZ: -4, maxZ: 4 };
+    const customDepth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+    const customDist = new THREE.MeshDistanceMaterial();
+
+    const singleTemplate = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshStandardMaterial(),
+    );
+    singleTemplate.customDepthMaterial = customDepth;
+    singleTemplate.customDistanceMaterial = customDist;
+
+    const singleOut = scatter(singleTemplate, bounds, {
+      count: 4,
+      minSpacing: 1.0,
+      seed: 'depth-single',
+    });
+    assert.ok(singleOut instanceof THREE.InstancedMesh);
+    assert.equal(singleOut.customDepthMaterial, customDepth);
+    assert.equal(singleOut.customDistanceMaterial, customDist);
+
+    const groupTemplate = new THREE.Group();
+    const cardA = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshStandardMaterial());
+    cardA.name = 'card_a';
+    cardA.customDepthMaterial = customDepth;
+    const cardB = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1, 0.1), new THREE.MeshStandardMaterial());
+    cardB.name = 'trunk_b';
+    groupTemplate.add(cardA, cardB);
+
+    const groupOut = scatter(groupTemplate, bounds, {
+      count: 4,
+      minSpacing: 1.0,
+      seed: 'depth-group',
+    });
+    assert.ok(groupOut instanceof THREE.Group);
+    assert.equal(groupOut.children.length, 2);
+    const outA = groupOut.children[0] as THREE.InstancedMesh;
+    const outB = groupOut.children[1] as THREE.InstancedMesh;
+    assert.equal(outA.customDepthMaterial, customDepth);
+    assert.equal(outB.customDepthMaterial, undefined);
+  });
 });

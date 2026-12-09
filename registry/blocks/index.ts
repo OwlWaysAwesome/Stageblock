@@ -34,6 +34,13 @@ export {
 } from './water';
 
 export {
+  createFoliageCards,
+  type FoliageCardHandle,
+  type FoliageCardMode,
+  type FoliageCardOptions,
+} from './foliage';
+
+export {
   attachDirectorLens,
   type AuditReport,
   type DirectorLensHandle,

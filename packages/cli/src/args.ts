@@ -8,6 +8,7 @@ const BOOLEAN_FLAGS = new Set([
   'all',
   'install-skill',
   'largest-mesh',
+  'no-tile',
   'help',
   'h',
   'version',
@@ -89,6 +90,19 @@ export function getNumberFlag(
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0) {
     throw new Error(`Invalid numeric value for --${name}: "${raw}"`);
+  }
+  return num;
+}
+
+export function getNonNegativeNumberFlag(
+  flags: Record<string, string | boolean>,
+  name: string,
+): number | undefined {
+  const raw = getStringFlag(flags, name);
+  if (raw === undefined) return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`Invalid numeric value for --${name}: "${raw}" (must be >= 0)`);
   }
   return num;
 }

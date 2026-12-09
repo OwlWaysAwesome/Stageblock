@@ -160,7 +160,7 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
   }
 
   const config: StageblockConfig = {
-    version: '0.2.1',
+    version: '0.3.0',
     blocksDir: 'src/stageblock',
     installedBlocks: existingBlocks,
   };
@@ -284,7 +284,7 @@ export async function addBlocks(options: AddOptions): Promise<AddResult> {
       );
       for (const item of added) merged.add(item.name);
       const updated: StageblockConfig = {
-        version: parsed.version ?? '0.2.0',
+        version: parsed.version ?? '0.3.0',
         blocksDir: parsed.blocksDir ?? 'src/stageblock',
         installedBlocks: Array.from(merged),
       };

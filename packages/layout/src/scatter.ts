@@ -527,6 +527,12 @@ export function scatter(
     );
     im.castShadow = opts.castShadow ?? entry.mesh.castShadow;
     im.receiveShadow = opts.receiveShadow ?? entry.mesh.receiveShadow;
+    if (entry.mesh.customDepthMaterial) {
+      im.customDepthMaterial = entry.mesh.customDepthMaterial;
+    }
+    if (entry.mesh.customDistanceMaterial) {
+      im.customDistanceMaterial = entry.mesh.customDistanceMaterial;
+    }
 
     const finalMat = new THREE.Matrix4();
     for (let i = 0; i < samples.length; i++) {

@@ -1,0 +1,493 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import sharp from 'sharp';
+import type { AssetManifest, MoodPreset, PackPbrResult, SeamMetrics } from './types.js';
+
+export interface PackPbrOptions {
+  albedoPath: string;
+  heightPath: string;
+  outDir: string;
+  name?: string;
+  size?: number;
+  normalStrength?: number;
+  roughnessMin?: number;
+  roughnessMax?: number;
+  metalness?: number;
+  tile?: boolean;
+  mood?: MoodPreset;
+}
+
+interface AlbedoLumBounds {
+  minLum: number;
+  maxLum: number;
+}
+
+const DEFAULT_LUM_BOUNDS: AlbedoLumBounds = { minLum: 0.04, maxLum: 0.88 };
+const MOOD_LUM_BOUNDS: Record<MoodPreset, AlbedoLumBounds> = {
+  'golden-hour': { minLum: 0.04, maxLum: 0.90 },
+  'overcast-mist': { minLum: 0.05, maxLum: 0.86 },
+  'nocturnal-neon': { minLum: 0.04, maxLum: 0.78 },
+  'gallery-matte': { minLum: 0.05, maxLum: 0.88 },
+};
+
+function sanitizePbrId(raw: string): string {
+  const stem = path
+    .basename(raw, path.extname(raw))
+    .replace(/(_albedo|_diff|_diffuse|_col|_color)$/i, '');
+  const clean = stem
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return clean || 'material';
+}
+
+function srgbToLinear(c: number): number {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function linearToSrgb(c: number): number {
+  const clamped = Math.max(0, Math.min(1, c));
+  return clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+}
+
+function clampAlbedoLuminance(rgb: Uint8Array, bounds: AlbedoLumBounds): void {
+  for (let i = 0; i < rgb.length; i += 3) {
+    const lr = srgbToLinear(rgb[i] / 255);
+    const lg = srgbToLinear(rgb[i + 1] / 255);
+    const lb = srgbToLinear(rgb[i + 2] / 255);
+    const lum = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+
+    let scale = 1;
+    if (lum > bounds.maxLum) {
+      scale = bounds.maxLum / Math.max(lum, 1e-6);
+    } else if (lum < bounds.minLum) {
+      if (lum > 1e-5) {
+        scale = bounds.minLum / lum;
+      } else {
+        const floorSrgb = Math.round(linearToSrgb(bounds.minLum) * 255);
+        rgb[i] = floorSrgb;
+        rgb[i + 1] = floorSrgb;
+        rgb[i + 2] = floorSrgb;
+        continue;
+      }
+    }
+
+    if (scale !== 1) {
+      rgb[i] = Math.max(0, Math.min(255, Math.round(linearToSrgb(lr * scale) * 255)));
+      rgb[i + 1] = Math.max(0, Math.min(255, Math.round(linearToSrgb(lg * scale) * 255)));
+      rgb[i + 2] = Math.max(0, Math.min(255, Math.round(linearToSrgb(lb * scale) * 255)));
+    }
+  }
+}
+
+function measureSeamMetrics(buf: Uint8Array, size: number, channels: number): SeamMetrics {
+  let lrSum = 0;
+  for (let y = 0; y < size; y++) {
+    const l = (y * size + 0) * channels;
+    const r = (y * size + (size - 1)) * channels;
+    for (let c = 0; c < channels; c++) {
+      lrSum += Math.abs(buf[l + c] - buf[r + c]);
+    }
+  }
+
+  let tbSum = 0;
+  for (let x = 0; x < size; x++) {
+    const t = (0 * size + x) * channels;
+    const b = ((size - 1) * size + x) * channels;
+    for (let c = 0; c < channels; c++) {
+      tbSum += Math.abs(buf[t + c] - buf[b + c]);
+    }
+  }
+
+  return {
+    leftRightMad: Number((lrSum / (size * channels)).toFixed(3)),
+    topBottomMad: Number((tbSum / (size * channels)).toFixed(3)),
+  };
+}
+
+function periodicHarmonic(coord: number, period: number, phaseOffset: number): number {
+  const t = (2 * Math.PI * coord) / period;
+  const v =
+    0.55 * Math.sin(3 * t + phaseOffset) +
+    0.30 * Math.sin(7 * t + phaseOffset * 1.7 + 1.1) +
+    0.15 * Math.sin(13 * t + phaseOffset * 2.3 + 2.4);
+  return Math.max(-1, Math.min(1, v));
+}
+
+function applySeparableToroidalBlend(
+  albedo: Uint8Array,
+  height: Uint8Array,
+  size: number,
+): { albedo: Uint8Array; height: Uint8Array } {
+  const half = Math.floor(size / 2);
+  const baseBand = Math.max(8, Math.round(size * 0.16));
+
+  // Pass 1: roll horizontally by size/2, blend full-height across x = half using vertically periodic noise
+  const albedoP1 = new Uint8Array(albedo.length);
+  const heightP1 = new Uint8Array(height.length);
+
+  for (let y = 0; y < size; y++) {
+    const noiseY = periodicHarmonic(y, size, 0.4);
+    const localBand = baseBand * (0.76 + 0.24 * noiseY);
+    const rowOff = y * size;
+
+    for (let x = 0; x < size; x++) {
+      const rx = (x + half) % size;
+      const dist = Math.abs(x - half);
+      let w = 0;
+      if (dist < localBand) {
+        w = 0.5 + 0.5 * Math.cos((Math.PI * dist) / localBand);
+      }
+
+      const dstIdx = rowOff + x;
+      const rolledIdx = rowOff + rx;
+
+      heightP1[dstIdx] = Math.round(height[rolledIdx] * (1 - w) + height[dstIdx] * w);
+
+      const d3 = dstIdx * 3;
+      const r3 = rolledIdx * 3;
+      albedoP1[d3] = Math.round(albedo[r3] * (1 - w) + albedo[d3] * w);
+      albedoP1[d3 + 1] = Math.round(albedo[r3 + 1] * (1 - w) + albedo[d3 + 1] * w);
+      albedoP1[d3 + 2] = Math.round(albedo[r3 + 2] * (1 - w) + albedo[d3 + 2] * w);
+    }
+  }
+
+  // Pass 2: roll Pass 1 vertically by size/2, blend full-width across y = half using horizontally periodic noise
+  const albedoP2 = new Uint8Array(albedo.length);
+  const heightP2 = new Uint8Array(height.length);
+
+  const localBandsX = new Float32Array(size);
+  for (let x = 0; x < size; x++) {
+    const noiseX = periodicHarmonic(x, size, 1.9);
+    localBandsX[x] = baseBand * (0.76 + 0.24 * noiseX);
+  }
+
+  for (let y = 0; y < size; y++) {
+    const ry = (y + half) % size;
+    const dist = Math.abs(y - half);
+    const dstRow = y * size;
+    const rolledRow = ry * size;
+
+    for (let x = 0; x < size; x++) {
+      const localBand = localBandsX[x];
+      let w = 0;
+      if (dist < localBand) {
+        w = 0.5 + 0.5 * Math.cos((Math.PI * dist) / localBand);
+      }
+
+      const dstIdx = dstRow + x;
+      const rolledIdx = rolledRow + x;
+
+      heightP2[dstIdx] = Math.round(heightP1[rolledIdx] * (1 - w) + heightP1[dstIdx] * w);
+
+      const d3 = dstIdx * 3;
+      const r3 = rolledIdx * 3;
+      albedoP2[d3] = Math.round(albedoP1[r3] * (1 - w) + albedoP1[d3] * w);
+      albedoP2[d3 + 1] = Math.round(albedoP1[r3 + 1] * (1 - w) + albedoP1[d3 + 1] * w);
+      albedoP2[d3 + 2] = Math.round(albedoP1[r3 + 2] * (1 - w) + albedoP1[d3 + 2] * w);
+    }
+  }
+
+  return { albedo: albedoP2, height: heightP2 };
+}
+
+function synthesizeScharrNormalMap(
+  height: Uint8Array,
+  size: number,
+  normalStrength: number,
+  tile: boolean,
+): { buffer: Uint8Array; meanRGB: [number, number, number] } {
+  const out = new Uint8Array(size * size * 3);
+  const sample = (x: number, y: number): number => {
+    let sx = x;
+    let sy = y;
+    if (tile) {
+      sx = (x + size) % size;
+      sy = (y + size) % size;
+    } else {
+      sx = Math.max(0, Math.min(size - 1, x));
+      sy = Math.max(0, Math.min(size - 1, y));
+    }
+    return height[sy * size + sx] / 255;
+  };
+
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  const total = size * size;
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const tl = sample(x - 1, y - 1);
+      const tc = sample(x, y - 1);
+      const tr = sample(x + 1, y - 1);
+      const ml = sample(x - 1, y);
+      const mr = sample(x + 1, y);
+      const bl = sample(x - 1, y + 1);
+      const bc = sample(x, y + 1);
+      const br = sample(x + 1, y + 1);
+
+      // 3x3 Scharr operator normalized by 32 for superior rotational isotropy
+      const dx = ((3 * tr + 10 * mr + 3 * br) - (3 * tl + 10 * ml + 3 * bl)) / 8;
+      const dy = ((3 * bl + 10 * bc + 3 * br) - (3 * tl + 10 * tc + 3 * tr)) / 8;
+
+      let nx = -dx * normalStrength;
+      let ny = dy * normalStrength; // OpenGL +Y points up (y=0 top of image -> positive screen Y gradient decreases height downward)
+      let nz = 1.0;
+      const len = Math.hypot(nx, ny, nz);
+      nx /= len;
+      ny /= len;
+      nz /= len;
+
+      const r = Math.max(0, Math.min(255, Math.round((nx * 0.5 + 0.5) * 255)));
+      const g = Math.max(0, Math.min(255, Math.round((ny * 0.5 + 0.5) * 255)));
+      const b = Math.max(0, Math.min(255, Math.round((nz * 0.5 + 0.5) * 255)));
+
+      const o = (y * size + x) * 3;
+      out[o] = r;
+      out[o + 1] = g;
+      out[o + 2] = b;
+
+      sumR += r;
+      sumG += g;
+      sumB += b;
+    }
+  }
+
+  return {
+    buffer: out,
+    meanRGB: [
+      Number((sumR / total).toFixed(2)),
+      Number((sumG / total).toFixed(2)),
+      Number((sumB / total).toFixed(2)),
+    ],
+  };
+}
+
+async function computeLocalMeanHeight(
+  height: Uint8Array,
+  size: number,
+  tile: boolean,
+): Promise<Uint8Array> {
+  const pad = 16;
+  const paddedSize = size + pad * 2;
+  const padded = Buffer.allocUnsafe(paddedSize * paddedSize);
+
+  for (let py = 0; py < paddedSize; py++) {
+    const sy = tile
+      ? (py - pad + size * 2) % size
+      : Math.max(0, Math.min(size - 1, py - pad));
+    const srcRow = sy * size;
+    const dstRow = py * paddedSize;
+    for (let px = 0; px < paddedSize; px++) {
+      const sx = tile
+        ? (px - pad + size * 2) % size
+        : Math.max(0, Math.min(size - 1, px - pad));
+      padded[dstRow + px] = height[srcRow + sx];
+    }
+  }
+
+  const blurred = await sharp(padded, {
+    raw: { width: paddedSize, height: paddedSize, channels: 1 },
+  })
+    .blur(4.0)
+    .extract({ left: pad, top: pad, width: size, height: size })
+    .raw()
+    .toBuffer();
+
+  return new Uint8Array(blurred);
+}
+
+function packArmBuffer(
+  height: Uint8Array,
+  blurredHeight: Uint8Array,
+  size: number,
+  roughnessMin: number,
+  roughnessMax: number,
+  metalness: number,
+): Uint8Array {
+  const total = size * size;
+  const arm = new Uint8Array(total * 3);
+  const metalByte = Math.max(0, Math.min(255, Math.round(Math.max(0, Math.min(1, metalness)) * 255)));
+
+  // Normalize height span via 2nd..98th percentiles so roughness uses full [min, max] range robustly
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < total; i++) {
+    hist[height[i]]++;
+  }
+  const lowTarget = total * 0.02;
+  const highTarget = total * 0.98;
+  let cum = 0;
+  let pLow = 0;
+  let pHigh = 255;
+  for (let v = 0; v < 256; v++) {
+    cum += hist[v];
+    if (cum >= lowTarget) {
+      pLow = v;
+      break;
+    }
+  }
+  cum = 0;
+  for (let v = 0; v < 256; v++) {
+    cum += hist[v];
+    if (cum >= highTarget) {
+      pHigh = v;
+      break;
+    }
+  }
+  const span = Math.max(8, pHigh - pLow);
+
+  for (let i = 0; i < total; i++) {
+    const h = height[i];
+    const blur = blurredHeight[i];
+    const cavity = Math.max(0, (blur - h) / 255);
+    const ao = Math.max(0.35, Math.min(1.0, 1.0 - cavity * 4.5));
+
+    const hNorm = Math.max(0, Math.min(1, (h - pLow) / span));
+    const rough = roughnessMin + (1 - hNorm) * (roughnessMax - roughnessMin);
+
+    const o = i * 3;
+    arm[o] = Math.max(0, Math.min(255, Math.round(ao * 255)));
+    arm[o + 1] = Math.max(10, Math.min(255, Math.round(Math.max(0.04, Math.min(1, rough)) * 255)));
+    arm[o + 2] = metalByte;
+  }
+
+  return arm;
+}
+
+export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
+  const albedoInputPath = path.resolve(options.albedoPath);
+  const heightInputPath = path.resolve(options.heightPath);
+  const outRoot = path.resolve(options.outDir);
+  const id = options.name ? sanitizePbrId(options.name) : sanitizePbrId(albedoInputPath);
+  const size = Math.max(64, Math.round(options.size ?? 1024));
+  const normalStrength = options.normalStrength ?? 2.2;
+  const roughnessMin = Math.max(0.04, Math.min(1, options.roughnessMin ?? 0.45));
+  const roughnessMax = Math.max(roughnessMin, Math.min(1, options.roughnessMax ?? 0.88));
+  const metalness = Math.max(0, Math.min(1, options.metalness ?? 0));
+  const tile = options.tile ?? true;
+
+  await Promise.all([fs.stat(albedoInputPath), fs.stat(heightInputPath)]);
+
+  const [albedoRaw, heightRaw] = await Promise.all([
+    sharp(albedoInputPath)
+      .removeAlpha()
+      .resize(size, size, { fit: 'fill' })
+      .toColorspace('srgb')
+      .raw()
+      .toBuffer(),
+    sharp(heightInputPath)
+      .removeAlpha()
+      .resize(size, size, { fit: 'fill' })
+      .grayscale()
+      .raw()
+      .toBuffer(),
+  ]);
+
+  let albedoBuf: Uint8Array = new Uint8Array(albedoRaw);
+  let heightBuf: Uint8Array = new Uint8Array(heightRaw);
+
+  const lumBounds = options.mood ? MOOD_LUM_BOUNDS[options.mood] : DEFAULT_LUM_BOUNDS;
+  clampAlbedoLuminance(albedoBuf, lumBounds);
+
+  const seamBefore = {
+    albedo: measureSeamMetrics(albedoBuf, size, 3),
+    height: measureSeamMetrics(heightBuf, size, 1),
+  };
+
+  if (tile) {
+    const blended = applySeparableToroidalBlend(albedoBuf, heightBuf, size);
+    albedoBuf = blended.albedo;
+    heightBuf = blended.height;
+  }
+
+  const seamAfter = {
+    albedo: measureSeamMetrics(albedoBuf, size, 3),
+    height: measureSeamMetrics(heightBuf, size, 1),
+  };
+
+  const { buffer: normalBuf, meanRGB: normalMeanRGB } = synthesizeScharrNormalMap(
+    heightBuf,
+    size,
+    normalStrength,
+    tile,
+  );
+  const blurredHeight = await computeLocalMeanHeight(heightBuf, size, tile);
+  const armBuf = packArmBuffer(heightBuf, blurredHeight, size, roughnessMin, roughnessMax, metalness);
+
+  const warnings: string[] = [];
+  if (Math.abs(normalMeanRGB[0] - 128) > 2 || Math.abs(normalMeanRGB[1] - 128) > 2) {
+    warnings.push(
+      `Normal map mean XY (${normalMeanRGB[0]}, ${normalMeanRGB[1]}) deviates >2 LSB from neutral 128.`,
+    );
+  }
+
+  const texOutDir = path.join(outRoot, id);
+  await fs.mkdir(texOutDir, { recursive: true });
+
+  const diffName = `${id}_diff.webp`;
+  const norName = `${id}_nor_gl.webp`;
+  const armName = `${id}_arm.webp`;
+
+  const diffPath = path.join(texOutDir, diffName);
+  const norPath = path.join(texOutDir, norName);
+  const armPath = path.join(texOutDir, armName);
+
+  await Promise.all([
+    sharp(Buffer.from(albedoBuf), { raw: { width: size, height: size, channels: 3 } })
+      .webp({ quality: 85, smartSubsample: true })
+      .toFile(diffPath),
+    sharp(Buffer.from(normalBuf), { raw: { width: size, height: size, channels: 3 } })
+      .webp({ nearLossless: true, quality: 90 })
+      .toFile(norPath),
+    sharp(Buffer.from(armBuf), { raw: { width: size, height: size, channels: 3 } })
+      .webp({ nearLossless: true, quality: 90 })
+      .toFile(armPath),
+  ]);
+
+  const [diffStat, norStat, armStat] = await Promise.all([
+    fs.stat(diffPath),
+    fs.stat(norPath),
+    fs.stat(armPath),
+  ]);
+  const totalBytes = diffStat.size + norStat.size + armStat.size;
+
+  const resolutionLabel =
+    size === 1024 ? '1k' : size === 2048 ? '2k' : `${size}px`;
+
+  const manifest: AssetManifest = {
+    id,
+    source: 'local',
+    type: 'texture',
+    license: 'custom',
+    files: {
+      diffuse: diffName,
+      normal: norName,
+      arm: armName,
+    },
+    metrics: {
+      totalBytes,
+      textures: 3,
+      resolution: resolutionLabel,
+    },
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
+
+  const manifestPath = path.join(texOutDir, `${id}.manifest.json`);
+  await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+
+  return {
+    status: 'OK',
+    albedoInputPath,
+    heightInputPath,
+    outputDir: texOutDir,
+    manifestPath,
+    manifest,
+    size,
+    tiled: tile,
+    normalMeanRGB,
+    seamBefore,
+    seamAfter,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
+}
