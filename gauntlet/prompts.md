@@ -29,3 +29,9 @@
 Run both Clean-Room Baseline and Stagecraft under the exact same Pass 0 + 2 polish passes rule.
 
 > Build an interactive 3D Three.js scene of a rain-slicked midnight lantern alleyway: wet cobbled stone steps descending between dark weathered timber storefronts with overhanging eaves, glowing warm paper lanterns swaying gently under the awnings, dark reflective rain puddles catching warm lantern light and subtle distant cyan-magenta neon glow, plus drifting midnight mist. Smooth orbit controls, 60 FPS.
+
+### Prompt 5 (`05-gallery` — Unseen Holdout, `gallery-matte`)
+
+Run both Clean-Room Baseline and Stagecraft v0.2.0 under the exact same Pass 0 + 2 polish passes rule.
+
+> Build an interactive 3D Three.js scene of a minimalist contemporary sculpture and industrial design gallery: soft diffused overhead architectural skylight illuminating matte off-white plaster walls, warm wide-plank pale oak flooring with a low cantilevered oak bench, three matte concrete exhibition plinths displaying distinct curated pieces (a carved dark basalt abstract form, a glazed ceramic vessel, and a brushed-brass mechanical sculpture inside a crisp museum glass vitrine), subtle architectural shadow play, and clean museum proportions. Smooth orbit controls, 60 FPS.
