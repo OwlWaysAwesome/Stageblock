@@ -1,0 +1,16 @@
+{
+  "id": "precast_stone_paving",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "precast_stone_paving_diff.webp",
+    "normal": "precast_stone_paving_nor_gl.webp",
+    "arm": "precast_stone_paving_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 251822,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

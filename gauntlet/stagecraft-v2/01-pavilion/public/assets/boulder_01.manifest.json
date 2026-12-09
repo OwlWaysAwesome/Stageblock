@@ -1,0 +1,57 @@
+{
+  "id": "boulder_01",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "boulder_01.glb"
+  },
+  "metrics": {
+    "totalBytes": 787228,
+    "triangles": 11273,
+    "textures": 3,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      1.516,
+      1.2,
+      2.1896
+    ],
+    "min": [
+      -0.758,
+      0,
+      -1.0948
+    ],
+    "max": [
+      0.758,
+      1.2,
+      1.0948
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      1.2,
+      0
+    ],
+    "front": [
+      0,
+      0.6,
+      1.0948
+    ],
+    "back": [
+      0,
+      0.6,
+      -1.0948
+    ]
+  },
+  "warnings": [
+    "Simplified triangle count (11273) exceeded --max-tris 2000 by >25% across 1 mesh node(s). Consider using --largest-mesh to isolate the primary mesh or tighter scatter counts."
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "id": "camdeboo_road",
+  "source": "polyhaven",
+  "type": "hdri",
+  "license": "CC0",
+  "files": {
+    "hdri": "camdeboo_road.hdr"
+  },
+  "metrics": {
+    "totalBytes": 1516347,
+    "resolution": "1k"
+  }
+}

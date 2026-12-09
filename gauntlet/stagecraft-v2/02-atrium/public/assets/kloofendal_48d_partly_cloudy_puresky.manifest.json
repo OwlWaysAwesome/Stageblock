@@ -1,0 +1,13 @@
+{
+  "id": "kloofendal_48d_partly_cloudy_puresky",
+  "source": "polyhaven",
+  "type": "hdri",
+  "license": "CC0",
+  "files": {
+    "hdri": "kloofendal_48d_partly_cloudy_puresky.hdr"
+  },
+  "metrics": {
+    "totalBytes": 1435119,
+    "resolution": "1k"
+  }
+}

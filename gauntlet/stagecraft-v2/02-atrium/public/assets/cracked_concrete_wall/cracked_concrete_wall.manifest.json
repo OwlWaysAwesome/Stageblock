@@ -1,0 +1,16 @@
+{
+  "id": "cracked_concrete_wall",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "cracked_concrete_wall_diff.webp",
+    "normal": "cracked_concrete_wall_nor_gl.webp",
+    "arm": "cracked_concrete_wall_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 555084,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

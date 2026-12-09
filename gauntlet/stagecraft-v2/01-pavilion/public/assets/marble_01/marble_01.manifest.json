@@ -1,0 +1,16 @@
+{
+  "id": "marble_01",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "marble_01_diff.webp",
+    "normal": "marble_01_nor_gl.webp",
+    "arm": "marble_01_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 80686,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

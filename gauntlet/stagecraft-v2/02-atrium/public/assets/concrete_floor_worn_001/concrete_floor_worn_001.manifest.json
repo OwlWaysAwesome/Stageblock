@@ -1,0 +1,16 @@
+{
+  "id": "concrete_floor_worn_001",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "concrete_floor_worn_001_diff.webp",
+    "normal": "concrete_floor_worn_001_nor_gl.webp",
+    "arm": "concrete_floor_worn_001_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 144162,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}
