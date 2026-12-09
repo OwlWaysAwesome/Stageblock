@@ -1,0 +1,1029 @@
+{
+  "auditMetadata": {
+    "auditedAt": "2026-12-09T05:08:03Z",
+    "freezeTag": "v0.2.0-showdown",
+    "freezeDiffLines": 0,
+    "v1HistoryCommit": "0b24158",
+    "v1HistoryDiffLines": 0,
+    "viewport": {
+      "width": 1280,
+      "height": 720,
+      "devicePixelRatio": 1
+    },
+    "previewServer": "npx vite preview --port 4173 --strictPort (sequential, one scene at a time)",
+    "sampleFrames": 90,
+    "harness": "Python Playwright + Google Chrome (ANGLE Metal)",
+    "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)"
+  },
+  "baseline": {
+    "01-pavilion": {
+      "sceneLoc": 2685,
+      "fileCount": 5,
+      "files": {
+        "src/environment.ts": 464,
+        "src/main.ts": 167,
+        "src/pavilion.ts": 1187,
+        "src/sunbeam.ts": 356,
+        "src/textures.ts": 511
+      },
+      "stagecraftTemplateLoc": 0,
+      "stagecraftTemplateFiles": 0,
+      "bundleRawBytes": 575305,
+      "bundleRawKB": 561.82,
+      "bundleGzipBytes": 148131,
+      "bundleGzipKB": 144.66,
+      "bundleFiles": {
+        "assets/index-sA34zpuF.js": {
+          "rawBytes": 574708,
+          "gzipBytes": 147767
+        },
+        "index.html": {
+          "rawBytes": 597,
+          "gzipBytes": 364
+        }
+      },
+      "assetsBytes": 0,
+      "assetsMB": 0.0,
+      "assetFileCount": 0,
+      "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+      "chromeFree": true,
+      "bodyChildren": [
+        "DIV#app"
+      ],
+      "visibleHud": [],
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "samples": 90,
+      "rafFrameMs": 16.67,
+      "p95FrameMs": 16.7,
+      "avgFps": 60,
+      "p5Fps": 59.88,
+      "cpuRenderMs": 1.43,
+      "drawCalls": 101,
+      "triangles": 543448,
+      "passes": 1,
+      "geometries": 41,
+      "textures": 26,
+      "programs": 18,
+      "consoleErrors": 0,
+      "consoleErrorMessages": [],
+      "consoleWarnings": 0,
+      "consoleWarningMessages": [],
+      "favicon404Ignored": 1,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_01-pavilion_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_01-pavilion_inspect.png"
+      }
+    },
+    "02-atrium": {
+      "sceneLoc": 2397,
+      "fileCount": 8,
+      "files": {
+        "src/architecture.ts": 514,
+        "src/atmosphere.ts": 385,
+        "src/environment.ts": 122,
+        "src/lighting.ts": 261,
+        "src/main.ts": 263,
+        "src/monolith.ts": 204,
+        "src/textures.ts": 496,
+        "src/water.ts": 152
+      },
+      "stagecraftTemplateLoc": 0,
+      "stagecraftTemplateFiles": 0,
+      "bundleRawBytes": 588275,
+      "bundleRawKB": 574.49,
+      "bundleGzipBytes": 150281,
+      "bundleGzipKB": 146.76,
+      "bundleFiles": {
+        "assets/index-CR4jnCnu.js": {
+          "rawBytes": 585646,
+          "gzipBytes": 149266
+        },
+        "index.html": {
+          "rawBytes": 2629,
+          "gzipBytes": 1015
+        }
+      },
+      "assetsBytes": 0,
+      "assetsMB": 0.0,
+      "assetFileCount": 0,
+      "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+      "chromeFree": false,
+      "bodyChildren": [
+        "DIV#app",
+        "DIV.hud"
+      ],
+      "visibleHud": [
+        {
+          "tag": "DIV",
+          "id": null,
+          "className": "hud",
+          "text": "ATRIUM II\nDRAG TO ORBIT \u00b7 SCROLL TO ZOOM\nNAVE\nMONOLITH\nSKYLIGHT\nWATERLINE",
+          "rect": {
+            "x": 20,
+            "y": 671,
+            "w": 1240,
+            "h": 32
+          }
+        },
+        {
+          "tag": "DIV",
+          "id": null,
+          "className": "hud-title",
+          "text": "ATRIUM II\nDRAG TO ORBIT \u00b7 SCROLL TO ZOOM",
+          "rect": {
+            "x": 20,
+            "y": 671,
+            "w": 220,
+            "h": 32
+          }
+        },
+        {
+          "tag": "SPAN",
+          "id": null,
+          "className": "",
+          "text": "DRAG TO ORBIT \u00b7 SCROLL TO ZOOM",
+          "rect": {
+            "x": 20,
+            "y": 687,
+            "w": 220,
+            "h": 15
+          }
+        },
+        {
+          "tag": "DIV",
+          "id": "camera-views",
+          "className": "hud-views",
+          "text": "NAVE\nMONOLITH\nSKYLIGHT\nWATERLINE",
+          "rect": {
+            "x": 914,
+            "y": 677,
+            "w": 346,
+            "h": 25
+          }
+        },
+        {
+          "tag": "BUTTON",
+          "id": null,
+          "className": "hud-btn active",
+          "text": "NAVE",
+          "rect": {
+            "x": 914,
+            "y": 677,
+            "w": 57,
+            "h": 25
+          }
+        },
+        {
+          "tag": "BUTTON",
+          "id": null,
+          "className": "hud-btn",
+          "text": "MONOLITH",
+          "rect": {
+            "x": 977,
+            "y": 677,
+            "w": 90,
+            "h": 25
+          }
+        },
+        {
+          "tag": "BUTTON",
+          "id": null,
+          "className": "hud-btn",
+          "text": "SKYLIGHT",
+          "rect": {
+            "x": 1072,
+            "y": 677,
+            "w": 86,
+            "h": 25
+          }
+        },
+        {
+          "tag": "BUTTON",
+          "id": null,
+          "className": "hud-btn",
+          "text": "WATERLINE",
+          "rect": {
+            "x": 1164,
+            "y": 677,
+            "w": 96,
+            "h": 25
+          }
+        }
+      ],
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "samples": 90,
+      "rafFrameMs": 16.66,
+      "p95FrameMs": 16.8,
+      "avgFps": 60.01,
+      "p5Fps": 59.52,
+      "cpuRenderMs": 0.89,
+      "drawCalls": 116,
+      "triangles": 11930,
+      "passes": 16,
+      "geometries": 41,
+      "textures": 28,
+      "programs": 20,
+      "consoleErrors": 0,
+      "consoleErrorMessages": [],
+      "consoleWarnings": 0,
+      "consoleWarningMessages": [],
+      "favicon404Ignored": 0,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_02-atrium_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_02-atrium_inspect.png"
+      }
+    },
+    "03-highland": {
+      "sceneLoc": 3670,
+      "fileCount": 11,
+      "files": {
+        "src/cairn.ts": 263,
+        "src/foliage.ts": 667,
+        "src/jetty.ts": 534,
+        "src/main.ts": 137,
+        "src/mist.ts": 306,
+        "src/noise.ts": 156,
+        "src/rocks.ts": 336,
+        "src/sky.ts": 174,
+        "src/terrain.ts": 481,
+        "src/textures.ts": 382,
+        "src/water.ts": 234
+      },
+      "stagecraftTemplateLoc": 0,
+      "stagecraftTemplateFiles": 0,
+      "bundleRawBytes": 581870,
+      "bundleRawKB": 568.23,
+      "bundleGzipBytes": 151415,
+      "bundleGzipKB": 147.87,
+      "bundleFiles": {
+        "assets/index-DHpwwY0Y.js": {
+          "rawBytes": 581262,
+          "gzipBytes": 151038
+        },
+        "index.html": {
+          "rawBytes": 608,
+          "gzipBytes": 377
+        }
+      },
+      "assetsBytes": 0,
+      "assetsMB": 0.0,
+      "assetFileCount": 0,
+      "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+      "chromeFree": true,
+      "bodyChildren": [
+        "DIV#app"
+      ],
+      "visibleHud": [],
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "samples": 90,
+      "rafFrameMs": 16.67,
+      "p95FrameMs": 16.7,
+      "avgFps": 60,
+      "p5Fps": 59.88,
+      "cpuRenderMs": 0.58,
+      "drawCalls": 56,
+      "triangles": 649754,
+      "passes": 1,
+      "geometries": 32,
+      "textures": 11,
+      "programs": 28,
+      "consoleErrors": 0,
+      "consoleErrorMessages": [],
+      "consoleWarnings": 0,
+      "consoleWarningMessages": [],
+      "favicon404Ignored": 0,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_03-highland_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_03-highland_inspect.png"
+      }
+    },
+    "04-alley": {
+      "sceneLoc": 3101,
+      "fileCount": 8,
+      "files": {
+        "src/alleyGeometry.ts": 805,
+        "src/alleyLayout.ts": 324,
+        "src/atmosphere.ts": 341,
+        "src/geomUtils.ts": 69,
+        "src/lanterns.ts": 267,
+        "src/main.ts": 149,
+        "src/puddles.ts": 397,
+        "src/textures.ts": 749
+      },
+      "stagecraftTemplateLoc": 0,
+      "stagecraftTemplateFiles": 0,
+      "bundleRawBytes": 575672,
+      "bundleRawKB": 562.18,
+      "bundleGzipBytes": 146576,
+      "bundleGzipKB": 143.14,
+      "bundleFiles": {
+        "assets/index-YLG6vxQG.js": {
+          "rawBytes": 575088,
+          "gzipBytes": 146226
+        },
+        "index.html": {
+          "rawBytes": 584,
+          "gzipBytes": 350
+        }
+      },
+      "assetsBytes": 0,
+      "assetsMB": 0.0,
+      "assetFileCount": 0,
+      "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+      "chromeFree": true,
+      "bodyChildren": [
+        "DIV#app"
+      ],
+      "visibleHud": [],
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "samples": 90,
+      "rafFrameMs": 16.67,
+      "p95FrameMs": 16.8,
+      "avgFps": 60,
+      "p5Fps": 59.52,
+      "cpuRenderMs": 4.06,
+      "drawCalls": 1071,
+      "triangles": 118026,
+      "passes": 4,
+      "geometries": 183,
+      "textures": 36,
+      "programs": 34,
+      "consoleErrors": 0,
+      "consoleErrorMessages": [],
+      "consoleWarnings": 0,
+      "consoleWarningMessages": [],
+      "favicon404Ignored": 0,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_04-alley_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_04-alley_inspect.png"
+      }
+    },
+    "05-gallery": {
+      "sceneLoc": 2616,
+      "fileCount": 5,
+      "files": {
+        "src/architecture.ts": 567,
+        "src/environment.ts": 190,
+        "src/main.ts": 225,
+        "src/sculptures.ts": 917,
+        "src/textures.ts": 717
+      },
+      "stagecraftTemplateLoc": 0,
+      "stagecraftTemplateFiles": 0,
+      "bundleRawBytes": 566010,
+      "bundleRawKB": 552.74,
+      "bundleGzipBytes": 145277,
+      "bundleGzipKB": 141.87,
+      "bundleFiles": {
+        "assets/index-DixCJi9v.js": {
+          "rawBytes": 563495,
+          "gzipBytes": 144271
+        },
+        "index.html": {
+          "rawBytes": 2515,
+          "gzipBytes": 1006
+        }
+      },
+      "assetsBytes": 0,
+      "assetsMB": 0.0,
+      "assetFileCount": 0,
+      "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+      "chromeFree": false,
+      "bodyChildren": [
+        "DIV#app"
+      ],
+      "visibleHud": [
+        {
+          "tag": "DIV",
+          "id": null,
+          "className": "gallery-caption",
+          "text": "GALLERY 05 \u00b7 CONTEMPORARY MATERIAL STUDIES\nForm & Equilibrium",
+          "rect": {
+            "x": 26,
+            "y": 22,
+            "w": 329,
+            "h": 32
+          }
+        },
+        {
+          "tag": "DIV",
+          "id": null,
+          "className": "eyebrow",
+          "text": "GALLERY 05 \u00b7 CONTEMPORARY MATERIAL STUDIES",
+          "rect": {
+            "x": 26,
+            "y": 22,
+            "w": 329,
+            "h": 12
+          }
+        },
+        {
+          "tag": "DIV",
+          "id": null,
+          "className": "title",
+          "text": "Form & Equilibrium",
+          "rect": {
+            "x": 26,
+            "y": 37,
+            "w": 329,
+            "h": 17
+          }
+        },
+        {
+          "tag": "NAV",
+          "id": null,
+          "className": "gallery-hud",
+          "text": "OVERVIEW\nBASALT FORM\nBRASS VITRINE\nCERAMIC VESSEL\nBENCH VIEW",
+          "rect": {
+            "x": 336,
+            "y": 658,
+            "w": 607,
+            "h": 40
+          }
+        },
+        {
+          "tag": "BUTTON",
+          "id": null,
+          "className": "active",
+          "text": "OVERVIEW",
+          "rect": {
+            "x": 345,
+            "y": 665,
+            "w": 92,
+            "h": 26
+          }
+        },
+        {
+          "tag": "BUTTON",
+          "id": null,
+          "className": "",
+          "text": "BASALT FORM",
+          "rect": {
+            "x": 444,
+            "y": 665,
+            "w": 112,
+            "h": 26
+          }
+        },
+        {
+          "tag": "BUTTON",
+          "id": null,
+          "className": "",
+          "text": "BRASS VITRINE",
+          "rect": {
+            "x": 562,
+            "y": 665,
+            "w": 121,
+            "h": 26
+          }
+        },
+        {
+          "tag": "BUTTON",
+          "id": null,
+          "className": "",
+          "text": "CERAMIC VESSEL",
+          "rect": {
+            "x": 689,
+            "y": 665,
+            "w": 135,
+            "h": 26
+          }
+        },
+        {
+          "tag": "BUTTON",
+          "id": null,
+          "className": "",
+          "text": "BENCH VIEW",
+          "rect": {
+            "x": 830,
+            "y": 665,
+            "w": 104,
+            "h": 26
+          }
+        }
+      ],
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "samples": 90,
+      "rafFrameMs": 16.67,
+      "p95FrameMs": 16.7,
+      "avgFps": 60,
+      "p5Fps": 59.88,
+      "cpuRenderMs": 0.89,
+      "drawCalls": 185,
+      "triangles": 76506,
+      "passes": 1,
+      "geometries": 106,
+      "textures": 28,
+      "programs": 9,
+      "consoleErrors": 0,
+      "consoleErrorMessages": [],
+      "consoleWarnings": 0,
+      "consoleWarningMessages": [],
+      "favicon404Ignored": 0,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_05-gallery_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_05-gallery_inspect.png"
+      }
+    }
+  },
+  "stagecraft_v2": {
+    "01-pavilion": {
+      "sceneLoc": 2334,
+      "fileCount": 5,
+      "files": {
+        "src/geometry/pavilionGeometry.ts": 849,
+        "src/main.ts": 267,
+        "src/materials.ts": 312,
+        "src/scene/buildEnvironment.ts": 532,
+        "src/scene/buildPavilion.ts": 374
+      },
+      "stagecraftTemplateLoc": 4636,
+      "stagecraftTemplateFiles": 6,
+      "bundleRawBytes": 838074,
+      "bundleRawKB": 818.43,
+      "bundleGzipBytes": 222364,
+      "bundleGzipKB": 217.15,
+      "bundleFiles": {
+        "assets/index-DFDunPZh.js": {
+          "rawBytes": 837437,
+          "gzipBytes": 221981
+        },
+        "index.html": {
+          "rawBytes": 637,
+          "gzipBytes": 383
+        }
+      },
+      "assetsBytes": 3949848,
+      "assetsMB": 3.77,
+      "assetFileCount": 20,
+      "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+      "chromeFree": true,
+      "bodyChildren": [
+        "DIV#app"
+      ],
+      "visibleHud": [],
+      "lensOverlaysOnDefault": 0,
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "samples": 90,
+      "avgFps": 60,
+      "p5Fps": 59.88,
+      "rafFrameMs": 16.67,
+      "p95FrameMs": 16.7,
+      "stageStatsAvgFps": 60.00400026668443,
+      "stageStatsP5Fps": 59.88023952095548,
+      "stageStatsRafFrameMs": 16.600000000000364,
+      "cpuRenderMs": 1.800000000745058,
+      "drawCalls": 408,
+      "passes": 22,
+      "triangles": 750729,
+      "geometries": 93,
+      "textures": 37,
+      "programs": 39,
+      "audit": {
+        "pass": true,
+        "mode": null,
+        "warnings": [],
+        "budgetWarnings": [],
+        "floatingCount": 0,
+        "floating": [],
+        "overlapsCount": 0,
+        "overlaps": [],
+        "framing": {
+          "visibleCornerRatio": 1,
+          "viewportCoveragePct": 70.4,
+          "clippedEdges": []
+        },
+        "exposure": {
+          "p5": 0.3097,
+          "p50": 0.5628,
+          "p95": 0.6817,
+          "clippedWhitePct": 0,
+          "crushedBlackPct": 0
+        }
+      },
+      "consoleErrors": 0,
+      "consoleErrorMessages": [],
+      "consoleWarnings": 0,
+      "consoleWarningMessages": [],
+      "favicon404Ignored": 0,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_01-pavilion_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_01-pavilion_inspect.png",
+        "sheet": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_01-pavilion_sheet.png",
+        "sheetQuery": "?lens=sheet"
+      }
+    },
+    "02-atrium": {
+      "sceneLoc": 1627,
+      "fileCount": 5,
+      "files": {
+        "src/architecture.ts": 569,
+        "src/lighting.ts": 371,
+        "src/main.ts": 118,
+        "src/materials.ts": 277,
+        "src/monolith.ts": 292
+      },
+      "stagecraftTemplateLoc": 4636,
+      "stagecraftTemplateFiles": 6,
+      "bundleRawBytes": 824303,
+      "bundleRawKB": 804.98,
+      "bundleGzipBytes": 217681,
+      "bundleGzipKB": 212.58,
+      "bundleFiles": {
+        "assets/index-BFLTufTX.js": {
+          "rawBytes": 823676,
+          "gzipBytes": 217308
+        },
+        "index.html": {
+          "rawBytes": 627,
+          "gzipBytes": 373
+        }
+      },
+      "assetsBytes": 2803514,
+      "assetsMB": 2.67,
+      "assetFileCount": 18,
+      "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+      "chromeFree": true,
+      "bodyChildren": [
+        "DIV#app"
+      ],
+      "visibleHud": [],
+      "lensOverlaysOnDefault": 0,
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "samples": 90,
+      "avgFps": 60,
+      "p5Fps": 59.88,
+      "rafFrameMs": 16.67,
+      "p95FrameMs": 16.7,
+      "stageStatsAvgFps": 60.00400026668446,
+      "stageStatsP5Fps": 59.88023952095548,
+      "stageStatsRafFrameMs": 16.599999999999454,
+      "cpuRenderMs": 1.7000000001862645,
+      "drawCalls": 434,
+      "passes": 22,
+      "triangles": 11907,
+      "geometries": 127,
+      "textures": 38,
+      "programs": 30,
+      "audit": {
+        "pass": true,
+        "mode": null,
+        "warnings": [],
+        "budgetWarnings": [],
+        "floatingCount": 0,
+        "floating": [],
+        "overlapsCount": 0,
+        "overlaps": [],
+        "framing": {
+          "visibleCornerRatio": 1,
+          "viewportCoveragePct": 7.2,
+          "clippedEdges": []
+        },
+        "exposure": {
+          "p5": 0.0847,
+          "p50": 0.2015,
+          "p95": 0.5435,
+          "clippedWhitePct": 0,
+          "crushedBlackPct": 0.13
+        }
+      },
+      "consoleErrors": 0,
+      "consoleErrorMessages": [],
+      "consoleWarnings": 0,
+      "consoleWarningMessages": [],
+      "favicon404Ignored": 0,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_02-atrium_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_02-atrium_inspect.png",
+        "sheet": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_02-atrium_sheet.png",
+        "sheetQuery": "?lens=sheet&section=1"
+      }
+    },
+    "03-highland": {
+      "sceneLoc": 2578,
+      "fileCount": 10,
+      "files": {
+        "src/main.ts": 429,
+        "src/scene/cairn.ts": 138,
+        "src/scene/flagstones.ts": 83,
+        "src/scene/foliage.ts": 154,
+        "src/scene/geomUtils.ts": 112,
+        "src/scene/jetty.ts": 372,
+        "src/scene/materials.ts": 407,
+        "src/scene/mist.ts": 221,
+        "src/scene/pines.ts": 342,
+        "src/scene/terrain.ts": 320
+      },
+      "stagecraftTemplateLoc": 4636,
+      "stagecraftTemplateFiles": 6,
+      "bundleRawBytes": 820949,
+      "bundleRawKB": 801.71,
+      "bundleGzipBytes": 218503,
+      "bundleGzipKB": 213.38,
+      "bundleFiles": {
+        "assets/index-BDRXstgH.js": {
+          "rawBytes": 820304,
+          "gzipBytes": 218110
+        },
+        "index.html": {
+          "rawBytes": 645,
+          "gzipBytes": 393
+        }
+      },
+      "assetsBytes": 3561904,
+      "assetsMB": 3.4,
+      "assetFileCount": 20,
+      "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+      "chromeFree": true,
+      "bodyChildren": [
+        "DIV#app"
+      ],
+      "visibleHud": [],
+      "lensOverlaysOnDefault": 0,
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "samples": 90,
+      "avgFps": 60,
+      "p5Fps": 59.88,
+      "rafFrameMs": 16.67,
+      "p95FrameMs": 16.7,
+      "stageStatsAvgFps": 60.00282366228997,
+      "stageStatsP5Fps": 59.88023952095548,
+      "stageStatsRafFrameMs": 16.699999999999818,
+      "cpuRenderMs": 1,
+      "drawCalls": 121,
+      "passes": 21,
+      "triangles": 1127775,
+      "geometries": 46,
+      "textures": 41,
+      "programs": 39,
+      "audit": {
+        "pass": true,
+        "mode": null,
+        "warnings": [],
+        "budgetWarnings": [],
+        "floatingCount": 0,
+        "floating": [],
+        "overlapsCount": 0,
+        "overlaps": [],
+        "framing": {
+          "visibleCornerRatio": 1,
+          "viewportCoveragePct": 43.2,
+          "clippedEdges": []
+        },
+        "exposure": {
+          "p5": 0.1987,
+          "p50": 0.3342,
+          "p95": 0.7339,
+          "clippedWhitePct": 0,
+          "crushedBlackPct": 0
+        }
+      },
+      "consoleErrors": 0,
+      "consoleErrorMessages": [],
+      "consoleWarnings": 0,
+      "consoleWarningMessages": [],
+      "favicon404Ignored": 0,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_03-highland_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_03-highland_inspect.png",
+        "sheet": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_03-highland_sheet.png",
+        "sheetQuery": "?lens=sheet"
+      }
+    },
+    "04-alley": {
+      "sceneLoc": 2765,
+      "fileCount": 6,
+      "files": {
+        "src/alleyGround.ts": 236,
+        "src/architecture.ts": 1157,
+        "src/atmosphere.ts": 407,
+        "src/main.ts": 123,
+        "src/props.ts": 298,
+        "src/textures.ts": 544
+      },
+      "stagecraftTemplateLoc": 4636,
+      "stagecraftTemplateFiles": 6,
+      "bundleRawBytes": 829648,
+      "bundleRawKB": 810.2,
+      "bundleGzipBytes": 218473,
+      "bundleGzipKB": 213.35,
+      "bundleFiles": {
+        "assets/index-CRrBZaat.js": {
+          "rawBytes": 829021,
+          "gzipBytes": 218100
+        },
+        "index.html": {
+          "rawBytes": 627,
+          "gzipBytes": 373
+        }
+      },
+      "assetsBytes": 3880403,
+      "assetsMB": 3.7,
+      "assetFileCount": 22,
+      "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+      "chromeFree": true,
+      "bodyChildren": [
+        "DIV#app"
+      ],
+      "visibleHud": [],
+      "lensOverlaysOnDefault": 0,
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "samples": 90,
+      "avgFps": 60,
+      "p5Fps": 59.88,
+      "rafFrameMs": 16.67,
+      "p95FrameMs": 16.7,
+      "stageStatsAvgFps": 60.00400026668443,
+      "stageStatsP5Fps": 59.88023952095548,
+      "stageStatsRafFrameMs": 16.600000000000364,
+      "cpuRenderMs": 2.2999999998137355,
+      "drawCalls": 334,
+      "passes": 22,
+      "triangles": 233517,
+      "geometries": 87,
+      "textures": 41,
+      "programs": 47,
+      "audit": {
+        "pass": true,
+        "mode": null,
+        "warnings": [],
+        "budgetWarnings": [],
+        "floatingCount": 0,
+        "floating": [],
+        "overlapsCount": 0,
+        "overlaps": [],
+        "framing": {
+          "visibleCornerRatio": 0.75,
+          "viewportCoveragePct": 78.2,
+          "clippedEdges": [
+            "top"
+          ]
+        },
+        "exposure": {
+          "p5": 0.0273,
+          "p50": 0.1427,
+          "p95": 0.461,
+          "clippedWhitePct": 0,
+          "crushedBlackPct": 5.78
+        }
+      },
+      "consoleErrors": 0,
+      "consoleErrorMessages": [],
+      "consoleWarnings": 0,
+      "consoleWarningMessages": [],
+      "favicon404Ignored": 0,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_04-alley_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_04-alley_inspect.png",
+        "sheet": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_04-alley_sheet.png",
+        "sheetQuery": "?lens=sheet"
+      }
+    },
+    "05-gallery": {
+      "sceneLoc": 2310,
+      "fileCount": 6,
+      "files": {
+        "src/main.ts": 225,
+        "src/scene/architecture.ts": 658,
+        "src/scene/artworks.ts": 762,
+        "src/scene/bench.ts": 144,
+        "src/scene/materials.ts": 423,
+        "src/scene/plinths.ts": 98
+      },
+      "stagecraftTemplateLoc": 4636,
+      "stagecraftTemplateFiles": 6,
+      "bundleRawBytes": 1047632,
+      "bundleRawKB": 1023.08,
+      "bundleGzipBytes": 314710,
+      "bundleGzipKB": 307.33,
+      "bundleFiles": {
+        "assets/index-C3ufGy0F.js": {
+          "rawBytes": 1046999,
+          "gzipBytes": 314336
+        },
+        "index.html": {
+          "rawBytes": 633,
+          "gzipBytes": 374
+        }
+      },
+      "assetsBytes": 3281574,
+      "assetsMB": 3.13,
+      "assetFileCount": 20,
+      "webglRenderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+      "chromeFree": true,
+      "bodyChildren": [
+        "DIV#app"
+      ],
+      "visibleHud": [],
+      "lensOverlaysOnDefault": 0,
+      "pixelRatio": 1,
+      "canvas": {
+        "width": 1280,
+        "height": 720
+      },
+      "samples": 90,
+      "avgFps": 60,
+      "p5Fps": 59.88,
+      "rafFrameMs": 16.67,
+      "p95FrameMs": 16.7,
+      "stageStatsAvgFps": 60.00400026668446,
+      "stageStatsP5Fps": 59.88023952095874,
+      "stageStatsRafFrameMs": 16.599999999999454,
+      "cpuRenderMs": 3,
+      "drawCalls": 415,
+      "passes": 21,
+      "triangles": 112179,
+      "geometries": 118,
+      "textures": 42,
+      "programs": 34,
+      "audit": {
+        "pass": true,
+        "mode": null,
+        "warnings": [],
+        "budgetWarnings": [],
+        "floatingCount": 0,
+        "floating": [],
+        "overlapsCount": 0,
+        "overlaps": [],
+        "framing": {
+          "visibleCornerRatio": 1,
+          "viewportCoveragePct": 30.9,
+          "clippedEdges": []
+        },
+        "exposure": {
+          "p5": 0.4622,
+          "p50": 0.7022,
+          "p95": 0.7865,
+          "clippedWhitePct": 0,
+          "crushedBlackPct": 0
+        }
+      },
+      "consoleErrors": 0,
+      "consoleErrorMessages": [],
+      "consoleWarnings": 0,
+      "consoleWarningMessages": [],
+      "favicon404Ignored": 0,
+      "screenshots": {
+        "hero": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_05-gallery_hero.png",
+        "inspect": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_05-gallery_inspect.png",
+        "sheet": "/Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_05-gallery_sheet.png",
+        "sheetQuery": "?lens=sheet&section=1"
+      }
+    }
+  },
+  "summary": {
+    "baselineTotalSceneLoc": 14469,
+    "stagecraftV2TotalSceneLoc": 11614,
+    "sceneLocDeltaPct": -19.7,
+    "baselineTotalFiles": 37,
+    "stagecraftV2TotalFiles": 32,
+    "baselineAvgBundleGzipKB": 144.86,
+    "stagecraftV2AvgBundleGzipKB": 232.76,
+    "stagecraftV2TotalAssetsMB": 16.67,
+    "stagecraftV2AvgAssetsMB": 3.33,
+    "baselineAvgFps": 60.0,
+    "stagecraftV2AvgFps": 60.0,
+    "stagecraftV2AuditPassRate": "5/5",
+    "stagecraftV2ZeroWarningsRate": "5/5",
+    "baselineChromeFreeRate": "3/5",
+    "stagecraftV2ChromeFreeRate": "5/5",
+    "totalConsoleErrorsAcrossAll10": 0,
+    "totalConsoleWarningsAcrossAll10": 0
+  }
+}
