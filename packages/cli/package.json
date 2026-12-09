@@ -1,7 +1,7 @@
 {
   "name": "stageblock",
   "version": "0.3.0",
-  "description": "Stageblock CLI for CC0 3D asset fetching, deterministic glTF/GLB ingestion, and Stage Kit scaffolding",
+  "description": "Stageblock CLI for CC0 3D fetching, glTF/GLB Meshopt ingest, deterministic pack-card/pack-pbr compilers, and Stage Kit scaffolding",
   "license": "MIT",
   "keywords": [
     "threejs",
@@ -27,6 +27,7 @@
   },
   "type": "module",
   "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "bin": {
     "stageblock": "./dist/index.js"
   },
@@ -35,6 +36,7 @@
     "dist/*.d.ts",
     "registry/blocks/*.ts",
     "skills/stageblock/SKILL.md",
+    "README.md",
     "LICENSE"
   ],
   "scripts": {

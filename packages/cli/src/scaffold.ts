@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CLI_PKG_ROOT = path.resolve(__dirname, '..');
+const LAYOUT_SEMVER_RANGE = '^0.3.0';
 
 export interface BlockEntry {
   name: string;
@@ -165,6 +166,28 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
     installedBlocks: existingBlocks,
   };
   await fs.writeFile(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+
+  const pkgJsonPath = path.join(projectDir, 'package.json');
+  if (await exists(pkgJsonPath)) {
+    try {
+      const pkg = JSON.parse(await fs.readFile(pkgJsonPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const hasLayout =
+        Boolean(pkg.dependencies?.['@stageblock/layout']) ||
+        Boolean(pkg.devDependencies?.['@stageblock/layout']);
+      if (!hasLayout) {
+        pkg.dependencies = {
+          ...(pkg.dependencies ?? {}),
+          '@stageblock/layout': LAYOUT_SEMVER_RANGE,
+        };
+        await fs.writeFile(pkgJsonPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+      }
+    } catch {
+      // ignore invalid JSON package.json
+    }
+  }
 
   const warnings: string[] = [];
   let viteConfigPath: string | undefined;

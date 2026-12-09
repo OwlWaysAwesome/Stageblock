@@ -30,6 +30,11 @@ describe('stageblock init & add', () => {
       await fs.mkdir(fakeRegistry, { recursive: true });
       await fs.mkdir(fakeSkillDir, { recursive: true });
       await fs.mkdir(projectDir, { recursive: true });
+      await fs.writeFile(
+        path.join(projectDir, 'package.json'),
+        JSON.stringify({ name: 'my-scene', version: '0.1.0', dependencies: { three: '0.174.0' } }, null, 2) + '\n',
+        'utf8',
+      );
 
       const blocks: Record<string, string> = {
         'stage.ts': 'export const stage = true;\n',
@@ -72,9 +77,13 @@ describe('stageblock init & add', () => {
       const copiedSkill = await fs.readFile(initRes.installedSkillPath, 'utf8');
       assert.equal(copiedSkill, skillContent);
 
-      // Verify stageblock.json bumped to 0.3.0 and vite.config.ts auto-emitted
+      // Verify stageblock.json bumped to 0.3.0, package.json gets semver range ^0.3.0, and vite.config.ts auto-emitted
       const cfg = JSON.parse(await fs.readFile(initRes.configPath, 'utf8')) as { version: string };
       assert.equal(cfg.version, '0.3.0');
+      const projectPkgRaw = await fs.readFile(path.join(projectDir, 'package.json'), 'utf8');
+      const projectPkg = JSON.parse(projectPkgRaw) as { dependencies?: Record<string, string> };
+      assert.equal(projectPkg.dependencies?.['@stageblock/layout'], '^0.3.0');
+      assert.ok(!projectPkgRaw.includes('file:'), 'stageblock init must never write a file: path for @stageblock/layout');
       assert.equal(initRes.viteConfigPath, path.join(projectDir, 'vite.config.ts'));
       assert.equal(initRes.warnings, undefined);
       const viteCfg = await fs.readFile(initRes.viteConfigPath!, 'utf8');
