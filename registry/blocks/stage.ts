@@ -310,6 +310,27 @@ export function createStage(opts: StageOptions = {}): StageHandle {
       });
     };
 
+    // Hide alpha-cutout foliage cards during GTAOPass so solid card quads never stamp grey AO ghosts
+    const rawGtaoRender = gtaoPass.render.bind(gtaoPass);
+    gtaoPass.render = (ren, writeBuf, readBuf, deltaTime, maskActive) => {
+      const hiddenFoliage: THREE.Object3D[] = [];
+      scene.traverse((obj) => {
+        if (!obj.visible) return;
+        const meta = obj.userData?.stageblock as { role?: string } | undefined;
+        if (meta?.role === 'foliage') {
+          hiddenFoliage.push(obj);
+          obj.visible = false;
+        }
+      });
+      try {
+        rawGtaoRender(ren, writeBuf, readBuf, deltaTime, maskActive);
+      } finally {
+        for (let i = 0; i < hiddenFoliage.length; i++) {
+          hiddenFoliage[i].visible = true;
+        }
+      }
+    };
+
     composer.addPass(gtaoPass);
   }
 

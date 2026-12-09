@@ -433,15 +433,22 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
   const norPath = path.join(texOutDir, norName);
   const armPath = path.join(texOutDir, armName);
 
+  const armSize = Math.min(512, size);
+  const armBase = sharp(Buffer.from(armBuf), {
+    raw: { width: size, height: size, channels: 3 },
+  });
+  const armPipeline =
+    armSize < size ? armBase.resize(armSize, armSize, { fit: 'fill' }) : armBase;
+
   await Promise.all([
     sharp(Buffer.from(albedoBuf), { raw: { width: size, height: size, channels: 3 } })
       .webp({ quality: 85, smartSubsample: true })
       .toFile(diffPath),
     sharp(Buffer.from(normalBuf), { raw: { width: size, height: size, channels: 3 } })
-      .webp({ nearLossless: true, quality: 90 })
+      .webp({ nearLossless: true, quality: 65 })
       .toFile(norPath),
-    sharp(Buffer.from(armBuf), { raw: { width: size, height: size, channels: 3 } })
-      .webp({ nearLossless: true, quality: 90 })
+    armPipeline
+      .webp({ nearLossless: true, quality: 65 })
       .toFile(armPath),
   ]);
 

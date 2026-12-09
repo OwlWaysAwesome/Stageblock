@@ -36,8 +36,8 @@
 ## 2. Brutally Honest Per-Scene Visual & Spatial Teardown
 
 ### 01-pavilion — Golden-Hour Travertine Pavilion (`2,685 LOC`, 41 calls, 204.7k tris)
-- **Hero:** [01-pavilion_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/01-pavilion_hero.png)  
-- **Inspect:** [01-pavilion_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/01-pavilion_inspect.png)
+- **Hero:** [01-pavilion_hero.png](./screenshots/01-pavilion_hero.png)  
+- **Inspect:** [01-pavilion_inspect.png](./screenshots/01-pavilion_inspect.png)
 
 **What Actually Works:**
 - Classical architectural proportion and craftsmanship are genuinely strong for pure procedural Three.js: 8 fluted columns with Attic bases and volute capitals, curved stone arches with keystones and spandrel medallions, dentiled circular cornice, ribbed shallow dome, and a luminous Voronoi-caustic sunken bronze basin.
@@ -53,8 +53,8 @@
 ---
 
 ### 02-atrium — Moody Brutalist Concrete Atrium (`2,397 LOC`, 126 true calls / 70 main, 8.5k tris)
-- **Hero:** [02-atrium_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/02-atrium_hero.png)  
-- **Inspect:** [02-atrium_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/02-atrium_inspect.png)
+- **Hero:** [02-atrium_hero.png](./screenshots/02-atrium_hero.png)  
+- **Inspect:** [02-atrium_inspect.png](./screenshots/02-atrium_inspect.png)
 
 **What Actually Works:**
 - **Strongest overall baseline** in mood, scale, and lighting drama. Cool overcast skylight vs. restrained warm architectural uplights creates believable tonal contrast.
@@ -71,8 +71,8 @@
 ---
 
 ### 03-highland — Misty Scottish Coastal Highland (`3,670 LOC`, 32 calls, 407.1k tris)
-- **Hero:** [03-highland_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/03-highland_hero.png)  
-- **Inspect:** [03-highland_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/baseline/screenshots/03-highland_inspect.png)
+- **Hero:** [03-highland_hero.png](./screenshots/03-highland_hero.png)  
+- **Inspect:** [03-highland_inspect.png](./screenshots/03-highland_inspect.png)
 
 **What Actually Works:**
 - Complete prompt coverage and strong spatial restraint: the coastal footpath genuinely winds cleanly down to the jetty abutment without trees or grass poking through it, and the dark cove water with dawn sky reflection and warm amber lantern shimmer is atmospheric and readable.

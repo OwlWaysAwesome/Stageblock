@@ -2,9 +2,9 @@
 
 **Audit Date:** 2026-12-09  
 **Release Tag (Frozen):** `v0.2.0-showdown`  
-**Telemetry JSON:** [showdown_v2_telemetry.json](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_telemetry.json)  
-**Screenshots Directory:** [showdown_v2_screenshots/](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots)  
-**v0.1.0 Historical Reference:** [SHOWDOWN_RESULTS.md](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/SHOWDOWN_RESULTS.md) · [showdown_telemetry.json](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_telemetry.json)
+**Telemetry JSON:** [showdown_v2_telemetry.json](./showdown_v2_telemetry.json)  
+**Screenshots Directory:** [showdown_v2_screenshots/](./showdown_v2_screenshots)  
+**v0.1.0 Historical Reference:** [SHOWDOWN_RESULTS.md](./SHOWDOWN_RESULTS.md) · [showdown_telemetry.json](./showdown_telemetry.json)
 
 ---
 
@@ -67,8 +67,8 @@
 ## 4. Brutally Honest Per-Scene Before vs. After Visual & Spatial Critique
 
 ### Scene 01 — `01-pavilion` (Golden-Hour Travertine Pavilion)
-- **Baseline:** [base_01-pavilion_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_01-pavilion_hero.png) · [base_01-pavilion_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_01-pavilion_inspect.png)
-- **Stagecraft v0.2.0:** [sc2_01-pavilion_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_01-pavilion_hero.png) · [sc2_01-pavilion_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_01-pavilion_inspect.png) · [sc2_01-pavilion_sheet.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_01-pavilion_sheet.png)
+- **Baseline:** [base_01-pavilion_hero.png](./showdown_v2_screenshots/base_01-pavilion_hero.png) · [base_01-pavilion_inspect.png](./showdown_v2_screenshots/base_01-pavilion_inspect.png)
+- **Stagecraft v0.2.0:** [sc2_01-pavilion_hero.png](./showdown_v2_screenshots/sc2_01-pavilion_hero.png) · [sc2_01-pavilion_inspect.png](./showdown_v2_screenshots/sc2_01-pavilion_inspect.png) · [sc2_01-pavilion_sheet.png](./showdown_v2_screenshots/sc2_01-pavilion_sheet.png)
 - **Verdict:** **Stagecraft v0.2.0 Wins on Architecture, Materials, Physical Coherence, Grounding, & LOC; Baseline Still Holds an Edge on Sunset Sky Drama & Sunbeam Punch.**
 - **What Improved (`v0.1 -> v0.2`) & Where Stagecraft Beats Baseline:**
   - **Architectural Craft & Material Realism:** Real CC0 `marble_01` + `sandstone_cracks` travertine on the 8 fluted entasis columns, Ionic volute capitals, proud archivolts, 64 dentils, bronze frieze medallions, and 16-rib saucer dome with gleaming bronze oculus ring (`sc2_01-pavilion_inspect.png`) looks substantially more substantial and architectural than Baseline's smoother procedural stone. Warm limestone courtyard pavers (`precast_stone_paving`), 4 classical urns/benches, and organic vertex-ruffled cypresses (replacing v0.1's blocky faceted octahedra) elevate the terrace significantly.
@@ -79,8 +79,8 @@
 ---
 
 ### Scene 02 — `02-atrium` (Moody Brutalist Concrete Atrium)
-- **Baseline:** [base_02-atrium_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_02-atrium_hero.png) · [base_02-atrium_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_02-atrium_inspect.png)
-- **Stagecraft v0.2.0:** [sc2_02-atrium_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_02-atrium_hero.png) · [sc2_02-atrium_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_02-atrium_inspect.png) · [sc2_02-atrium_sheet.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_02-atrium_sheet.png)
+- **Baseline:** [base_02-atrium_hero.png](./showdown_v2_screenshots/base_02-atrium_hero.png) · [base_02-atrium_inspect.png](./showdown_v2_screenshots/base_02-atrium_inspect.png)
+- **Stagecraft v0.2.0:** [sc2_02-atrium_hero.png](./showdown_v2_screenshots/sc2_02-atrium_hero.png) · [sc2_02-atrium_inspect.png](./showdown_v2_screenshots/sc2_02-atrium_inspect.png) · [sc2_02-atrium_sheet.png](./showdown_v2_screenshots/sc2_02-atrium_sheet.png)
 - **Verdict:** **Stagecraft v0.2.0 Wins on Clean Canvas, Material Weathering, Architectural Section Tooling, Grounding, & Code Economy (`−32.1%` LOC); Narrow Split on Brutalist Scale & Contrast (Baseline Still Slightly Edges Pier Formwork Crispness).**
 - **What Improved (`v0.1 -> v0.2`) & Where Stagecraft Beats Baseline:**
   - **Breakthrough Interior Section Sheet (`?lens=sheet&section=1`):** In v0.1.0, `FRONT`/`SIDE` ortho panels showed only an opaque grey exterior concrete box. In `sc2_02-atrium_sheet.png`, `interiorSection: true` slices the roof and near walls cleanly to expose true architectural plan and interior elevations—directly enabling the cleaner framing (`visibleCornerRatio: 0.875 -> 1.0`, zero clipped edges).
@@ -91,8 +91,8 @@
 ---
 
 ### Scene 03 — `03-highland` (Overcast Dawn Scottish Coastal Highland)
-- **Baseline:** [base_03-highland_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_03-highland_hero.png) · [base_03-highland_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_03-highland_inspect.png)
-- **Stagecraft v0.2.0:** [sc2_03-highland_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_03-highland_hero.png) · [sc2_03-highland_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_03-highland_inspect.png) · [sc2_03-highland_sheet.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_03-highland_sheet.png)
+- **Baseline:** [base_03-highland_hero.png](./showdown_v2_screenshots/base_03-highland_hero.png) · [base_03-highland_inspect.png](./showdown_v2_screenshots/base_03-highland_inspect.png)
+- **Stagecraft v0.2.0:** [sc2_03-highland_hero.png](./showdown_v2_screenshots/sc2_03-highland_hero.png) · [sc2_03-highland_inspect.png](./showdown_v2_screenshots/sc2_03-highland_inspect.png) · [sc2_03-highland_sheet.png](./showdown_v2_screenshots/sc2_03-highland_sheet.png)
 - **Verdict:** **Decisive Stagecraft v0.2.0 Win** (cleanest end-to-end sweep across atmosphere, water/terrain realism, spatial grounding, and code economy).
 - **What Improved (`v0.1 -> v0.2`) & Where Stagecraft Beats Baseline:**
   - **Real Shoreline Surf Foam (`depthSampler`) & Clean Water Boundary:** Completely eliminated v0.1's mid-ocean polka-dot bug and exposed submerged water-plane straight edge. In `sc2_03-highland_inspect.png`, lacy white North Atlantic surf foam hugs the entire rocky cove organically alongside soft rolling coastal mist—closing the biggest edge Baseline held in v0.1.0.
@@ -103,8 +103,8 @@
 ---
 
 ### Scene 04 — `04-alley` (Unseen Holdout #1: Rain-Slicked Midnight Lantern Alleyway)
-- **Baseline:** [base_04-alley_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_04-alley_hero.png) · [base_04-alley_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_04-alley_inspect.png)
-- **Stagecraft v0.2.0:** [sc2_04-alley_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_04-alley_hero.png) · [sc2_04-alley_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_04-alley_inspect.png) · [sc2_04-alley_sheet.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_04-alley_sheet.png)
+- **Baseline:** [base_04-alley_hero.png](./showdown_v2_screenshots/base_04-alley_hero.png) · [base_04-alley_inspect.png](./showdown_v2_screenshots/base_04-alley_inspect.png)
+- **Stagecraft v0.2.0:** [sc2_04-alley_hero.png](./showdown_v2_screenshots/sc2_04-alley_hero.png) · [sc2_04-alley_inspect.png](./showdown_v2_screenshots/sc2_04-alley_inspect.png) · [sc2_04-alley_sheet.png](./showdown_v2_screenshots/sc2_04-alley_sheet.png)
 - **Verdict:** **Stagecraft v0.2.0 Wins Overall — Massive Turnaround from v0.1.0** (from losing mood & FPS at `47.8 FPS` / `1,300` calls to beating Baseline on material realism, architectural depth, CPU/draw-call efficiency, grounding, and LOC at locked `60.0 FPS`).
 - **What Improved (`v0.1 -> v0.2`) & Where Stagecraft Beats Baseline:**
   - **Engineering & Performance Transformation:** Switching to a single `0.5×` shared-plane `reflective-pool` (`reflectionExcludeLayers: [2]`), batching static walls/eaves, instancing lanterns/noren, and enforcing `audit()`'s `600`-call budget slashed draw calls **−74.3%** (`1,300 -> 334`, **3.2× fewer than Baseline's `1,071`**), cut CPU time **−39.5%** (`3.80 -> 2.30ms`, **43% faster than Baseline's `4.06ms`**), shrunk assets **−44.9%** (`6.72 -> 3.70 MB`), and jumped frame rate from **`47.79 / 29.94 FPS` -> locked `60.00 / 59.88 FPS`** (including locked `60.0 FPS` in the 5-panel `?lens=sheet`!).
@@ -115,8 +115,8 @@
 ---
 
 ### Scene 05 — `05-gallery` (NEW Unseen Holdout #2: Minimalist Contemporary Sculpture & Design Gallery)
-- **Baseline:** [base_05-gallery_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_05-gallery_hero.png) · [base_05-gallery_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/base_05-gallery_inspect.png)
-- **Stagecraft v0.2.0:** [sc2_05-gallery_hero.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_05-gallery_hero.png) · [sc2_05-gallery_inspect.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_05-gallery_inspect.png) · [sc2_05-gallery_sheet.png](file:///Users/rudrakshsaini/.gemini/antigravity/scratch/stagecraft/gauntlet/showdown_v2_screenshots/sc2_05-gallery_sheet.png)
+- **Baseline:** [base_05-gallery_hero.png](./showdown_v2_screenshots/base_05-gallery_hero.png) · [base_05-gallery_inspect.png](./showdown_v2_screenshots/base_05-gallery_inspect.png)
+- **Stagecraft v0.2.0:** [sc2_05-gallery_hero.png](./showdown_v2_screenshots/sc2_05-gallery_hero.png) · [sc2_05-gallery_inspect.png](./showdown_v2_screenshots/sc2_05-gallery_inspect.png) · [sc2_05-gallery_sheet.png](./showdown_v2_screenshots/sc2_05-gallery_sheet.png)
 - **Verdict:** **Stagecraft v0.2.0 Narrow Win on Tactile Materiality, Skylight Shadow Play, Clean Canvas, Section Tooling, & LOC; Baseline Holds Real Edges on Crisp Off-White Ceiling Tone, Airy Museum Framing, & Lean Bundle/CPU.**
 - **Where Stagecraft v0.2.0 Wins:**
   - **Chrome-Free Museum Purity & Section Tooling:** Baseline baked a top-left exhibition caption (`GALLERY 05 · CONTEMPORARY MATERIAL STUDIES / Form & Equilibrium`) and a 5-pill bottom navigation bar onto `/` (`chromeFree: false`). Stagecraft ships a 100% chrome-free canvas with `?lens=sheet&section=1` cleanly slicing the enclosed gallery into architectural `TOP`/`FRONT`/`SIDE` elevations (`sc2_05-gallery_sheet.png`), passing `audit()` with `0` float, `0` overlap, `0` warnings, `1.0` framing, and `−11.7%` LOC (`2,310` vs `2,616`).
