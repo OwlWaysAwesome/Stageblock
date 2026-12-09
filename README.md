@@ -14,8 +14,8 @@ Agent-native Three.js toolkit for studio-grade 3D scene construction, CC0 asset 
 ## Clone & Build Quickstart
 
 ```bash
-git clone https://github.com/<your-handle>/stageblock.git
-cd stageblock
+git clone https://github.com/OwlWaysAwesome/Stageblock.git
+cd Stageblock
 
 # Install dependencies and compile both workspace packages (CLI + layout + bundled Stage Kit)
 npm install

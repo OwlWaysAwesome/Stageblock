@@ -15,12 +15,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/stageblock/stageblock.git",
+    "url": "git+https://github.com/OwlWaysAwesome/Stageblock.git",
     "directory": "packages/cli"
   },
-  "homepage": "https://github.com/stageblock/stageblock#readme",
+  "homepage": "https://github.com/OwlWaysAwesome/Stageblock#readme",
   "bugs": {
-    "url": "https://github.com/stageblock/stageblock/issues"
+    "url": "https://github.com/OwlWaysAwesome/Stageblock/issues"
   },
   "engines": {
     "node": ">=20"
