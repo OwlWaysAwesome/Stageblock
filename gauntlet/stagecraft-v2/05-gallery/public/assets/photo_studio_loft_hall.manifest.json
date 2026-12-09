@@ -1,0 +1,13 @@
+{
+  "id": "photo_studio_loft_hall",
+  "source": "polyhaven",
+  "type": "hdri",
+  "license": "CC0",
+  "files": {
+    "hdri": "photo_studio_loft_hall.hdr"
+  },
+  "metrics": {
+    "totalBytes": 1640243,
+    "resolution": "1k"
+  }
+}

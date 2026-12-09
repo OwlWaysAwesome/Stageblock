@@ -1,0 +1,54 @@
+{
+  "id": "antique_ceramic_vase_01",
+  "source": "polyhaven",
+  "type": "model",
+  "license": "CC0",
+  "files": {
+    "glb": "antique_ceramic_vase_01.glb"
+  },
+  "metrics": {
+    "totalBytes": 167376,
+    "triangles": 3500,
+    "textures": 3,
+    "resolution": "1k"
+  },
+  "bounds": {
+    "size": [
+      0.3248,
+      0.56,
+      0.3246
+    ],
+    "min": [
+      -0.1624,
+      0,
+      -0.1623
+    ],
+    "max": [
+      0.1624,
+      0.56,
+      0.1623
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      0.56,
+      0
+    ],
+    "front": [
+      0,
+      0.28,
+      0.1623
+    ],
+    "back": [
+      0,
+      0.28,
+      -0.1623
+    ]
+  }
+}

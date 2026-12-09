@@ -1,0 +1,16 @@
+{
+  "id": "painted_plaster_wall",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "painted_plaster_wall_diff.webp",
+    "normal": "painted_plaster_wall_nor_gl.webp",
+    "arm": "painted_plaster_wall_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 341358,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

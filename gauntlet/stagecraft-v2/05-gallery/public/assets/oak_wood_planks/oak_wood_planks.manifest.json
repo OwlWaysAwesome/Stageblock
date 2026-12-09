@@ -1,0 +1,16 @@
+{
+  "id": "oak_wood_planks",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "oak_wood_planks_diff.webp",
+    "normal": "oak_wood_planks_nor_gl.webp",
+    "arm": "oak_wood_planks_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 326406,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

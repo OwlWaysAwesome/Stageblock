@@ -1,0 +1,16 @@
+{
+  "id": "white_plaster_02",
+  "source": "polyhaven",
+  "type": "texture",
+  "license": "CC0",
+  "files": {
+    "diffuse": "white_plaster_02_diff.webp",
+    "normal": "white_plaster_02_nor_gl.webp",
+    "arm": "white_plaster_02_arm.webp"
+  },
+  "metrics": {
+    "totalBytes": 464364,
+    "textures": 3,
+    "resolution": "1k"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "sc2-05-gallery",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "three": "0.174.0",
+    "@stagecraft/layout": "file:../../../packages/layout"
+  },
+  "devDependencies": {
+    "@types/three": "0.174.0",
+    "typescript": "5.8.2",
+    "vite": "6.2.2"
+  }
+}
