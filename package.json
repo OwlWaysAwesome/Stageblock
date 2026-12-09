@@ -10,6 +10,9 @@
     "build": "npm run build --workspaces",
     "test": "npm run test --workspaces",
     "starter:dev": "npm --prefix starter run dev",
-    "starter:build": "npm --prefix starter run build"
+    "starter:build": "npm --prefix starter run build",
+    "bundle:demos": "node scripts/bundle-demos.mjs",
+    "showcase:dev": "npm --prefix apps/showcase run dev",
+    "showcase:build": "npm run bundle:demos && npm --prefix apps/showcase run build"
   }
 }
