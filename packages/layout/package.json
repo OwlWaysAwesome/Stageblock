@@ -1,5 +1,5 @@
 {
-  "name": "@stagecraft/layout",
+  "name": "@stageblock/layout",
   "version": "0.2.1",
   "description": "Deterministic semantic 3D placement, Poisson-disk scatter, shadow frustum fitting, and obstacle-safe OrbitControls for Three.js",
   "type": "module",

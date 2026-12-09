@@ -14,7 +14,7 @@ import type {
 } from './types.js';
 
 const POLYHAVEN_API = 'https://api.polyhaven.com';
-const USER_AGENT = 'Stagecraft-CLI/0.2';
+const USER_AGENT = 'Stageblock-CLI/0.2';
 const CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_DOWNLOAD_MB = 40;
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -477,12 +477,12 @@ async function resolveCacheDir(override?: string): Promise<string> {
     await fs.mkdir(override, { recursive: true });
     return override;
   }
-  const cwdCache = path.join(process.cwd(), '.stagecraft', 'cache');
+  const cwdCache = path.join(process.cwd(), '.stageblock', 'cache');
   try {
     await fs.mkdir(cwdCache, { recursive: true });
     return cwdCache;
   } catch {
-    const homeCache = path.join(os.homedir(), '.stagecraft', 'cache');
+    const homeCache = path.join(os.homedir(), '.stageblock', 'cache');
     await fs.mkdir(homeCache, { recursive: true });
     return homeCache;
   }
@@ -538,7 +538,7 @@ async function downloadToCache(
 }
 
 function logProgress(msg: string): void {
-  process.stderr.write(`[stagecraft] ${msg}\n`);
+  process.stderr.write(`[stageblock] ${msg}\n`);
 }
 
 function sumFileRefBytes(ref: PolyHavenFileRef): number {

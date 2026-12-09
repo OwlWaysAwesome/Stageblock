@@ -163,7 +163,7 @@ function createSkyMaterial(uniforms: {
   uMieStrength: { value: number };
 }): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
-    name: 'StagecraftCoupledSky',
+    name: 'StageblockCoupledSky',
     side: THREE.BackSide,
     depthWrite: false,
     fog: false,
@@ -217,7 +217,7 @@ function createVolumetricShaftMaterial(
   fresnelPower: number,
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
-    name: 'StagecraftVolumetricShaft',
+    name: 'StageblockVolumetricShaft',
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
@@ -349,11 +349,11 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
   const skyGeometry = new THREE.SphereGeometry(skyRadius, 32, 20);
   const skyMaterial = createSkyMaterial(skyUniforms);
   const skyMesh = new THREE.Mesh(skyGeometry, skyMaterial);
-  skyMesh.name = 'stagecraft_sky_dome';
+  skyMesh.name = 'stageblock_sky_dome';
   skyMesh.frustumCulled = false;
   skyMesh.castShadow = false;
   skyMesh.receiveShadow = false;
-  skyMesh.userData.stagecraft = {
+  skyMesh.userData.stageblock = {
     role: 'atmosphere',
     allowFloat: true,
     allowOverlap: true,
@@ -424,13 +424,13 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
         }
       })
       .catch((err) => {
-        console.warn(`[stagecraft/rig] Failed to load HDRI "${opts.hdriUrl}", keeping procedural sky IBL:`, err);
+        console.warn(`[stageblock/rig] Failed to load HDRI "${opts.hdriUrl}", keeping procedural sky IBL:`, err);
       });
   }
 
   // 3) Coupled Primary Directional Sun Light
   const sunLight = new THREE.DirectionalLight(sunColor, sunIntensity);
-  sunLight.name = 'stagecraft_sun_light';
+  sunLight.name = 'stageblock_sun_light';
   sunLight.position.copy(sunDirection).multiplyScalar(60);
   sunLight.target.position.set(0, 0, 0);
   sunLight.castShadow = stage.renderer.shadowMap.enabled;
@@ -451,7 +451,7 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
   // 4) Matched Hemisphere Bounce Fill
   const hemiSkyColor = skyTopColor.clone().lerp(skyHorizonColor, 0.45);
   const hemiLight = new THREE.HemisphereLight(hemiSkyColor, groundColor, hemiIntensity);
-  hemiLight.name = 'stagecraft_hemi_light';
+  hemiLight.name = 'stageblock_hemi_light';
   stage.scene.add(hemiLight);
 
   // 5) Matched Exponential Fog
@@ -481,7 +481,7 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
     );
 
     const mesh = new THREE.Mesh(geom, mat);
-    mesh.name = `stagecraft_volumetric_shaft_${shafts.length}`;
+    mesh.name = `stageblock_volumetric_shaft_${shafts.length}`;
     if (Array.isArray(shaftOpts.origin)) {
       mesh.position.set(shaftOpts.origin[0], shaftOpts.origin[1], shaftOpts.origin[2]);
     } else {
@@ -491,7 +491,7 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
     mesh.castShadow = false;
     mesh.receiveShadow = false;
     mesh.renderOrder = 5;
-    mesh.userData.stagecraft = {
+    mesh.userData.stageblock = {
       role: 'atmosphere',
       allowFloat: true,
       allowOverlap: true,

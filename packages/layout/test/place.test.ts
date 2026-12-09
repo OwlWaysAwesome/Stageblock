@@ -6,8 +6,8 @@ import {
   align,
   span,
   embed,
-  getStagecraftMeta,
-  setStagecraftMeta,
+  getStageblockMeta,
+  setStageblockMeta,
 } from '../src/index.js';
 
 function approx(actual: number, expected: number, eps = 1e-4, msg?: string): void {
@@ -42,18 +42,18 @@ function makeSlopedRamp(angleDeg: number, size = 40, name = 'slope'): THREE.Mesh
   return mesh;
 }
 
-describe('StagecraftMeta helpers', () => {
-  it('reads, sets, and merges userData.stagecraft metadata cleanly', () => {
+describe('StageblockMeta helpers', () => {
+  it('reads, sets, and merges userData.stageblock metadata cleanly', () => {
     const obj = new THREE.Object3D();
-    assert.equal(getStagecraftMeta(obj), undefined);
+    assert.equal(getStageblockMeta(obj), undefined);
 
-    setStagecraftMeta(obj, { role: 'hero', anchors: { top: [0, 2, 0] } });
-    setStagecraftMeta(obj, {
+    setStageblockMeta(obj, { role: 'hero', anchors: { top: [0, 2, 0] } });
+    setStageblockMeta(obj, {
       allowFloat: false,
       anchors: { base: [0, 0, 0] },
     });
 
-    const meta = getStagecraftMeta(obj);
+    const meta = getStageblockMeta(obj);
     assert.deepEqual(meta, {
       role: 'hero',
       allowFloat: false,
@@ -76,7 +76,7 @@ describe('place().on()', () => {
     approx(center.z, -1, 1e-4, 'center.z');
     approx(box.min.y, 2.45, 1e-4, 'bottom seated at floor.y - sink');
 
-    const meta = getStagecraftMeta(crate);
+    const meta = getStageblockMeta(crate);
     assert.equal(meta?.role, 'prop');
     assert.deepEqual(meta?.relation, {
       kind: 'groundedOn',
@@ -164,7 +164,7 @@ describe('align().against()', () => {
 
       const box = new THREE.Box3().setFromObject(prop);
       check(box);
-      assert.deepEqual(getStagecraftMeta(prop)?.relation, {
+      assert.deepEqual(getStageblockMeta(prop)?.relation, {
         kind: 'alignedTo',
         targetName: 'pedestal',
         side,
@@ -217,7 +217,7 @@ describe('span().between()', () => {
     approx(dirX.z, 0.6, 1e-4);
     approx(dirY.y, 1.0, 1e-4, 'beam remains upright');
 
-    assert.deepEqual(getStagecraftMeta(beam)?.relation, {
+    assert.deepEqual(getStageblockMeta(beam)?.relation, {
       kind: 'spannedBetween',
       targetA: 'pier_a',
       targetB: 'pier_b',
@@ -253,7 +253,7 @@ describe('embed().into()', () => {
     const box = new THREE.Box3().setFromObject(boulder);
     approx(box.min.y, expectedSurfaceY - 0.4, 1e-3, 'embedded by exact depth');
 
-    const meta = getStagecraftMeta(boulder);
+    const meta = getStageblockMeta(boulder);
     assert.equal(meta?.role, 'prop');
     assert.deepEqual(meta?.relation, {
       kind: 'embeddedIn',

@@ -1,6 +1,6 @@
 {
-  "version": "0.2.0",
-  "blocksDir": "src/stagecraft",
+  "version": "0.2.1",
+  "blocksDir": "src/stageblock",
   "installedBlocks": [
     "lens",
     "rig",

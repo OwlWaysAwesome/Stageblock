@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import {
-  setStagecraftMeta,
+  setStageblockMeta,
   type PlacementRelation,
-  type StagecraftMeta,
+  type StageblockMeta,
 } from './types.js';
 
 export interface PlaceOnOptions {
@@ -11,7 +11,7 @@ export interface PlaceOnOptions {
   inset?: number;
   sink?: number;
   alignNormal?: number;
-  role?: StagecraftMeta['role'];
+  role?: StageblockMeta['role'];
 }
 
 export type AlignSide = 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom';
@@ -19,14 +19,14 @@ export type AlignSide = 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom';
 export interface AlignAgainstOptions {
   side: AlignSide;
   margin?: number;
-  role?: StagecraftMeta['role'];
+  role?: StageblockMeta['role'];
 }
 
 export interface SpanBetweenOptions {
   axis?: 'x' | 'y' | 'z';
   pad?: number;
   scaleToFit?: boolean;
-  role?: StagecraftMeta['role'];
+  role?: StageblockMeta['role'];
 }
 
 export interface EmbedIntoOptions {
@@ -34,7 +34,7 @@ export interface EmbedIntoOptions {
   z?: number;
   depth: number;
   alignNormal?: number;
-  role?: StagecraftMeta['role'];
+  role?: StageblockMeta['role'];
 }
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
@@ -301,7 +301,7 @@ export function place<T extends THREE.Object3D>(obj: T) {
           ? { kind: 'groundedOn', targetName: getTargetName(surface), sink: opts.sink }
           : { kind: 'groundedOn', targetName: getTargetName(surface) };
 
-      setStagecraftMeta(obj, {
+      setStageblockMeta(obj, {
         ...(opts.role !== undefined ? { role: opts.role } : {}),
         relation,
       });
@@ -351,7 +351,7 @@ export function align<T extends THREE.Object3D>(obj: T) {
         translateWorld(obj, delta);
       }
 
-      setStagecraftMeta(obj, {
+      setStageblockMeta(obj, {
         ...(opts.role !== undefined ? { role: opts.role } : {}),
         relation: {
           kind: 'alignedTo',
@@ -424,7 +424,7 @@ export function span<T extends THREE.Object3D>(obj: T) {
       const currentCenter = getWorldCenter(obj);
       translateWorld(obj, midpoint.clone().sub(currentCenter));
 
-      setStagecraftMeta(obj, {
+      setStageblockMeta(obj, {
         ...(opts.role !== undefined ? { role: opts.role } : {}),
         relation: {
           kind: 'spannedBetween',
@@ -453,7 +453,7 @@ export function embed<T extends THREE.Object3D>(obj: T) {
         alignNormal: opts.alignNormal,
       });
 
-      setStagecraftMeta(obj, {
+      setStageblockMeta(obj, {
         ...(opts.role !== undefined ? { role: opts.role } : {}),
         relation: {
           kind: 'embeddedIn',

@@ -1,11 +1,11 @@
 {
-  "name": "stagecraft",
+  "name": "stageblock",
   "version": "0.2.1",
-  "description": "Stagecraft CLI for CC0 3D asset fetching, deterministic glTF/GLB ingestion, and Stage Kit scaffolding",
+  "description": "Stageblock CLI for CC0 3D asset fetching, deterministic glTF/GLB ingestion, and Stage Kit scaffolding",
   "type": "module",
   "main": "./dist/index.js",
   "bin": {
-    "stagecraft": "./dist/index.js"
+    "stageblock": "./dist/index.js"
   },
   "files": [
     "dist"

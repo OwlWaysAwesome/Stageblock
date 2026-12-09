@@ -1,6 +1,6 @@
 {
-  "name": "stagecraft",
-  "version": "0.1.0",
+  "name": "stageblock-monorepo",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "workspaces": [

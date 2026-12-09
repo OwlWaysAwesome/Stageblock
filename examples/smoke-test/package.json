@@ -1,6 +1,6 @@
 {
-  "name": "stagecraft-smoke-test",
-  "version": "0.1.0",
+  "name": "stageblock-smoke-test",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,7 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@stagecraft/layout": "file:../../packages/layout",
+    "@stageblock/layout": "file:../../packages/layout",
     "three": "0.174.0"
   },
   "devDependencies": {

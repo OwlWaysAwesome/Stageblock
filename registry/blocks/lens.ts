@@ -3,7 +3,7 @@ import type { StageHandle, StageStats } from './stage';
 
 export type LensMode = 'sheet' | 'clay' | 'ortho' | 'bounds' | 'hud';
 
-// Frozen @stagecraft/layout contract (kept structurally identical with zero hard runtime dependency)
+// Frozen @stageblock/layout contract (kept structurally identical with zero hard runtime dependency)
 type PlacementRelation =
   | { kind: 'groundedOn'; targetName: string; sink?: number }
   | { kind: 'alignedTo'; targetName: string; side: 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom' }
@@ -11,7 +11,7 @@ type PlacementRelation =
   | { kind: 'embeddedIn'; targetName: string; depth: number }
   | { kind: 'manual' };
 
-interface StagecraftMeta {
+interface StageblockMeta {
   role?: 'hero' | 'support' | 'prop' | 'foliage' | 'terrain' | 'water' | 'collider' | 'atmosphere';
   relation?: PlacementRelation;
   allowFloat?: boolean;
@@ -68,7 +68,7 @@ export interface AuditReport {
   warnings: string[];
 }
 
-export interface StagecraftGlobalAPI {
+export interface StageblockGlobalAPI {
   audit: () => AuditReport;
   setLens: (mode: LensMode | null) => void;
   getStats: () => StageStats;
@@ -83,7 +83,7 @@ export interface DirectorLensHandle {
 
 declare global {
   interface Window {
-    __stagecraft?: StagecraftGlobalAPI;
+    __stageblock?: StageblockGlobalAPI;
   }
 }
 
@@ -102,7 +102,7 @@ interface PanelRect {
 interface AuditedEntity {
   object: THREE.Object3D;
   name: string;
-  meta?: StagecraftMeta;
+  meta?: StageblockMeta;
   box: THREE.Box3;
   meshes: THREE.Mesh[];
 }
@@ -148,12 +148,12 @@ function parseQueryInteriorSection(): boolean | undefined {
   return undefined;
 }
 
-function getOwnMeta(obj: THREE.Object3D): StagecraftMeta | undefined {
-  const ud = obj.userData as { stagecraft?: StagecraftMeta } | undefined;
-  return ud?.stagecraft;
+function getOwnMeta(obj: THREE.Object3D): StageblockMeta | undefined {
+  const ud = obj.userData as { stageblock?: StageblockMeta } | undefined;
+  return ud?.stageblock;
 }
 
-function getEffectiveMeta(obj: THREE.Object3D): StagecraftMeta | undefined {
+function getEffectiveMeta(obj: THREE.Object3D): StageblockMeta | undefined {
   let cur: THREE.Object3D | null = obj;
   while (cur) {
     const meta = getOwnMeta(cur);
@@ -164,7 +164,7 @@ function getEffectiveMeta(obj: THREE.Object3D): StagecraftMeta | undefined {
 }
 
 function isHelperObject(obj: THREE.Object3D): boolean {
-  if ((obj.userData as { __stagecraftHelper?: boolean } | undefined)?.__stagecraftHelper) {
+  if ((obj.userData as { __stageblockHelper?: boolean } | undefined)?.__stageblockHelper) {
     return true;
   }
   if (
@@ -328,11 +328,11 @@ function areLinkedByRelation(a: AuditedEntity, b: AuditedEntity): boolean {
 }
 
 /**
- * Attach the Stagecraft Director's Lens (`?lens=sheet|clay|ortho|bounds|hud`) and
- * layout-aware `window.__stagecraft.audit()` API to a StageHandle.
+ * Attach the Stageblock Director's Lens (`?lens=sheet|clay|ortho|bounds|hud`) and
+ * layout-aware `window.__stageblock.audit()` API to a StageHandle.
  *
  * When no `?lens` query param and no `defaultMode` is set, installs ONLY the
- * lightweight `window.__stagecraft` API with zero per-frame render overhead.
+ * lightweight `window.__stageblock` API with zero per-frame render overhead.
  */
 export function attachDirectorLens(
   stage: StageHandle,
@@ -459,7 +459,7 @@ export function attachDirectorLens(
         type: THREE.UnsignedByteType,
         depthBuffer: true,
       });
-      heroRT.texture.name = 'StagecraftLens.heroRT';
+      heroRT.texture.name = 'StageblockLens.heroRT';
     } else if (heroRT.width !== rw || heroRT.height !== rh) {
       heroRT.setSize(rw, rh);
     }
@@ -475,7 +475,7 @@ export function attachDirectorLens(
         type: THREE.UnsignedByteType,
         depthBuffer: true,
       });
-      auditRT.texture.name = 'StagecraftLens.auditRT';
+      auditRT.texture.name = 'StageblockLens.auditRT';
       auditPixels = new Uint8Array(AUDIT_W * AUDIT_H * 4);
       auditLums = new Float32Array(AUDIT_W * AUDIT_H);
     }
@@ -489,7 +489,7 @@ export function attachDirectorLens(
         roughness: 0.78,
         metalness: 0.0,
       });
-      clayMaterial.name = 'StagecraftLens.clay';
+      clayMaterial.name = 'StageblockLens.clay';
     }
     return clayMaterial;
   }
@@ -623,7 +623,7 @@ export function attachDirectorLens(
     const entities: AuditedEntity[] = [];
     const visitedObjects = new Set<THREE.Object3D>();
 
-    // First pass: collect explicit userData.stagecraft tagged roots
+    // First pass: collect explicit userData.stageblock tagged roots
     stage.scene.traverse((obj) => {
       if (obj === stage.scene || !isChainVisible(obj) || isHelperObject(obj)) return;
       const ownMeta = getOwnMeta(obj);
@@ -1300,8 +1300,8 @@ export function attachDirectorLens(
     clearBoundsHelpers();
     const entities = collectAuditedEntities();
     boundsGroup = new THREE.Group();
-    boundsGroup.name = '__StagecraftBoundsHelpers';
-    boundsGroup.userData.__stagecraftHelper = true;
+    boundsGroup.name = '__StageblockBoundsHelpers';
+    boundsGroup.userData.__stageblockHelper = true;
 
     for (const ent of entities) {
       const role = ent.meta?.role;
@@ -1309,7 +1309,7 @@ export function attachDirectorLens(
       const color = (role && ROLE_COLORS[role]) ?? 0xcbd5e1;
       const box = ent.box.clone();
       const helper = new THREE.Box3Helper(box, new THREE.Color(color));
-      helper.userData.__stagecraftHelper = true;
+      helper.userData.__stageblockHelper = true;
       boundsGroup.add(helper);
       boundsEntries.push({ target: ent.object, helper, box });
     }
@@ -1349,7 +1349,7 @@ export function attachDirectorLens(
     }
 
     overlayRoot = document.createElement('div');
-    overlayRoot.dataset.stagecraftLens = 'true';
+    overlayRoot.dataset.stageblockLens = 'true';
     overlayRoot.style.cssText = [
       host === document.body ? 'position:fixed' : 'position:absolute',
       'inset:0',
@@ -1539,7 +1539,7 @@ export function attachDirectorLens(
     const hiddenSky = collectHiddenAtmosphere();
 
     try {
-      scene.userData.__stagecraftSheetPass = true;
+      scene.userData.__stageblockSheetPass = true;
       camera.aspect = panel.w / Math.max(1, panel.h);
       camera.updateProjectionMatrix();
       scene.overrideMaterial = clay;
@@ -1552,7 +1552,7 @@ export function attachDirectorLens(
       renderer.clear(true, true, true);
       renderer.render(scene, camera);
     } finally {
-      scene.userData.__stagecraftSheetPass = false;
+      scene.userData.__stageblockSheetPass = false;
       scene.overrideMaterial = prevOverride;
       scene.fog = prevFog;
       scene.background = prevBackground;
@@ -1577,7 +1577,7 @@ export function attachDirectorLens(
     const hiddenSky = collectHiddenAtmosphere();
 
     try {
-      scene.userData.__stagecraftSheetPass = true;
+      scene.userData.__stageblockSheetPass = true;
       fitOrthoCamera(cam, bounds, axis, panel.w / Math.max(1, panel.h));
       scene.fog = null;
       scene.background = orthoBackdrop;
@@ -1602,7 +1602,7 @@ export function attachDirectorLens(
       renderer.clear(true, true, true);
       renderer.render(scene, cam);
     } finally {
-      scene.userData.__stagecraftSheetPass = false;
+      scene.userData.__stageblockSheetPass = false;
       renderer.clippingPlanes = prevClippingPlanes;
       renderer.localClippingEnabled = prevLocalClipping;
       scene.fog = prevFog;
@@ -1760,7 +1760,7 @@ export function attachDirectorLens(
   }
 
   function teardownMode(): void {
-    stage.scene.userData.__stagecraftSheetPass = false;
+    stage.scene.userData.__stageblockSheetPass = false;
     stage.setRenderOverride(null);
     if (unsubTick) {
       unsubTick();
@@ -1814,14 +1814,14 @@ export function attachDirectorLens(
     }
   }
 
-  const globalApi: StagecraftGlobalAPI = {
+  const globalApi: StageblockGlobalAPI = {
     audit,
     setLens,
     getStats: () => ({ ...stage.stats }),
   };
 
   if (typeof window !== 'undefined') {
-    window.__stagecraft = globalApi;
+    window.__stageblock = globalApi;
   }
 
   // Only activate rendering/HUD if ?lens=... or opts.defaultMode was requested
@@ -1851,8 +1851,8 @@ export function attachDirectorLens(
     clayMaterial?.dispose();
     clayMaterial = null;
 
-    if (typeof window !== 'undefined' && window.__stagecraft === globalApi) {
-      delete window.__stagecraft;
+    if (typeof window !== 'undefined' && window.__stageblock === globalApi) {
+      delete window.__stageblock;
     }
   }
 

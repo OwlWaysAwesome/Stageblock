@@ -2,4 +2,6 @@ node_modules/
 dist/
 .DS_Store
 **/.stagecraft/cache/
+**/.stageblock/cache/
+apps/showcase/public/demos/
 *.log

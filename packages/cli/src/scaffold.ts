@@ -56,7 +56,7 @@ export interface AddResult {
   availableBlocks: string[];
 }
 
-interface StagecraftConfig {
+interface StageblockConfig {
   version: string;
   blocksDir: string;
   installedBlocks: string[];
@@ -97,15 +97,15 @@ export async function resolveSkillPath(
   const candidates: string[] = [];
   if (registryDir) {
     candidates.push(
-      path.resolve(registryDir, '../../skills/stagecraft/SKILL.md'),
-      path.resolve(registryDir, '../skills/stagecraft/SKILL.md'),
+      path.resolve(registryDir, '../../skills/stageblock/SKILL.md'),
+      path.resolve(registryDir, '../skills/stageblock/SKILL.md'),
       path.resolve(registryDir, '../SKILL.md'),
     );
   }
   candidates.push(
-    path.resolve(CLI_PKG_ROOT, '../../skills/stagecraft/SKILL.md'),
-    path.resolve(CLI_PKG_ROOT, '../skills/stagecraft/SKILL.md'),
-    path.resolve(CLI_PKG_ROOT, 'skills/stagecraft/SKILL.md'),
+    path.resolve(CLI_PKG_ROOT, '../../skills/stageblock/SKILL.md'),
+    path.resolve(CLI_PKG_ROOT, '../skills/stageblock/SKILL.md'),
+    path.resolve(CLI_PKG_ROOT, 'skills/stageblock/SKILL.md'),
   );
   for (const c of candidates) {
     if (await exists(c)) return c;
@@ -140,8 +140,8 @@ export async function discoverBlocks(registryDir: string): Promise<BlockEntry[]>
 
 export async function initProject(options: InitOptions = {}): Promise<InitResult> {
   const projectDir = path.resolve(options.dir ?? process.cwd());
-  const blocksDir = path.join(projectDir, 'src', 'stagecraft');
-  const configPath = path.join(projectDir, 'stagecraft.json');
+  const blocksDir = path.join(projectDir, 'src', 'stageblock');
+  const configPath = path.join(projectDir, 'stageblock.json');
   const registryDir = await resolveRegistryDir(options.registryDir);
 
   await fs.mkdir(blocksDir, { recursive: true });
@@ -150,7 +150,7 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
   let existingBlocks: string[] = [];
   if (await exists(configPath)) {
     try {
-      const parsed = JSON.parse(await fs.readFile(configPath, 'utf8')) as Partial<StagecraftConfig>;
+      const parsed = JSON.parse(await fs.readFile(configPath, 'utf8')) as Partial<StageblockConfig>;
       if (Array.isArray(parsed.installedBlocks)) {
         existingBlocks = parsed.installedBlocks;
       }
@@ -159,9 +159,9 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
     }
   }
 
-  const config: StagecraftConfig = {
+  const config: StageblockConfig = {
     version: '0.2.1',
-    blocksDir: 'src/stagecraft',
+    blocksDir: 'src/stageblock',
     installedBlocks: existingBlocks,
   };
   await fs.writeFile(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
@@ -198,10 +198,10 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
     const skillSource = await resolveSkillPath(registryDir, options.skillPath);
     if (!skillSource) {
       throw new Error(
-        `Could not locate Stagecraft SKILL.md (checked relative to ${registryDir} and CLI package root)`,
+        `Could not locate Stageblock SKILL.md (checked relative to ${registryDir} and CLI package root)`,
       );
     }
-    const skillDest = path.join(projectDir, '.agents', 'skills', 'stagecraft', 'SKILL.md');
+    const skillDest = path.join(projectDir, '.agents', 'skills', 'stageblock', 'SKILL.md');
     await fs.mkdir(path.dirname(skillDest), { recursive: true });
     await fs.copyFile(skillSource, skillDest);
     installedSkillPath = skillDest;
@@ -222,12 +222,12 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
 
 export async function addBlocks(options: AddOptions): Promise<AddResult> {
   const projectDir = path.resolve(options.dir ?? process.cwd());
-  const blocksDir = path.join(projectDir, 'src', 'stagecraft');
+  const blocksDir = path.join(projectDir, 'src', 'stageblock');
   const registryDir = await resolveRegistryDir(options.registryDir);
 
   const available = await discoverBlocks(registryDir);
   if (available.length === 0) {
-    throw new Error(`No Stagecraft .ts blocks found in registry directory: ${registryDir}`);
+    throw new Error(`No Stageblock .ts blocks found in registry directory: ${registryDir}`);
   }
 
   const byName = new Map(available.map((b) => [b.name, b]));
@@ -275,22 +275,22 @@ export async function addBlocks(options: AddOptions): Promise<AddResult> {
     });
   }
 
-  const configPath = path.join(projectDir, 'stagecraft.json');
+  const configPath = path.join(projectDir, 'stageblock.json');
   if (await exists(configPath)) {
     try {
-      const parsed = JSON.parse(await fs.readFile(configPath, 'utf8')) as Partial<StagecraftConfig>;
+      const parsed = JSON.parse(await fs.readFile(configPath, 'utf8')) as Partial<StageblockConfig>;
       const merged = new Set<string>(
         Array.isArray(parsed.installedBlocks) ? parsed.installedBlocks : [],
       );
       for (const item of added) merged.add(item.name);
-      const updated: StagecraftConfig = {
+      const updated: StageblockConfig = {
         version: parsed.version ?? '0.2.0',
-        blocksDir: parsed.blocksDir ?? 'src/stagecraft',
+        blocksDir: parsed.blocksDir ?? 'src/stageblock',
         installedBlocks: Array.from(merged),
       };
       await fs.writeFile(configPath, JSON.stringify(updated, null, 2) + '\n', 'utf8');
     } catch {
-      // ignore if user customized stagecraft.json in non-JSON format
+      // ignore if user customized stageblock.json in non-JSON format
     }
   }
 

@@ -61,7 +61,7 @@ export interface StageOptions {
 }
 
 const SanitizeHDRShader = {
-  name: 'StagecraftSanitizeHDRShader',
+  name: 'StageblockSanitizeHDRShader',
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
   },
@@ -94,7 +94,7 @@ const SanitizeHDRShader = {
 };
 
 const BlitCopyShader = {
-  name: 'StagecraftBlitCopyShader',
+  name: 'StageblockBlitCopyShader',
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
   },
@@ -243,7 +243,7 @@ export function createStage(opts: StageOptions = {}): StageHandle {
   const composerTarget = new THREE.WebGLRenderTarget(initialPixelW, initialPixelH, {
     type: THREE.HalfFloatType,
   });
-  composerTarget.texture.name = 'StagecraftComposer.rt1';
+  composerTarget.texture.name = 'StageblockComposer.rt1';
 
   const composer = new EffectComposer(renderer, composerTarget);
   composer.setPixelRatio(currentDpr);
@@ -296,7 +296,7 @@ export function createStage(opts: StageOptions = {}): StageHandle {
       rawOverrideVisibility();
       scene.traverse((obj) => {
         if (!obj.visible) return;
-        const meta = obj.userData?.stagecraft as { role?: string } | undefined;
+        const meta = obj.userData?.stageblock as { role?: string } | undefined;
         if (meta?.role === 'atmosphere') {
           obj.visible = false;
           return;

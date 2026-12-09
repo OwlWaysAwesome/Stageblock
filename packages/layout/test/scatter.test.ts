@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { scatter, getStagecraftMeta } from '../src/index.js';
+import { scatter, getStageblockMeta } from '../src/index.js';
 
 function getInstancePositions(im: THREE.InstancedMesh): THREE.Vector3[] {
   const m = new THREE.Matrix4();
@@ -165,7 +165,7 @@ describe('scatter()', () => {
       assert.ok(Math.abs(pos.y - 1.9) < 1e-3, `expected trunk y=1.9, got ${pos.y}`);
     }
 
-    const meta = getStagecraftMeta(result);
+    const meta = getStageblockMeta(result);
     assert.equal(meta?.role, 'foliage');
     assert.deepEqual(meta?.relation, {
       kind: 'embeddedIn',

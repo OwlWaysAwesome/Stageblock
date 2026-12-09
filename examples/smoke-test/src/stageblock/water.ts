@@ -233,7 +233,7 @@ function createReflectivePool(
   const opacity = THREE.MathUtils.clamp(opts.opacity ?? 0.96, 0.1, 1.0);
 
   const reflectorShader = {
-    name: 'StagecraftReflectivePoolShader',
+    name: 'StageblockReflectivePoolShader',
     uniforms: THREE.UniformsUtils.merge([
       THREE.UniformsLib.fog,
       {
@@ -409,7 +409,7 @@ function createReflectivePool(
     group: THREE.Group,
   ) {
     if (
-      scene.userData.__stagecraftSheetPass === true ||
+      scene.userData.__stageblockSheetPass === true ||
       scene.overrideMaterial !== null ||
       !(camera as THREE.PerspectiveCamera).isPerspectiveCamera
     ) {
@@ -444,11 +444,11 @@ function createReflectivePool(
 
   reflector.rotation.x = -Math.PI / 2;
   reflector.position.y = waterLevel;
-  reflector.name = 'stagecraft_reflective_pool';
+  reflector.name = 'stageblock_reflective_pool';
   reflector.frustumCulled = true;
   reflector.receiveShadow = false;
   reflector.castShadow = false;
-  reflector.userData.stagecraft = {
+  reflector.userData.stageblock = {
     role: 'water',
     allowFloat: true,
     allowOverlap: true,
@@ -626,7 +626,7 @@ function createOpenSea(
   ]);
 
   const material = new THREE.ShaderMaterial({
-    name: 'StagecraftOpenSeaShader',
+    name: 'StageblockOpenSeaShader',
     fog: true,
     toneMapped: false,
     transparent: opacity < 0.999,
@@ -814,10 +814,10 @@ function createOpenSea(
   const mesh = new THREE.Mesh(geometry, material);
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.y = waterLevel;
-  mesh.name = 'stagecraft_open_sea';
+  mesh.name = 'stageblock_open_sea';
   mesh.castShadow = false;
   mesh.receiveShadow = false;
-  mesh.userData.stagecraft = {
+  mesh.userData.stageblock = {
     role: 'water',
     allowFloat: true,
     allowOverlap: true,

@@ -452,7 +452,7 @@ function normalizeSceneBounds(
 
   if (needsTransform) {
     const children = scene.listChildren();
-    const wrapper = doc.createNode('stagecraft_root');
+    const wrapper = doc.createNode('stageblock_root');
     for (const child of children) {
       scene.removeChild(child);
       wrapper.addChild(child);

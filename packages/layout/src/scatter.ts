@@ -1,9 +1,9 @@
 import * as THREE from 'three';
 import { sampleSurfaceDown } from './place.js';
 import {
-  setStagecraftMeta,
+  setStageblockMeta,
   type PlacementRelation,
-  type StagecraftMeta,
+  type StageblockMeta,
 } from './types.js';
 
 export type ScatterBounds =
@@ -33,7 +33,7 @@ export interface ScatterOptions {
   yawJitter?: boolean;
   alignNormal?: number;
   sink?: number;
-  role?: StagecraftMeta['role'];
+  role?: StageblockMeta['role'];
   name?: string;
   castShadow?: boolean;
   receiveShadow?: boolean;
@@ -544,7 +544,7 @@ export function scatter(
   if (entries.length === 1) {
     const im = buildInstancedMesh(entries[0]);
     if (opts.name) im.name = opts.name;
-    setStagecraftMeta(im, { role, relation });
+    setStageblockMeta(im, { role, relation });
     return im;
   }
 
@@ -555,9 +555,9 @@ export function scatter(
     if (entries[i].mesh.name) {
       im.name = `${entries[i].mesh.name}_instanced`;
     }
-    setStagecraftMeta(im, { role, relation });
+    setStageblockMeta(im, { role, relation });
     group.add(im);
   }
-  setStagecraftMeta(group, { role, relation });
+  setStageblockMeta(group, { role, relation });
   return group;
 }

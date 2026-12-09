@@ -43,5 +43,5 @@ export {
   type FramingAudit,
   type LensMode,
   type OverlapIssue,
-  type StagecraftGlobalAPI,
+  type StageblockGlobalAPI,
 } from './lens';

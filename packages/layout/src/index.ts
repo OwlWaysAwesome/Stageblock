@@ -1,8 +1,8 @@
 export {
-  getStagecraftMeta,
-  setStagecraftMeta,
+  getStageblockMeta,
+  setStageblockMeta,
   type PlacementRelation,
-  type StagecraftMeta,
+  type StageblockMeta,
 } from './types.js';
 
 export {

@@ -7,7 +7,7 @@ export type PlacementRelation =
   | { kind: 'embeddedIn'; targetName: string; depth: number }
   | { kind: 'manual' };
 
-export interface StagecraftMeta {
+export interface StageblockMeta {
   role?: 'hero' | 'support' | 'prop' | 'foliage' | 'terrain' | 'water' | 'collider' | 'atmosphere';
   relation?: PlacementRelation;
   allowFloat?: boolean;
@@ -16,29 +16,29 @@ export interface StagecraftMeta {
 }
 
 /**
- * Reads the Stagecraft metadata stored on `obj.userData.stagecraft`, if present.
+ * Reads the Stageblock metadata stored on `obj.userData.stageblock`, if present.
  */
-export function getStagecraftMeta(obj: THREE.Object3D): StagecraftMeta | undefined {
-  const meta = obj.userData?.stagecraft;
+export function getStageblockMeta(obj: THREE.Object3D): StageblockMeta | undefined {
+  const meta = obj.userData?.stageblock;
   if (!meta || typeof meta !== 'object') {
     return undefined;
   }
-  return meta as StagecraftMeta;
+  return meta as StageblockMeta;
 }
 
 /**
- * Shallow-merges `patch` into `obj.userData.stagecraft` (merging `anchors` maps
+ * Shallow-merges `patch` into `obj.userData.stageblock` (merging `anchors` maps
  * when both exist) and returns the resulting metadata object.
  */
-export function setStagecraftMeta(
+export function setStageblockMeta(
   obj: THREE.Object3D,
-  patch: Partial<StagecraftMeta>,
-): StagecraftMeta {
+  patch: Partial<StageblockMeta>,
+): StageblockMeta {
   if (!obj.userData) {
     obj.userData = {};
   }
-  const existing = getStagecraftMeta(obj);
-  const next: StagecraftMeta = {
+  const existing = getStageblockMeta(obj);
+  const next: StageblockMeta = {
     ...existing,
     ...patch,
   };
@@ -48,6 +48,6 @@ export function setStagecraftMeta(
       ...patch.anchors,
     };
   }
-  obj.userData.stagecraft = next;
+  obj.userData.stageblock = next;
   return next;
 }

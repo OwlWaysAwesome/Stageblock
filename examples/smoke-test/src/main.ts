@@ -5,7 +5,7 @@ import {
   applySurfaceWeathering,
   createWater,
   attachDirectorLens,
-} from './stagecraft/index';
+} from './stageblock/index';
 import {
   place,
   span,
@@ -13,8 +13,8 @@ import {
   scatter,
   fitShadowFrustum,
   createObstacleSafeOrbit,
-  setStagecraftMeta,
-} from '@stagecraft/layout';
+  setStageblockMeta,
+} from '@stageblock/layout';
 
 const params = new URLSearchParams(window.location.search);
 const presetParam = params.get('preset');
@@ -131,7 +131,7 @@ if (!isNocturnal) {
   const islandTerrain = new THREE.Mesh(islandGeo, terrainMat);
   islandTerrain.name = 'island_terrain';
   islandTerrain.receiveShadow = true;
-  setStagecraftMeta(islandTerrain, { role: 'terrain' });
+  setStageblockMeta(islandTerrain, { role: 'terrain' });
   stage.scene.add(islandTerrain);
   islandTerrain.updateMatrixWorld(true);
 
@@ -149,7 +149,7 @@ if (!isNocturnal) {
     skyTopColor: '#1a3868',
   });
   water.mesh.name = 'open_sea_water';
-  setStagecraftMeta(water.mesh, { role: 'water' });
+  setStageblockMeta(water.mesh, { role: 'water' });
   stage.scene.add(water.mesh);
   stage.onTick((dt, elapsed) => water.update(dt, elapsed));
 
@@ -216,7 +216,7 @@ if (!isNocturnal) {
 
   const benchGroup = new THREE.Group();
   benchGroup.name = 'stone_benches';
-  setStagecraftMeta(benchGroup, {
+  setStageblockMeta(benchGroup, {
     role: 'prop',
     relation: { kind: 'groundedOn', targetName: plinth.name },
   });
@@ -401,7 +401,7 @@ if (!isNocturnal) {
   floor.name = 'chamber_floor';
   floor.position.set(0, -0.15, 0);
   floor.receiveShadow = true;
-  setStagecraftMeta(floor, { role: 'terrain' });
+  setStageblockMeta(floor, { role: 'terrain' });
   chamberGroup.add(floor);
 
   const makeChamberSlab = (
@@ -418,7 +418,7 @@ if (!isNocturnal) {
     mesh.position.set(x, y, z);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    setStagecraftMeta(mesh, {
+    setStageblockMeta(mesh, {
       role: 'support',
       relation: { kind: 'groundedOn', targetName: floor.name },
     });
@@ -439,7 +439,7 @@ if (!isNocturnal) {
     mesh.position.set(x, 4.2 + h * 0.5, z);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    setStagecraftMeta(mesh, {
+    setStageblockMeta(mesh, {
       role: 'support',
       allowFloat: true,
       relation: { kind: 'alignedTo', targetName: wallNorth.name, side: 'top' },
@@ -457,9 +457,9 @@ if (!isNocturnal) {
   const pilasterNW = makeChamberSlab('pilaster_nw', 0.55, 4.2, 0.55, -3.6, 2.1, -4.92);
   const pilasterNE = makeChamberSlab('pilaster_ne', 0.55, 4.2, 0.55, 3.6, 2.1, -4.92);
   const pilasterSW = makeChamberSlab('pilaster_sw', 0.55, 4.2, 0.55, -4.92, 2.1, -1.8);
-  setStagecraftMeta(pilasterNW, { role: 'support', allowOverlap: true });
-  setStagecraftMeta(pilasterNE, { role: 'support', allowOverlap: true });
-  setStagecraftMeta(pilasterSW, { role: 'support', allowOverlap: true });
+  setStageblockMeta(pilasterNW, { role: 'support', allowOverlap: true });
+  setStageblockMeta(pilasterNE, { role: 'support', allowOverlap: true });
+  setStageblockMeta(pilasterSW, { role: 'support', allowOverlap: true });
 
   // Hero central lantern shrine inside chamber
   const heroRoot = new THREE.Group();
@@ -524,7 +524,7 @@ if (!isNocturnal) {
   const cyanStrip = new THREE.Mesh(new THREE.BoxGeometry(0.1, 2.2, 0.16), cyanStripMat);
   cyanStrip.name = 'cyan_rim_bar';
   cyanStrip.position.set(-5.12, 1.8, -1.35);
-  setStagecraftMeta(cyanStrip, {
+  setStageblockMeta(cyanStrip, {
     role: 'prop',
     allowFloat: true,
     allowOverlap: true,
@@ -561,7 +561,7 @@ if (!isNocturnal) {
   });
   primaryPool.mesh.name = 'primary_reflective_puddle';
   primaryPool.mesh.position.set(0.7, 0.02, 1.0);
-  setStagecraftMeta(primaryPool.mesh, { role: 'water' });
+  setStageblockMeta(primaryPool.mesh, { role: 'water' });
   stage.scene.add(primaryPool.mesh);
 
   // Secondary reflective puddle (0.25x every-2nd-frame on HERO, auto-skipped on ?lens=sheet ortho passes)
@@ -582,7 +582,7 @@ if (!isNocturnal) {
   });
   secondaryPool.mesh.name = 'secondary_reflective_puddle';
   secondaryPool.mesh.position.set(-2.9, 0.022, 1.55);
-  setStagecraftMeta(secondaryPool.mesh, { role: 'water' });
+  setStageblockMeta(secondaryPool.mesh, { role: 'water' });
   stage.scene.add(secondaryPool.mesh);
 
   stage.onTick((dt, elapsed) => {

@@ -1,23 +1,42 @@
-# Stagecraft v0.1
+# Stageblock (v0.2.1)
 
-Monorepo for **Stagecraft** and its clean-room 3D scene benchmark gauntlet.
+Agent-native Three.js toolkit for studio-grade 3D scene construction, CC0 asset fetching and Meshopt/WebP ingestion, physically coupled lighting, semantic spatial layout, and single-shot multi-view verification.
+
+## Packages
+
+- `stageblock` (`packages/cli/`) — CLI (`stageblock init`, `add`, `fetch`, `ingest`) and copy-in Stage Kit registry (`registry/blocks/`)
+- `@stageblock/layout` (`packages/layout/`) — Deterministic semantic placement (`place`, `align`, `span`, `embed`, `scatter`), shadow frustum fitting, and obstacle-safe OrbitControls
+- `skills/stageblock/SKILL.md` — Agent operating manual installed via `stageblock init --install-skill`
+
+## Quick Start
+
+```bash
+# Scaffold Stage Kit modules and configure Three.js Vite deduplication
+npx stageblock init --dir . --install-skill
+npx stageblock add --all --dir .
+
+# Fetch real CC0 HDRIs, 1K WebP PBR texture sets, and Meshopt-decimated GLBs
+npx stageblock fetch "golden sunset" --type hdri --res 1k --out public/assets --json
+npx stageblock fetch "travertine" --type texture --res 1k --out public/assets --json
+npx stageblock fetch "boulder" --type model --max-tris 3000 --height 1.8 --out public/assets --json
+```
+
+Inspect `?lens=sheet` in the browser and call `window.__stageblock.audit()` to verify exposure, geometry grounding, overlapping bounds, framing, and frame-time budgets in a single pass.
 
 ## Repository Layout
 
-- `starter/` — Pinned, minimal Vite + TypeScript + Three.js starter template (zero frameworks or custom helpers).
-- `gauntlet/` — Locked benchmark prompts (`gauntlet/prompts.md`) and baseline scene evaluation directories (`gauntlet/baseline/`).
-- `packages/` *(upcoming)* — Stagecraft core packages (npm workspace packages).
-- `registry/` *(upcoming)* — Stagecraft asset and scene primitive registry.
+- `packages/cli/` — `stageblock` CLI implementation and tests
+- `packages/layout/` — `@stageblock/layout` library and tests
+- `registry/blocks/` — Copy-in Stage Kit TypeScript modules (`stage.ts`, `rig.ts`, `weathering.ts`, `water.ts`, `lens.ts`, `index.ts`)
+- `skills/stageblock/` — Agent skill definition
+- `examples/smoke-test/` — Dual-preset (golden-hour + nocturnal) verification scene
+- `gauntlet/` — Frozen 5-scene clean-room benchmark (`gauntlet/prompts.md`, `gauntlet/baseline/*`, `gauntlet/stagecraft/*`, `gauntlet/stagecraft-v2/*`, `gauntlet/SHOWDOWN_V2_RESULTS.md`)
+- `starter/` — Pinned minimal Vite + TypeScript + Three.js starter template
 
-## Day 1 Baseline Benchmark Overview
-
-Day 1 establishes a clean-room baseline across three architectural and environmental Three.js prompts (`01-pavilion`, `02-atrium`, `03-highland`) using the exact pinned `starter/` template, blind neutral workers with zero custom 3D skills, one initial build pass, and strictly up to two browser polish passes at `1280x720`, followed by sequential hardware telemetry capture.
-
-See [gauntlet/prompts.md](gauntlet/prompts.md) for the locked specification and verbatim prompts.
-
-## Commands
+## Workspace Commands
 
 ```bash
-npm run starter:dev
-npm run starter:build
+npm install
+npm run build --workspaces
+npm run test --workspaces
 ```

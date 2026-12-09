@@ -195,7 +195,7 @@ export function applySurfaceWeathering<
     ensureRepeatWrapping(material.metalnessMap);
   }
 
-  const keyParts = ['sc_weather_v2'];
+  const keyParts = ['sb_weather_v2'];
   if (hasTriplanar) keyParts.push('tri');
   if (hasHeightBand) keyParts.push('hband');
   if (hasSlopeBlend) keyParts.push('slope');
@@ -638,7 +638,7 @@ roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scBaseSpecVar
     }
   };
 
-  material.userData.stagecraftWeathering = { cacheKey, uniforms };
+  material.userData.stageblockWeathering = { cacheKey, uniforms };
   material.needsUpdate = true;
   return material;
 }

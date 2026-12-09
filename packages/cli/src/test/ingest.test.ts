@@ -184,9 +184,9 @@ async function createSyntheticHighPolyGlb(outPath: string): Promise<{
   return { triangles: segU * segV * 2 + 2 };
 }
 
-describe('stagecraft ingest', () => {
+describe('stageblock ingest', () => {
   it('normalizes height & min.y=0, decimates with Meshopt, compresses WebP textures, clamps PBR, and emits valid manifest', async () => {
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stagecraft-ingest-'));
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-ingest-'));
     try {
       const inputGlb = path.join(tmpDir, 'raw_sphere.glb');
       const outDir = path.join(tmpDir, 'out');
@@ -312,7 +312,7 @@ describe('stagecraft ingest', () => {
   });
 
   it('supports --largest-mesh and --node extraction on a multi-mesh GLB and emits overshoot warnings', async () => {
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stagecraft-multimesh-'));
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-multimesh-'));
     try {
       const multiGlb = path.join(tmpDir, 'diorama.glb');
       const doc = new Document();
@@ -444,7 +444,7 @@ describe('stagecraft ingest', () => {
   });
 
   it('preserves source/license/resolution on re-ingest and omits --largest-mesh hint when already passed', async () => {
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stagecraft-reingest-'));
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-reingest-'));
     try {
       const assetDir = path.join(tmpDir, 'assets');
       await fs.mkdir(assetDir, { recursive: true });

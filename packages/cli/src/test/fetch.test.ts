@@ -20,12 +20,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CLI_ENTRY = path.resolve(__dirname, '../index.js');
 
-describe('stagecraft fetch (live Poly Haven)', () => {
+describe('stageblock fetch (live Poly Haven)', () => {
   let tmpRoot = '';
   let cacheDir = '';
 
   before(async () => {
-    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stagecraft-fetch-'));
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-fetch-'));
     cacheDir = path.join(tmpRoot, 'cache');
   });
 

@@ -13,13 +13,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CLI_ENTRY = path.resolve(__dirname, '../index.js');
 
-describe('stagecraft init & add', () => {
+describe('stageblock init & add', () => {
   it('initializes project, installs skill, and copies selected or all blocks from registry', async () => {
-    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stagecraft-scaffold-'));
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-scaffold-'));
     try {
       const fakeMonorepo = path.join(tmpRoot, 'repo');
       const fakeRegistry = path.join(fakeMonorepo, 'registry', 'blocks');
-      const fakeSkillDir = path.join(fakeMonorepo, 'skills', 'stagecraft');
+      const fakeSkillDir = path.join(fakeMonorepo, 'skills', 'stageblock');
       const projectDir = path.join(tmpRoot, 'my-scene');
 
       await fs.mkdir(fakeRegistry, { recursive: true });
@@ -37,7 +37,7 @@ describe('stagecraft init & add', () => {
       for (const [file, content] of Object.entries(blocks)) {
         await fs.writeFile(path.join(fakeRegistry, file), content, 'utf8');
       }
-      const skillContent = '---\nname: stagecraft\n---\n# Stagecraft Skill\n';
+      const skillContent = '---\nname: stageblock\n---\n# Stageblock Skill\n';
       await fs.writeFile(path.join(fakeSkillDir, 'SKILL.md'), skillContent, 'utf8');
 
       // 1) init --install-skill
@@ -65,7 +65,7 @@ describe('stagecraft init & add', () => {
       const copiedSkill = await fs.readFile(initRes.installedSkillPath, 'utf8');
       assert.equal(copiedSkill, skillContent);
 
-      // Verify stagecraft.json bumped to 0.2.1 and vite.config.ts auto-emitted
+      // Verify stageblock.json bumped to 0.2.1 and vite.config.ts auto-emitted
       const cfg = JSON.parse(await fs.readFile(initRes.configPath, 'utf8')) as { version: string };
       assert.equal(cfg.version, '0.2.1');
       assert.equal(initRes.viteConfigPath, path.join(projectDir, 'vite.config.ts'));
@@ -92,15 +92,15 @@ describe('stagecraft init & add', () => {
         ['stage', 'rig'],
       );
       assert.equal(
-        await fs.readFile(path.join(projectDir, 'src', 'stagecraft', 'stage.ts'), 'utf8'),
+        await fs.readFile(path.join(projectDir, 'src', 'stageblock', 'stage.ts'), 'utf8'),
         blocks['stage.ts'],
       );
       assert.equal(
-        await fs.readFile(path.join(projectDir, 'src', 'stagecraft', 'rig.ts'), 'utf8'),
+        await fs.readFile(path.join(projectDir, 'src', 'stageblock', 'rig.ts'), 'utf8'),
         blocks['rig.ts'],
       );
       await assert.rejects(
-        fs.access(path.join(projectDir, 'src', 'stagecraft', 'water.ts')),
+        fs.access(path.join(projectDir, 'src', 'stageblock', 'water.ts')),
       );
 
       // 3) add --all
@@ -118,7 +118,7 @@ describe('stagecraft init & add', () => {
       assert.equal(allRes.status, 'OK');
       assert.equal(allRes.added.length, 6);
       for (const [file, content] of Object.entries(blocks)) {
-        const dest = path.join(projectDir, 'src', 'stagecraft', file);
+        const dest = path.join(projectDir, 'src', 'stageblock', file);
         assert.equal(await fs.readFile(dest, 'utf8'), content);
       }
 
@@ -148,7 +148,7 @@ describe('stagecraft init & add', () => {
   });
 
   it('leaves existing vite.config untouched and warns when resolve.dedupe lacks three', async () => {
-    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stagecraft-vite-warn-'));
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-vite-warn-'));
     try {
       const fakeRegistry = path.join(tmpRoot, 'registry');
       const projectDir = path.join(tmpRoot, 'existing-app');

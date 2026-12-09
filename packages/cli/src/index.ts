@@ -12,18 +12,18 @@ import {
 
 const VERSION = '0.2.1';
 
-const HELP_TEXT = `stagecraft v${VERSION} — CC0 3D asset pipeline & Stage Kit CLI
+const HELP_TEXT = `stageblock v${VERSION} — CC0 3D asset pipeline & Stage Kit CLI
 
 Usage:
-  stagecraft fetch <query> [--type hdri|texture|model] [--res 1k|2k] [--out <dir>]
+  stageblock fetch <query> [--type hdri|texture|model] [--res 1k|2k] [--out <dir>]
                            [--max-tris <n>] [--height <m>] [--mood <preset>]
                            [--max-download-mb <n>] [--timeout-ms <n>]
                            [--node <name>] [--largest-mesh] [--json]
-  stagecraft ingest <input.glb|.gltf> [--out <dir>] [--name <id>] [--height <m>]
+  stageblock ingest <input.glb|.gltf> [--out <dir>] [--name <id>] [--height <m>]
                                       [--max-tris <n>] [--max-tex <px>] [--mood <preset>]
                                       [--node <name>] [--largest-mesh] [--json]
-  stagecraft init [--dir <path>] [--install-skill] [--registry <dir>] [--json]
-  stagecraft add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
+  stageblock init [--dir <path>] [--install-skill] [--registry <dir>] [--json]
+  stageblock add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
 
 Mood presets:
   golden-hour | overcast-mist | nocturnal-neon | gallery-matte
@@ -86,7 +86,7 @@ async function main(): Promise<void> {
     if (command === 'fetch') {
       const query = positionals.slice(1).join(' ').trim();
       if (!query) {
-        throw new Error('Missing <query>. Usage: stagecraft fetch <query> [--type hdri|texture|model]');
+        throw new Error('Missing <query>. Usage: stageblock fetch <query> [--type hdri|texture|model]');
       }
       const type = parseAssetType(getStringFlag(flags, 'type'));
       const res = parseRes(getStringFlag(flags, 'res'));
@@ -161,7 +161,7 @@ async function main(): Promise<void> {
     if (command === 'ingest') {
       const inputPath = positionals[1];
       if (!inputPath) {
-        throw new Error('Missing <input.glb|.gltf>. Usage: stagecraft ingest <input> [--out <dir>]');
+        throw new Error('Missing <input.glb|.gltf>. Usage: stageblock ingest <input> [--out <dir>]');
       }
       const outDir = getStringFlag(flags, 'out') ?? './assets';
       const name = getStringFlag(flags, 'name');
@@ -214,7 +214,7 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(result, null, 2));
         return;
       }
-      console.log(`Initialized Stagecraft in ${result.projectDir}`);
+      console.log(`Initialized Stageblock in ${result.projectDir}`);
       console.log(`  Blocks dir: ${result.blocksDir}`);
       console.log(`  Config:     ${result.configPath}`);
       if (result.viteConfigPath) {
@@ -241,14 +241,14 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(result, null, 2));
         return;
       }
-      console.log(`Added ${result.added.length} Stagecraft block(s) into ${result.blocksDir}:`);
+      console.log(`Added ${result.added.length} Stageblock block(s) into ${result.blocksDir}:`);
       for (const item of result.added) {
         console.log(`  - ${item.name} -> ${item.destPath}`);
       }
       return;
     }
 
-    throw new Error(`Unknown command "${command}". Run "stagecraft --help" for usage.`);
+    throw new Error(`Unknown command "${command}". Run "stageblock --help" for usage.`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (wantJson) {
