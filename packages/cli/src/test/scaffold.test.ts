@@ -6,7 +6,12 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import type { AddResult, InitResult } from '../scaffold.js';
+import {
+  resolveRegistryDir,
+  resolveSkillPath,
+  type AddResult,
+  type InitResult,
+} from '../scaffold.js';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -199,5 +204,14 @@ describe('stageblock init & add', () => {
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('prefers bundled package-local registry/blocks and SKILL.md when no override is given', async () => {
+    const cliRoot = path.resolve(__dirname, '../..');
+    const registryDir = await resolveRegistryDir();
+    assert.equal(registryDir, path.join(cliRoot, 'registry', 'blocks'));
+
+    const skillPath = await resolveSkillPath(registryDir);
+    assert.equal(skillPath, path.join(cliRoot, 'skills', 'stageblock', 'SKILL.md'));
   });
 });

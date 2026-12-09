@@ -2,16 +2,44 @@
   "name": "stageblock",
   "version": "0.2.1",
   "description": "Stageblock CLI for CC0 3D asset fetching, deterministic glTF/GLB ingestion, and Stage Kit scaffolding",
+  "license": "MIT",
+  "keywords": [
+    "threejs",
+    "3d",
+    "webgl",
+    "gltf",
+    "meshopt",
+    "pbr",
+    "ai-agents",
+    "procedural"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/stageblock/stageblock.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/stageblock/stageblock#readme",
+  "bugs": {
+    "url": "https://github.com/stageblock/stageblock/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "bin": {
     "stageblock": "./dist/index.js"
   },
   "files": [
-    "dist"
+    "dist/*.js",
+    "dist/*.d.ts",
+    "registry/blocks/*.ts",
+    "skills/stageblock/SKILL.md",
+    "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "prepack": "npm run build",
     "test": "npm run build && node --test dist/test/*.test.js"
   },
   "dependencies": {

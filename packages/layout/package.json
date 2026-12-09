@@ -2,6 +2,31 @@
   "name": "@stageblock/layout",
   "version": "0.2.1",
   "description": "Deterministic semantic 3D placement, Poisson-disk scatter, shadow frustum fitting, and obstacle-safe OrbitControls for Three.js",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "threejs",
+    "3d",
+    "layout",
+    "spatial",
+    "poisson-disk",
+    "orbit-controls",
+    "ai-agents"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/stageblock/stageblock.git",
+    "directory": "packages/layout"
+  },
+  "homepage": "https://github.com/stageblock/stageblock#readme",
+  "bugs": {
+    "url": "https://github.com/stageblock/stageblock/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -12,10 +37,12 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/copy-license.mjs",
+    "prepack": "npm run build",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js"
   },
   "peerDependencies": {

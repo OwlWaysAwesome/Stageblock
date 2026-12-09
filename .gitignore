@@ -4,4 +4,8 @@ dist/
 **/.stagecraft/cache/
 **/.stageblock/cache/
 apps/showcase/public/demos/
+packages/cli/registry/
+packages/cli/skills/
+packages/cli/LICENSE
+packages/layout/LICENSE
 *.log

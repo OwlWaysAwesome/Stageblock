@@ -76,9 +76,9 @@ export async function resolveRegistryDir(override?: string): Promise<string> {
     return path.resolve(override);
   }
   const candidates = [
+    path.resolve(CLI_PKG_ROOT, 'registry/blocks'),
     path.resolve(CLI_PKG_ROOT, '../../registry/blocks'),
     path.resolve(CLI_PKG_ROOT, '../registry/blocks'),
-    path.resolve(CLI_PKG_ROOT, 'registry/blocks'),
   ];
   for (const c of candidates) {
     if (await exists(c)) return c;
@@ -103,9 +103,9 @@ export async function resolveSkillPath(
     );
   }
   candidates.push(
+    path.resolve(CLI_PKG_ROOT, 'skills/stageblock/SKILL.md'),
     path.resolve(CLI_PKG_ROOT, '../../skills/stageblock/SKILL.md'),
     path.resolve(CLI_PKG_ROOT, '../skills/stageblock/SKILL.md'),
-    path.resolve(CLI_PKG_ROOT, 'skills/stageblock/SKILL.md'),
   );
   for (const c of candidates) {
     if (await exists(c)) return c;
