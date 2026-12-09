@@ -2,22 +2,42 @@
 
 Agent-native Three.js toolkit for studio-grade 3D scene construction, CC0 asset fetching and deterministic PBR/alpha card compilation, physically coupled lighting, semantic spatial layout, and single-shot multi-view verification.
 
-> **Status:** Built and verified locally (`stageblock@0.3.0`, `@stageblock/layout@0.3.0`); public npm package publishing is next.
+## Quick Start (`npx`)
 
-## Packages
+From any Vite + TypeScript + Three.js project:
 
-- `stageblock` ([packages/cli/](packages/cli/)) — CLI (`init`, `add`, `fetch`, `pack-card`, `pack-pbr`, `ingest`) and bundled copy-in Stage Kit registry ([registry/blocks/](registry/blocks/))
-- `@stageblock/layout` ([packages/layout/](packages/layout/)) — Deterministic semantic placement (`place`, `align`, `span`, `embed`, `scatter`), shadow frustum fitting, and obstacle-safe OrbitControls
-- [skills/stageblock/SKILL.md](skills/stageblock/SKILL.md) — Agent operating manual installed into projects via `stageblock init --install-skill`
+```bash
+# Scaffold Stage Kit modules into src/stageblock/, install SKILL.md, add @stageblock/layout, and configure Vite Three.js dedupe
+npx stageblock init --dir . --install-skill
+npx stageblock add --all --dir .
+npm install three
+
+# Tier 1: Fetch CC0 HDRIs, 1K WebP PBR maps, and Meshopt-decimated GLBs from Poly Haven
+npx stageblock fetch "golden sunset" --type hdri --res 1k --out public/assets --json
+npx stageblock fetch "travertine" --type texture --res 1k --out public/assets --json
+npx stageblock fetch "boulder" --type model --max-tris 3000 --height 1.8 --largest-mesh --out public/assets --json
+
+# Tier 2: Compile custom RGBA foliage/decal cutouts and shadowless albedo+height PBR pairs deterministically
+npx stageblock pack-card ./raw/pine_bough.png --name pine_bough --out public/assets --json
+npx stageblock pack-pbr --albedo ./raw/stone_albedo.png --height ./raw/stone_height.png --name stone --out public/assets --json
+```
+
+Inspect `?lens=sheet` in the browser and run `window.__stageblock.audit()` to verify exposure, geometry grounding, overlapping bounds, framing, and frame-time budgets in one pass.
+
+## Published Packages
+
+- [`stageblock`](https://www.npmjs.com/package/stageblock) ([packages/cli/](packages/cli/)) — CLI (`init`, `add`, `fetch`, `pack-card`, `pack-pbr`, `ingest`) and bundled copy-in Stage Kit registry ([registry/blocks/](registry/blocks/))
+- [`@stageblock/layout`](https://www.npmjs.com/package/@stageblock/layout) ([packages/layout/](packages/layout/)) — Deterministic semantic placement (`place`, `align`, `span`, `embed`, `scatter`), shadow frustum fitting, and obstacle-safe OrbitControls
+- [skills/stageblock/SKILL.md](skills/stageblock/SKILL.md) — Agent operating manual installed via `npx stageblock init --install-skill`
 - [apps/showcase/](apps/showcase/) — Interactive 5-scene side-by-side showdown viewer (`Compare`, `Live 3D`, `Contact Sheet`)
 
-## Clone & Build Quickstart
+## Local Clone & Monorepo Development
 
 ```bash
 git clone https://github.com/OwlWaysAwesome/Stageblock.git
 cd Stageblock
 
-# Install dependencies and compile both workspace packages (CLI + layout + bundled Stage Kit)
+# Install dependencies, build both packages, and run all 33 unit/integration tests
 npm install
 npm run build --workspaces
 npm run test --workspaces
@@ -26,26 +46,6 @@ npm run test --workspaces
 npm run bundle:demos
 npm run showcase:dev
 ```
-
-## Using the Local CLI Directly
-
-From any target Vite + Three.js scene directory:
-
-```bash
-# Scaffold Stage Kit modules into src/stageblock/, install SKILL.md, and configure Vite Three.js dedupe
-node /path/to/stageblock/packages/cli/dist/index.js init --dir . --install-skill
-node /path/to/stageblock/packages/cli/dist/index.js add --all --dir .
-
-# Tier 1: Fetch CC0 HDRIs, 1K WebP PBR maps, and Meshopt-decimated GLBs from Poly Haven
-node /path/to/stageblock/packages/cli/dist/index.js fetch "golden sunset" --type hdri --res 1k --out public/assets --json
-node /path/to/stageblock/packages/cli/dist/index.js fetch "travertine" --type texture --res 1k --out public/assets --json
-
-# Tier 2: Compile custom RGBA foliage/decal cutouts and albedo+height PBR pairs deterministically
-node /path/to/stageblock/packages/cli/dist/index.js pack-card ./raw/pine_bough.png --name pine_bough --out public/assets --json
-node /path/to/stageblock/packages/cli/dist/index.js pack-pbr --albedo ./raw/stone_albedo.png --height ./raw/stone_height.png --name stone --out public/assets --json
-```
-
-Inspect `?lens=sheet` in the browser and run `window.__stageblock.audit()` to verify exposure, geometry grounding, overlapping bounds, framing, and frame-time budgets in one pass.
 
 ## Repository Layout
 
