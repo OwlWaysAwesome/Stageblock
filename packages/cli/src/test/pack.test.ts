@@ -382,4 +382,157 @@ describe('stageblock args + pack-card + pack-pbr', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('pack-pbr --auto-height derives pixel-locked multi-band relief and detects masonry from albedo alone', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-auto-height-'));
+    try {
+      const size = 256;
+      const albedoBuf = Buffer.alloc(size * size * 3);
+      const courseH = size / 7;
+
+      // Delit running-bond brick wall with mild brightness vignette drift across the image
+      for (let y = 0; y < size; y++) {
+        const courseIdx = Math.floor(y / courseH);
+        const yInCourse = y - courseIdx * courseH;
+        const isHorizMortar = yInCourse < 3 || yInCourse > courseH - 3;
+        const brickW = 64;
+        const stagger = (courseIdx % 2) * (brickW / 2);
+        const vig = 1.0 - 0.12 * Math.hypot((y - size / 2) / size, 0.2);
+
+        for (let x = 0; x < size; x++) {
+          const xInBrick = (x + stagger) % brickW;
+          const isVertMortar = xInBrick < 2 || xInBrick > brickW - 2;
+          const grain = ((x * 29 ^ y * 13) & 15) - 8;
+          const o = (y * size + x) * 3;
+          if (isHorizMortar || isVertMortar) {
+            albedoBuf[o] = Math.round(72 * vig);
+            albedoBuf[o + 1] = Math.round(68 * vig);
+            albedoBuf[o + 2] = Math.round(62 * vig);
+          } else {
+            albedoBuf[o] = Math.min(240, Math.round((186 + grain) * vig));
+            albedoBuf[o + 1] = Math.min(220, Math.round((138 + grain) * vig));
+            albedoBuf[o + 2] = Math.min(200, Math.round((108 + grain) * vig));
+          }
+        }
+      }
+
+      const albedoPath = path.join(tmpDir, 'delit_sandstone.png');
+      await sharp(albedoBuf, { raw: { width: size, height: size, channels: 3 } })
+        .png()
+        .toFile(albedoPath);
+
+      const { stdout } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-pbr',
+        '--albedo',
+        albedoPath,
+        '--auto-height',
+        '--seam-mode',
+        'masonry',
+        '--name',
+        'delit_sandstone',
+        '--size',
+        '256',
+        '--out',
+        path.join(tmpDir, 'assets'),
+        '--json',
+      ]);
+      const res = JSON.parse(stdout) as PackPbrResult;
+      assert.equal(res.status, 'OK');
+      assert.equal(res.autoHeight, true);
+      assert.equal(res.heightInputPath, undefined);
+      assert.equal(res.seamMode, 'masonry');
+      assert.equal(res.masonryDetected, true);
+      assert.ok(Math.abs(res.normalMeanRGB[0] - 128) <= 2);
+      assert.ok(Math.abs(res.normalMeanRGB[1] - 128) <= 2);
+      assert.ok(res.normalMeanRGB[2] > 210);
+      assert.equal(res.manifest.files.normal, 'delit_sandstone_nor_gl.webp');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('pack-card --chroma-key keys solid magenta AI JPG/PNG with despill and halo-free RGB dilation', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-chroma-card-'));
+    try {
+      const w = 192;
+      const h = 192;
+      const rgb = Buffer.alloc(w * h * 3);
+      const cx = w / 2;
+      const cy = h / 2;
+
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = (y * w + x) * 3;
+          const dist = Math.hypot(x - cx, y - cy);
+          if (dist <= 44) {
+            // Solid green foliage interior
+            rgb[idx] = 52;
+            rgb[idx + 1] = 112;
+            rgb[idx + 2] = 48;
+          } else if (dist <= 50) {
+            // Magenta-spilled boundary fringe simulating AI generator anti-aliased backdrop
+            rgb[idx] = 165;
+            rgb[idx + 1] = 74;
+            rgb[idx + 2] = 158;
+          } else {
+            // Solid #ff00ff magenta background (with slight compression-like variance)
+            rgb[idx] = 252;
+            rgb[idx + 1] = 4;
+            rgb[idx + 2] = 248;
+          }
+        }
+      }
+
+      const jpgPath = path.join(tmpDir, 'nano_banana_fern.jpg');
+      await sharp(rgb, { raw: { width: w, height: h, channels: 3 } })
+        .jpeg({ quality: 95 })
+        .toFile(jpgPath);
+
+      const { stdout } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-card',
+        jpgPath,
+        '--chroma-key',
+        '#ff00ff',
+        '--name',
+        'fern_keyed',
+        '--size',
+        '128',
+        '--bleed-px',
+        '8',
+        '--out',
+        path.join(tmpDir, 'assets'),
+        '--json',
+      ]);
+      const res = JSON.parse(stdout) as PackCardResult;
+      assert.equal(res.status, 'OK');
+      assert.equal(res.chromaKey, '#ff00ff');
+      assert.equal(res.manifest.files.card, 'fern_keyed.webp');
+      assert.ok(res.coveragePct > 10 && res.coveragePct < 55, `Unexpected coveragePct: ${res.coveragePct}`);
+
+      const { data: outData } = await sharp(res.outputPath).raw().toBuffer({ resolveWithObject: true });
+      let transparentCount = 0;
+      let magentaHaloPixels = 0;
+      for (let i = 0; i < outData.length; i += 4) {
+        const r = outData[i];
+        const g = outData[i + 1];
+        const b = outData[i + 2];
+        const a = outData[i + 3];
+        if (a === 0) transparentCount++;
+        // No opaque or transparent pixel should hold strong magenta spill (R>170, B>170, G<80)
+        if (r > 170 && b > 170 && g < 80) {
+          magentaHaloPixels++;
+        }
+      }
+      assert.ok(transparentCount > 1000, 'Expected transparent keyed background');
+      assert.equal(
+        magentaHaloPixels,
+        0,
+        `Expected 0 magenta halo pixels after despill + dilation, found ${magentaHaloPixels}`,
+      );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -10,6 +10,152 @@ export interface PackCardOptions {
   size?: number;
   bleedPx?: number;
   alphaTest?: number;
+  /** Optional solid background chroma key hex (e.g. `#ff00ff`, `#00ff00`, `#ffffff`) for opaque AI-generated PNG/JPG cutouts with spill suppression & edge feathering. */
+  chromaKey?: string;
+  /** Inner normalized distance threshold inside which pixels become fully transparent (default `0.26`). */
+  chromaTolerance?: number;
+  /** Soft transition band above `chromaTolerance` for alpha feathering (default `0.14`). */
+  chromaFeather?: number;
+}
+
+const NAMED_CHROMA_KEYS: Record<string, string> = {
+  magenta: '#ff00ff',
+  green: '#00ff00',
+  blue: '#0000ff',
+  white: '#ffffff',
+  black: '#000000',
+};
+
+export function parseChromaKeyHex(raw: string): { hex: string; rgb: [number, number, number] } {
+  const trimmed = raw.trim().toLowerCase();
+  const resolved = NAMED_CHROMA_KEYS[trimmed] ?? trimmed;
+  const clean = resolved.startsWith('#') ? resolved.slice(1) : resolved;
+  if (/^[0-9a-f]{3}$/.test(clean)) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    const hex = `#${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`;
+    return { hex, rgb: [r, g, b] };
+  }
+  if (/^[0-9a-f]{6}$/.test(clean)) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    return { hex: `#${clean}`, rgb: [r, g, b] };
+  }
+  throw new Error(
+    `Invalid --chroma-key "${raw}". Expected a 3- or 6-digit hex color like #ff00ff, #00ff00, or #ffffff.`,
+  );
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const denom = edge1 - edge0;
+  if (Math.abs(denom) < 1e-6) return x < edge0 ? 0 : 1;
+  const t = Math.max(0, Math.min(1, (x - edge0) / denom));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Generates a feathered alpha matte from a solid background chroma key and suppresses
+ * key-color spill on semi-transparent and boundary foreground pixels prior to RGB dilation.
+ */
+export function applyChromaKeyMatte(
+  rgba: Uint8Array,
+  keyRgb: [number, number, number],
+  tolerance: number,
+  feather: number,
+): void {
+  const kr = keyRgb[0] / 255;
+  const kg = keyRgb[1] / 255;
+  const kb = keyRgb[2] / 255;
+  const keyMax = Math.max(kr, kg, kb);
+  const keyMin = Math.min(kr, kg, kb);
+  const keySat = keyMax - keyMin;
+  const isChromatic = keySat >= 0.25;
+
+  const kY = 0.299 * kr + 0.587 * kg + 0.114 * kb;
+  const kCb = -0.168736 * kr - 0.331264 * kg + 0.5 * kb;
+  const kCr = 0.5 * kr - 0.418688 * kg - 0.081312 * kb;
+
+  const isMagentaKey = kr > 0.55 && kb > 0.55 && kg < 0.40;
+  const isGreenKey = kg > 0.55 && kr < 0.40 && kb < 0.40;
+  const isBlueKey = kb > 0.55 && kr < 0.40 && kg < 0.40;
+
+  // Unit key chroma offset for generic chromatic despill fallback
+  const kMean = (kr + kg + kb) / 3;
+  const kdR = kr - kMean;
+  const kdG = kg - kMean;
+  const kdB = kb - kMean;
+  const kdLen = Math.hypot(kdR, kdG, kdB) || 1;
+  const kuR = kdR / kdLen;
+  const kuG = kdG / kdLen;
+  const kuB = kdB / kdLen;
+
+  const outer = tolerance + Math.max(0.02, feather);
+  const spillOuter = outer + Math.max(0.18, feather * 1.8);
+
+  for (let i = 0; i < rgba.length; i += 4) {
+    let r = rgba[i] / 255;
+    let g = rgba[i + 1] / 255;
+    let b = rgba[i + 2] / 255;
+    const origA = rgba[i + 3] / 255;
+
+    let dist: number;
+    if (isChromatic) {
+      const y = 0.299 * r + 0.587 * g + 0.114 * b;
+      const cb = -0.168736 * r - 0.331264 * g + 0.5 * b;
+      const cr = 0.5 * r - 0.418688 * g - 0.081312 * b;
+      dist = Math.hypot((cb - kCb) * 1.45, (cr - kCr) * 1.45, (y - kY) * 0.45);
+    } else {
+      dist = Math.hypot(r - kr, g - kg, b - kb) / Math.sqrt(3);
+    }
+
+    const matte = smoothstep(tolerance, outer, dist);
+    const outA = origA * matte;
+    rgba[i + 3] = Math.max(0, Math.min(255, Math.round(outA * 255)));
+
+    // Spill suppression on boundary/fringe pixels so magenta/green/blue halos vanish before dilation
+    if (isChromatic && outA > 0 && dist < spillOuter) {
+      const spillWeight = 1 - smoothstep(tolerance * 0.75, spillOuter, dist);
+      if (isMagentaKey) {
+        const cap = Math.max(g, (r + b) * 0.22);
+        const excess = Math.max(0, Math.min(r, b) - g);
+        if (excess > 0) {
+          const k = spillWeight;
+          r = r - excess * k * 0.92;
+          b = b - excess * k * 0.92;
+          g = Math.min(1, g + excess * k * 0.18);
+          if (r > cap && b > cap) {
+            r = r * (1 - k * 0.4) + cap * (k * 0.4);
+            b = b * (1 - k * 0.4) + cap * (k * 0.4);
+          }
+        }
+      } else if (isGreenKey) {
+        const limit = Math.max(r, b);
+        if (g > limit) {
+          g = g - (g - limit) * spillWeight * 0.95;
+        }
+      } else if (isBlueKey) {
+        const limit = Math.max(r, g);
+        if (b > limit) {
+          b = b - (b - limit) * spillWeight * 0.95;
+        }
+      } else {
+        const mean = (r + g + b) / 3;
+        const proj = (r - mean) * kuR + (g - mean) * kuG + (b - mean) * kuB;
+        if (proj > 0) {
+          const remove = proj * spillWeight * 0.92;
+          r -= kuR * remove;
+          g -= kuG * remove;
+          b -= kuB * remove;
+        }
+      }
+
+      rgba[i] = Math.max(0, Math.min(255, Math.round(r * 255)));
+      rgba[i + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
+      rgba[i + 2] = Math.max(0, Math.min(255, Math.round(b * 255)));
+    }
+  }
 }
 
 function sanitizeCardId(raw: string): string {
@@ -160,19 +306,30 @@ export async function packCard(options: PackCardOptions): Promise<PackCardResult
   const alphaTest = Math.max(0.01, Math.min(0.99, options.alphaTest ?? 0.45));
 
   const inputStat = await fs.stat(inputPath);
+  const parsedChroma = options.chromaKey ? parseChromaKeyHex(options.chromaKey) : undefined;
+  const chromaTolerance = Math.max(0.01, Math.min(0.95, options.chromaTolerance ?? 0.26));
+  const chromaFeather = Math.max(0.01, Math.min(0.6, options.chromaFeather ?? 0.14));
+
   const meta = await sharp(inputPath).metadata();
-  if (!meta.hasAlpha || (meta.channels !== undefined && meta.channels < 4)) {
+  if (!parsedChroma && (!meta.hasAlpha || (meta.channels !== undefined && meta.channels < 4))) {
     throw new Error(
-      `Input image "${inputPath}" does not contain an alpha channel (hasAlpha=${String(meta.hasAlpha)}, channels=${meta.channels}). stageblock pack-card requires a transparent RGBA PNG.`,
+      `Input image "${inputPath}" does not contain an alpha channel (hasAlpha=${String(meta.hasAlpha)}, channels=${meta.channels}). stageblock pack-card requires a transparent RGBA PNG (or pass --chroma-key <hex> such as #ff00ff for solid-background cutouts).`,
     );
   }
 
-  const { data: rawData, info: rawInfo } = await sharp(inputPath)
+  const { data: rawDataBuf, info: rawInfo } = await sharp(inputPath)
+    .ensureAlpha()
+    .toColorspace('srgb')
     .raw()
     .toBuffer({ resolveWithObject: true });
 
   if (rawInfo.channels < 4) {
     throw new Error(`Expected 4 RGBA channels in "${inputPath}", got ${rawInfo.channels}.`);
+  }
+
+  const rawData = new Uint8Array(rawDataBuf);
+  if (parsedChroma) {
+    applyChromaKeyMatte(rawData, parsedChroma.rgb, chromaTolerance, chromaFeather);
   }
 
   const rawTotal = rawInfo.width * rawInfo.height;
@@ -198,7 +355,9 @@ export async function packCard(options: PackCardOptions): Promise<PackCardResult
 
   if (alphaMin === 255) {
     throw new Error(
-      `Input image "${inputPath}" has alpha=255 on every pixel (no transparent background). Regenerate on a true transparent RGBA background before running pack-card.`,
+      parsedChroma
+        ? `Chroma key ${parsedChroma.hex} matched 0 background pixels in "${inputPath}" (all pixels remained opaque). Check the background hex or increase --chroma-tolerance.`
+        : `Input image "${inputPath}" has alpha=255 on every pixel (no transparent background). Regenerate on a true transparent RGBA background or pass --chroma-key <hex> before running pack-card.`,
     );
   }
 
@@ -312,6 +471,7 @@ export async function packCard(options: PackCardOptions): Promise<PackCardResult
     height: finalH,
     coveragePct,
     bleedPx,
+    ...(parsedChroma ? { chromaKey: parsedChroma.hex } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 }

@@ -15,7 +15,7 @@ import {
 export interface StageblockAssetManifest {
   id: string;
   source: 'polyhaven' | 'local';
-  type: 'model' | 'texture' | 'hdri' | 'card';
+  type: 'model' | 'texture' | 'hdri' | 'card' | 'splat';
   license: 'CC0' | 'custom';
   files: {
     glb?: string;
@@ -24,12 +24,20 @@ export interface StageblockAssetManifest {
     normal?: string;
     arm?: string;
     card?: string;
+    splat?: string;
   };
   metrics: {
     totalBytes: number;
     triangles?: number;
     textures?: number;
     resolution?: string;
+    splats?: number;
+  };
+  splat?: {
+    format: 'spz' | 'splat';
+    count: number;
+    shDegree: number;
+    antialiased: boolean;
   };
   card?: {
     width: number;

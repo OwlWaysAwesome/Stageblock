@@ -1,0 +1,58 @@
+{
+  "id": "patina_sculpture",
+  "source": "local",
+  "type": "splat",
+  "license": "custom",
+  "files": {
+    "splat": "patina_sculpture.spz"
+  },
+  "metrics": {
+    "totalBytes": 36260,
+    "splats": 4200
+  },
+  "splat": {
+    "format": "spz",
+    "count": 4200,
+    "shDegree": 0,
+    "antialiased": true
+  },
+  "bounds": {
+    "size": [
+      1.733,
+      2.6,
+      1.794
+    ],
+    "min": [
+      -0.866,
+      0,
+      -0.897
+    ],
+    "max": [
+      0.866,
+      2.6,
+      0.897
+    ]
+  },
+  "anchors": {
+    "bottomCenter": [
+      0,
+      0,
+      0
+    ],
+    "topCenter": [
+      0,
+      2.6,
+      0
+    ],
+    "front": [
+      0,
+      1.3,
+      0.897
+    ],
+    "back": [
+      0,
+      1.3,
+      -0.897
+    ]
+  }
+}

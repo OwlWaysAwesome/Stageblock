@@ -1,5 +1,5 @@
 {
-  "version": "0.5.0",
+  "version": "0.6.0",
   "blocksDir": "src/stageblock",
   "installedBlocks": [
     "lens",
@@ -11,6 +11,7 @@
     "assets",
     "foliage",
     "portal",
-    "sky"
+    "sky",
+    "splats"
   ]
 }

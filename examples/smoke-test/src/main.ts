@@ -9,6 +9,7 @@ import {
   attachDirectorLens,
   loadPbrMaterial,
   loadModel,
+  loadSplat,
   resolveHdriUrl,
 } from './stageblock/index';
 import {
@@ -23,7 +24,7 @@ import {
 
 const params = new URLSearchParams(window.location.search);
 const presetParam = params.get('preset');
-const presetMode: 'golden' | 'nocturnal' | 'gallery' | 'monument' | 'portal' =
+const presetMode: 'golden' | 'nocturnal' | 'gallery' | 'monument' | 'portal' | 'splat' =
   presetParam === 'nocturnal'
     ? 'nocturnal'
     : presetParam === 'gallery'
@@ -32,7 +33,9 @@ const presetMode: 'golden' | 'nocturnal' | 'gallery' | 'monument' | 'portal' =
         ? 'monument'
         : presetParam === 'portal'
           ? 'portal'
-          : 'golden';
+          : presetParam === 'splat'
+            ? 'splat'
+            : 'golden';
 
 const rawMaxDrawCalls = params.get('maxDrawCalls');
 const customMaxDrawCalls =
@@ -45,6 +48,7 @@ const container = document.getElementById('app') ?? document.body;
 const STONE_MANIFEST = '/assets/rustic_stone_wall_02/rustic_stone_wall_02.manifest.json';
 const HDRI_MANIFEST = '/assets/belfast_sunset_puresky.manifest.json';
 const BOULDER_MANIFEST = '/assets/boulder_01.manifest.json';
+const SPLAT_MANIFEST = '/assets/patina_sculpture.manifest.json';
 
 async function runGoldenHourPreset(): Promise<void> {
   // =========================================================================
@@ -1333,6 +1337,111 @@ async function runPortalPreset(): Promise<void> {
   stage.start();
 }
 
+async function runSplatPreset(): Promise<void> {
+  // =========================================================================
+  // PRESET F (v0.6.0): TIER 3 GAUSSIAN SPLAT (.spz) + PBR DEPTH OCCLUSION
+  // =========================================================================
+  const stage = createStage({
+    container,
+    fov: 38,
+    near: 0.1,
+    far: 180,
+    exposure: 1.0,
+    gtao: true,
+    gtaoScale: 0.5,
+    bloom: false,
+    shadows: true,
+  });
+
+  const rig = createCoupledRig(stage, {
+    preset: 'gallery-matte',
+    exposure: 1.02,
+  });
+  await rig.ready;
+
+  const [stoneLoaded, sculptureSplat] = await Promise.all([
+    loadPbrMaterial(STONE_MANIFEST, {
+      color: '#d4cdc2',
+      weathering: {
+        triplanar: { scale: 0.5 },
+        cavityAo: { undersideStrength: 0.35 },
+      },
+    }),
+    loadSplat(SPLAT_MANIFEST, {
+      role: 'hero',
+      depthTest: true,
+    }),
+  ]);
+
+  const floorGeo = new THREE.PlaneGeometry(36, 36);
+  floorGeo.rotateX(-Math.PI / 2);
+  const floorMat = new THREE.MeshStandardMaterial({
+    color: '#c8c3ba',
+    roughness: 0.88,
+    metalness: 0.0,
+  });
+  const floor = new THREE.Mesh(floorGeo, floorMat);
+  floor.name = 'gallery_floor';
+  floor.receiveShadow = true;
+  setStageblockMeta(floor, { role: 'terrain' });
+  stage.scene.add(floor);
+
+  const heroRoot = new THREE.Group();
+  heroRoot.name = 'splat_gallery_hero';
+  stage.scene.add(heroRoot);
+
+  // Cylindrical stone plinth under the Gaussian Splat scan
+  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.25, 0.72, 32), stoneLoaded.material);
+  plinth.name = 'sculpture_plinth';
+  plinth.castShadow = true;
+  plinth.receiveShadow = true;
+  heroRoot.add(plinth);
+  place(plinth).on(floor, { x: 0, z: 0, role: 'support', boundsShape: 'cylinder' });
+
+  // Ground the compiled .spz Gaussian Splat cleanly onto the plinth via @stageblock/layout
+  heroRoot.add(sculptureSplat.mesh);
+  place(sculptureSplat.mesh).on(plinth, { x: 0, z: 0, sink: 0.02, role: 'hero' });
+
+  // Foreground PBR stone stele positioned to partially occlude the splat's left flank (proves depthTest: true)
+  const stele = new THREE.Mesh(new THREE.BoxGeometry(0.45, 1.85, 0.45), stoneLoaded.material);
+  stele.name = 'foreground_occluder_stele';
+  stele.castShadow = true;
+  stele.receiveShadow = true;
+  heroRoot.add(stele);
+  place(stele).on(floor, { x: -1.15, z: 2.3, role: 'prop' });
+
+  // Background gallery wall behind the splat
+  const backWall = new THREE.Mesh(new THREE.BoxGeometry(10, 4.8, 0.35), floorMat);
+  backWall.name = 'gallery_back_wall';
+  backWall.receiveShadow = true;
+  stage.scene.add(backWall);
+  place(backWall).on(floor, { x: 0, z: -3.4, role: 'support' });
+
+  fitShadowFrustum(rig.sunLight, [heroRoot, backWall], { padding: 1.5, texelSnap: true });
+
+  const orbit = createObstacleSafeOrbit(stage.camera, stage.renderer.domElement, {
+    target: { x: -0.1, y: 1.75, z: 0 },
+    fov: 38,
+    minFloorY: 0.45,
+    colliders: [backWall],
+    clearance: 0.35,
+  });
+  stage.camera.position.set(1.3, 2.2, 7.2);
+  orbit.update();
+
+  stage.onTick(() => {
+    orbit.update();
+    sculptureSplat.update(stage.camera);
+  });
+
+  attachDirectorLens(stage, {
+    heroRoot,
+    maxDrawCalls: customMaxDrawCalls,
+  });
+
+  stage.start();
+}
+
 const runner =
   presetMode === 'nocturnal'
     ? runNocturnalPreset
@@ -1342,6 +1451,8 @@ const runner =
         ? runMonumentPreset
         : presetMode === 'portal'
           ? runPortalPreset
-          : runGoldenHourPreset;
+          : presetMode === 'splat'
+            ? runSplatPreset
+            : runGoldenHourPreset;
 
 void runner();

@@ -640,11 +640,11 @@ export function attachDirectorLens(
     cam.updateProjectionMatrix();
   }
 
-  function collectHiddenAtmosphere(): THREE.Object3D[] {
+  function collectHiddenAtmosphere(hideSplats = false): THREE.Object3D[] {
     const hidden: THREE.Object3D[] = [];
     stage.scene.traverse((obj) => {
       if (!obj.visible) return;
-      if (isSkyOrHugeBackground(obj, tmpBox, tmpSphere)) {
+      if (isSkyOrHugeBackground(obj, tmpBox, tmpSphere) || (hideSplats && obj.userData?.__stageblockSplat === true)) {
         obj.visible = false;
         hidden.push(obj);
       }
@@ -1579,7 +1579,7 @@ export function attachDirectorLens(
     const prevOverride = scene.overrideMaterial;
     const prevFog = scene.fog;
     const prevBackground = scene.background;
-    const hiddenSky = collectHiddenAtmosphere();
+    const hiddenSky = collectHiddenAtmosphere(true);
 
     try {
       scene.userData.__stageblockSheetPass = true;
@@ -1617,7 +1617,7 @@ export function attachDirectorLens(
     const prevBackground = scene.background;
     const prevClippingPlanes = renderer.clippingPlanes;
     const prevLocalClipping = renderer.localClippingEnabled;
-    const hiddenSky = collectHiddenAtmosphere();
+    const hiddenSky = collectHiddenAtmosphere(false);
 
     try {
       scene.userData.__stageblockSheetPass = true;

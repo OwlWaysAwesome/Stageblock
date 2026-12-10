@@ -8,6 +8,7 @@ import {
 } from './args.js';
 import { runDoctor } from './doctor.js';
 import { ingestAsset } from './ingest.js';
+import { ingestSplat } from './ingestSplat.js';
 import { packCard } from './packCard.js';
 import { packPbr } from './packPbr.js';
 import { fetchAsset } from './polyhaven.js';
@@ -19,6 +20,7 @@ import {
   type AssetType,
   type MoodPreset,
   type PackPbrSeamMode,
+  type SplatOutputFormat,
 } from './types.js';
 import { CLI_VERSION } from './version.js';
 
@@ -34,12 +36,19 @@ Usage:
   stageblock ingest <input.glb|.gltf> [--out <dir>] [--name <id>] [--height <m>]
                                       [--max-tris <n>] [--max-tex <px>] [--mood <preset>]
                                       [--node <name>] [--largest-mesh] [--unlock-border] [--json]
-  stageblock pack-card <input.png> [--out <dir>] [--name <id>] [--size <px>]
-                                   [--bleed-px <n>] [--alpha-test <n>] [--json]
-  stageblock pack-pbr --albedo <file> --height <file> [--out <dir>] [--name <id>]
-                      [--size <px>] [--normal-strength <n>] [--roughness-min <n>]
-                      [--roughness-max <n>] [--metalness <n>] [--seam-mode toroidal|masonry|none]
-                      [--no-tile] [--max-kb <n>] [--mood <preset>] [--json]
+  stageblock ingest-splat <input.ply|.splat|.spz> [--out <dir>] [--name <id>]
+                                                  [--format spz|splat] [--max-splats 150000]
+                                                  [--min-alpha 0.05] [--height <m>] [--scale <n>]
+                                                  [--max-kb <n>] [--preserve-origin] [--flip-y] [--json]
+  stageblock pack-card <input.png|.jpg> [--out <dir>] [--name <id>] [--size <px>]
+                                        [--bleed-px <n>] [--alpha-test <n>]
+                                        [--chroma-key <hex>] [--chroma-tolerance <n>]
+                                        [--chroma-feather <n>] [--json]
+  stageblock pack-pbr --albedo <file> (--height <file> | --auto-height) [--out <dir>]
+                      [--name <id>] [--size <px>] [--normal-strength <n>]
+                      [--roughness-min <n>] [--roughness-max <n>] [--metalness <n>]
+                      [--seam-mode toroidal|masonry|none] [--no-tile]
+                      [--max-kb <n>] [--mood <preset>] [--json]
   stageblock init [--dir <path>] [--install-skill] [--registry <dir>] [--json]
   stageblock add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
   stageblock doctor [--dir <path>] [--assets <dir>] [--max-assets-mb <n>] [--registry <dir>] [--json]
@@ -83,6 +92,15 @@ function parseSeamMode(raw?: string): PackPbrSeamMode | undefined {
     return norm;
   }
   throw new Error(`Invalid --seam-mode "${raw}". Expected one of: toroidal, masonry, none`);
+}
+
+function parseSplatFormat(raw?: string): SplatOutputFormat | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase();
+  if (norm === 'spz' || norm === 'splat') {
+    return norm;
+  }
+  throw new Error(`Invalid --format "${raw}". Expected one of: spz, splat`);
 }
 
 function formatBytes(bytes: number): string {
@@ -238,6 +256,58 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (command === 'ingest-splat') {
+      const inputPath = positionals[1];
+      if (!inputPath) {
+        throw new Error(
+          'Missing <input.ply|.splat|.spz>. Usage: stageblock ingest-splat <input> [--out <dir>] [--max-splats 150000]',
+        );
+      }
+      const outDir = getStringFlag(flags, 'out') ?? './assets';
+      const name = getStringFlag(flags, 'name');
+      const format = parseSplatFormat(getStringFlag(flags, 'format'));
+      const maxSplats = getNumberFlag(flags, 'max-splats');
+      const minAlpha = getNonNegativeNumberFlag(flags, 'min-alpha');
+      const height = getNumberFlag(flags, 'height');
+      const scale = getNumberFlag(flags, 'scale');
+      const maxKb = getNumberFlag(flags, 'max-kb');
+      const preserveOrigin = getBoolFlag(flags, 'preserve-origin');
+      const flipY = getBoolFlag(flags, 'flip-y');
+
+      const result = await ingestSplat({
+        inputPath,
+        outDir,
+        name,
+        format,
+        maxSplats,
+        minAlpha,
+        height,
+        scale,
+        maxKb,
+        preserveOrigin,
+        flipY,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      console.log(`Ingested splat "${result.manifest.id}" (${result.format}) -> ${result.outputPath}`);
+      console.log(`  Manifest: ${result.manifestPath}`);
+      console.log(`  Bytes:    ${formatBytes(result.before.totalBytes)} -> ${formatBytes(result.after.totalBytes)}`);
+      console.log(
+        `  Splats:   ${result.before.splats} -> ${result.after.splats} (pruned alpha=${result.prunedAlpha}, budget=${result.prunedBudget})`,
+      );
+      if (result.manifest.bounds) {
+        console.log(`  Bounds:   [${result.manifest.bounds.size.join(', ')}] m (min.y=${result.manifest.bounds.min[1]})`);
+      }
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:  ${w}`);
+      }
+      return;
+    }
+
     if (command === 'init') {
       const dir = getStringFlag(flags, 'dir');
       const installSkill = getBoolFlag(flags, 'install-skill');
@@ -286,13 +356,16 @@ async function main(): Promise<void> {
     if (command === 'pack-card') {
       const inputPath = positionals[1];
       if (!inputPath) {
-        throw new Error('Missing <input.png>. Usage: stageblock pack-card <input.png> [--out <dir>]');
+        throw new Error('Missing <input.png>. Usage: stageblock pack-card <input.png> [--out <dir>] [--chroma-key <hex>]');
       }
       const outDir = getStringFlag(flags, 'out') ?? './assets';
       const name = getStringFlag(flags, 'name');
       const size = getNumberFlag(flags, 'size');
       const bleedPx = getNonNegativeNumberFlag(flags, 'bleed-px');
       const alphaTest = getNumberFlag(flags, 'alpha-test');
+      const chromaKey = getStringFlag(flags, 'chroma-key');
+      const chromaTolerance = getNumberFlag(flags, 'chroma-tolerance');
+      const chromaFeather = getNumberFlag(flags, 'chroma-feather');
 
       const result = await packCard({
         inputPath,
@@ -301,6 +374,9 @@ async function main(): Promise<void> {
         size,
         bleedPx,
         alphaTest,
+        chromaKey,
+        chromaTolerance,
+        chromaFeather,
       });
 
       if (json) {
@@ -311,7 +387,9 @@ async function main(): Promise<void> {
       console.log(`Packed RGBA card "${result.manifest.id}" -> ${result.outputPath}`);
       console.log(`  Manifest: ${result.manifestPath}`);
       console.log(`  Size:     ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)} (${result.width}x${result.height})`);
-      console.log(`  Coverage: ${result.coveragePct}% opaque (bleed=${result.bleedPx}px, alphaTest=${result.manifest.card?.alphaTest})`);
+      console.log(
+        `  Coverage: ${result.coveragePct}% opaque (bleed=${result.bleedPx}px, alphaTest=${result.manifest.card?.alphaTest}${result.chromaKey ? `, chromaKey=${result.chromaKey}` : ''})`,
+      );
       for (const w of result.warnings ?? []) {
         console.log(`  Warning:  ${w}`);
       }
@@ -321,9 +399,10 @@ async function main(): Promise<void> {
     if (command === 'pack-pbr') {
       const albedoPath = getStringFlag(flags, 'albedo');
       const heightPath = getStringFlag(flags, 'height');
-      if (!albedoPath || !heightPath) {
+      const autoHeight = getBoolFlag(flags, 'auto-height');
+      if (!albedoPath || (!heightPath && !autoHeight)) {
         throw new Error(
-          'Missing --albedo or --height. Usage: stageblock pack-pbr --albedo <file> --height <file> [--out <dir>]',
+          'Missing --albedo or --height (or --auto-height). Usage: stageblock pack-pbr --albedo <file> (--height <file> | --auto-height) [--out <dir>]',
         );
       }
       const outDir = getStringFlag(flags, 'out') ?? './assets';
@@ -342,6 +421,7 @@ async function main(): Promise<void> {
       const result = await packPbr({
         albedoPath,
         heightPath,
+        autoHeight,
         outDir,
         name,
         size,
@@ -360,7 +440,9 @@ async function main(): Promise<void> {
         return;
       }
 
-      console.log(`Packed PBR set "${result.manifest.id}" (${result.size}px) -> ${result.outputDir}`);
+      console.log(
+        `Packed PBR set "${result.manifest.id}" (${result.size}px${result.autoHeight ? ', auto-height' : ''}) -> ${result.outputDir}`,
+      );
       console.log(`  Manifest:    ${result.manifestPath}`);
       console.log(`  Size:        ${formatBytes(result.manifest.metrics.totalBytes)} (3 WebP maps)`);
       console.log(`  Normal Mean: RGB(${result.normalMeanRGB.join(', ')})`);

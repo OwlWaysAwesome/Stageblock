@@ -1,6 +1,6 @@
 export type AssetSource = 'polyhaven' | 'local';
 export type AssetType = 'model' | 'texture' | 'hdri';
-export type ManifestAssetType = AssetType | 'card';
+export type ManifestAssetType = AssetType | 'card' | 'splat';
 export type AssetLicense = 'CC0' | 'custom';
 export type MoodPreset = 'golden-hour' | 'overcast-mist' | 'nocturnal-neon' | 'gallery-matte';
 
@@ -25,12 +25,20 @@ export interface AssetManifest {
     normal?: string;       // relative path to OpenGL normal .webp
     arm?: string;          // relative path to packed AO/Roughness/Metalness .webp
     card?: string;         // relative path to RGBA cutout card .webp
+    splat?: string;        // relative path to Gaussian splat .spz or .splat
   };
   metrics: {
     totalBytes: number;
     triangles?: number;
     textures?: number;
     resolution?: string;   // e.g. "1k"
+    splats?: number;       // total Gaussian count for type === 'splat'
+  };
+  splat?: {
+    format: 'spz' | 'splat';
+    count: number;
+    shDegree: number;
+    antialiased: boolean;
   };
   card?: {
     width: number;
@@ -134,6 +142,7 @@ export interface PackCardResult {
   height: number;
   coveragePct: number;
   bleedPx: number;
+  chromaKey?: string;
   warnings?: string[];
 }
 
@@ -147,7 +156,8 @@ export type PackPbrSeamMode = 'toroidal' | 'masonry' | 'none';
 export interface PackPbrResult {
   status: 'OK';
   albedoInputPath: string;
-  heightInputPath: string;
+  heightInputPath?: string;
+  autoHeight: boolean;
   outputDir: string;
   manifestPath: string;
   manifest: AssetManifest;
@@ -215,5 +225,27 @@ export interface RecordResult {
   totalBytes: number;
   driver: 'playwright' | 'chrome-cdp';
   usedDeterministicStep: boolean;
+  warnings?: string[];
+}
+
+export type SplatOutputFormat = 'spz' | 'splat';
+
+export interface IngestSplatResult {
+  status: 'OK';
+  inputPath: string;
+  outputPath: string;
+  manifestPath: string;
+  manifest: AssetManifest;
+  format: SplatOutputFormat;
+  before: {
+    totalBytes: number;
+    splats: number;
+  };
+  after: {
+    totalBytes: number;
+    splats: number;
+  };
+  prunedAlpha: number;
+  prunedBudget: number;
   warnings?: string[];
 }

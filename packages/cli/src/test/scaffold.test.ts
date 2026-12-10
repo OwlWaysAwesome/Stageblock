@@ -79,12 +79,12 @@ describe('stageblock init & add', () => {
       const copiedSkill = await fs.readFile(initRes.installedSkillPath, 'utf8');
       assert.equal(copiedSkill, skillContent);
 
-      // Verify stageblock.json bumped to 0.5.0, package.json gets semver range ^0.5.0, and vite.config.ts auto-emitted
+      // Verify stageblock.json bumped to 0.6.0, package.json gets semver range ^0.6.0, and vite.config.ts auto-emitted
       const cfg = JSON.parse(await fs.readFile(initRes.configPath, 'utf8')) as { version: string };
-      assert.equal(cfg.version, '0.5.0');
+      assert.equal(cfg.version, '0.6.0');
       const projectPkgRaw = await fs.readFile(path.join(projectDir, 'package.json'), 'utf8');
       const projectPkg = JSON.parse(projectPkgRaw) as { dependencies?: Record<string, string> };
-      assert.equal(projectPkg.dependencies?.['@stageblock/layout'], '^0.5.0');
+      assert.equal(projectPkg.dependencies?.['@stageblock/layout'], '^0.6.0');
       assert.ok(!projectPkgRaw.includes('file:'), 'stageblock init must never write a file: path for @stageblock/layout');
       assert.equal(initRes.viteConfigPath, path.join(projectDir, 'vite.config.ts'));
       assert.equal(initRes.warnings, undefined);
@@ -250,7 +250,7 @@ describe('stageblock init & add', () => {
     }
   });
 
-  it('prefers bundled package-local registry/blocks (including assets.ts, foliage.ts, sky.ts, portal.ts) and SKILL.md when no override is given', async () => {
+  it('prefers bundled package-local registry/blocks (including assets.ts, foliage.ts, sky.ts, portal.ts, splats.ts) and SKILL.md when no override is given', async () => {
     const cliRoot = path.resolve(__dirname, '../..');
     const registryDir = await resolveRegistryDir();
     assert.equal(registryDir, path.join(cliRoot, 'registry', 'blocks'));
@@ -258,6 +258,7 @@ describe('stageblock init & add', () => {
     await fs.access(path.join(registryDir, 'foliage.ts'));
     await fs.access(path.join(registryDir, 'sky.ts'));
     await fs.access(path.join(registryDir, 'portal.ts'));
+    await fs.access(path.join(registryDir, 'splats.ts'));
 
     const skillPath = await resolveSkillPath(registryDir);
     assert.equal(skillPath, path.join(cliRoot, 'skills', 'stageblock', 'SKILL.md'));

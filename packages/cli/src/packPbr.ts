@@ -11,7 +11,10 @@ import type {
 
 export interface PackPbrOptions {
   albedoPath: string;
-  heightPath: string;
+  /** Optional explicit grayscale height image. Required unless `autoHeight` is `true`. */
+  heightPath?: string;
+  /** Derive a pixel-locked multi-band height map deterministically from the flat, shadowless albedo (eliminates pixel drift between separately generated AI images). */
+  autoHeight?: boolean;
   outDir: string;
   name?: string;
   size?: number;
@@ -519,9 +522,83 @@ function packArmBuffer(
   return arm;
 }
 
+/**
+ * Deterministically derives a pixel-locked multi-band height buffer from a flat,
+ * shadowless orthographic albedo image.
+ *
+ * Uses 3-band Gaussian frequency separation (`fine - mid`, `mid - coarse`, plus a gentle
+ * perceptual luminance anchor) to extract crisp micro-grain and masonry/groove relief
+ * while stripping low-frequency vignette/illumination drift.
+ */
+export async function deriveMultiBandHeightFromAlbedo(
+  albedoRgb: Uint8Array,
+  size: number,
+): Promise<Uint8Array> {
+  const total = size * size;
+  const lumaBytes = new Uint8Array(total);
+  const lumaFloat = new Float32Array(total);
+
+  for (let i = 0; i < total; i++) {
+    const o = i * 3;
+    const lr = srgbToLinear(albedoRgb[o] / 255);
+    const lg = srgbToLinear(albedoRgb[o + 1] / 255);
+    const lb = srgbToLinear(albedoRgb[o + 2] / 255);
+    const linLum = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+    const perc = linearToSrgb(linLum);
+    lumaFloat[i] = perc;
+    lumaBytes[i] = Math.max(0, Math.min(255, Math.round(perc * 255)));
+  }
+
+  const rawOpt = { raw: { width: size, height: size, channels: 1 as const } };
+  const fineSigma = Math.max(0.8, Math.min(2.0, size / 512));
+  const midSigma = Math.max(2.2, Math.min(8.0, size / 140));
+  const coarseSigma = Math.max(10.0, Math.min(48.0, size / 22));
+
+  const [fineBuf, midBuf, coarseBuf] = await Promise.all([
+    sharp(Buffer.from(lumaBytes), rawOpt).blur(fineSigma).raw().toBuffer(),
+    sharp(Buffer.from(lumaBytes), rawOpt).blur(midSigma).raw().toBuffer(),
+    sharp(Buffer.from(lumaBytes), rawOpt).blur(coarseSigma).raw().toBuffer(),
+  ]);
+
+  const combined = new Float32Array(total);
+  const sampleStep = Math.max(1, Math.floor(total / 16384));
+  const samples: number[] = [];
+
+  for (let i = 0; i < total; i++) {
+    const fine = fineBuf[i] / 255;
+    const mid = midBuf[i] / 255;
+    const coarse = coarseBuf[i] / 255;
+    const highFreq = fine - mid;
+    const midFreq = mid - coarse;
+    const anchor = lumaFloat[i] - 0.5;
+    const v = 0.50 * midFreq + 0.35 * highFreq + 0.15 * anchor;
+    combined[i] = v;
+    if (i % sampleStep === 0) samples.push(v);
+  }
+
+  samples.sort((a, b) => a - b);
+  const pLow = samples[Math.floor(samples.length * 0.02)] ?? -0.25;
+  const pHigh = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.98))] ?? 0.25;
+  const span = Math.max(0.04, pHigh - pLow);
+
+  const heightOut = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    const norm = Math.max(0, Math.min(1, (combined[i] - pLow) / span));
+    heightOut[i] = Math.max(8, Math.min(248, Math.round(16 + norm * 226)));
+  }
+
+  return heightOut;
+}
+
 export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
   const albedoInputPath = path.resolve(options.albedoPath);
-  const heightInputPath = path.resolve(options.heightPath);
+  const autoHeight = Boolean(options.autoHeight);
+  const heightInputPath = options.heightPath ? path.resolve(options.heightPath) : undefined;
+  if (!heightInputPath && !autoHeight) {
+    throw new Error(
+      'Missing --height <file> (or pass --auto-height to derive a pixel-locked multi-band height map from --albedo).',
+    );
+  }
   const outRoot = path.resolve(options.outDir);
   const id = options.name ? sanitizePbrId(options.name) : sanitizePbrId(albedoInputPath);
   const size = Math.max(64, Math.round(options.size ?? 1024));
@@ -537,28 +614,36 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
       ? options.maxKb
       : undefined;
 
-  await Promise.all([fs.stat(albedoInputPath), fs.stat(heightInputPath)]);
+  if (heightInputPath) {
+    await Promise.all([fs.stat(albedoInputPath), fs.stat(heightInputPath)]);
+  } else {
+    await fs.stat(albedoInputPath);
+  }
 
-  const [albedoRaw, heightRaw] = await Promise.all([
-    sharp(albedoInputPath)
-      .removeAlpha()
-      .resize(size, size, { fit: 'fill' })
-      .toColorspace('srgb')
-      .raw()
-      .toBuffer(),
-    sharp(heightInputPath)
+  const albedoRaw = await sharp(albedoInputPath)
+    .removeAlpha()
+    .resize(size, size, { fit: 'fill' })
+    .toColorspace('srgb')
+    .raw()
+    .toBuffer();
+
+  let albedoBuf: Uint8Array = new Uint8Array(albedoRaw);
+
+  const lumBounds = options.mood ? MOOD_LUM_BOUNDS[options.mood] : DEFAULT_LUM_BOUNDS;
+  clampAlbedoLuminance(albedoBuf, lumBounds);
+
+  let heightBuf: Uint8Array;
+  if (heightInputPath) {
+    const heightRaw = await sharp(heightInputPath)
       .removeAlpha()
       .resize(size, size, { fit: 'fill' })
       .grayscale()
       .raw()
-      .toBuffer(),
-  ]);
-
-  let albedoBuf: Uint8Array = new Uint8Array(albedoRaw);
-  let heightBuf: Uint8Array = new Uint8Array(heightRaw);
-
-  const lumBounds = options.mood ? MOOD_LUM_BOUNDS[options.mood] : DEFAULT_LUM_BOUNDS;
-  clampAlbedoLuminance(albedoBuf, lumBounds);
+      .toBuffer();
+    heightBuf = new Uint8Array(heightRaw);
+  } else {
+    heightBuf = await deriveMultiBandHeightFromAlbedo(albedoBuf, size);
+  }
 
   const masonryInfo = analyzeMasonryStructure(heightBuf, size);
   const warnings: string[] = [];
@@ -743,7 +828,8 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
   return {
     status: 'OK',
     albedoInputPath,
-    heightInputPath,
+    ...(heightInputPath ? { heightInputPath } : {}),
+    autoHeight: !heightInputPath,
     outputDir: texOutDir,
     manifestPath,
     manifest,

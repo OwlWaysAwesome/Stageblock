@@ -1,6 +1,6 @@
 # @stageblock/layout
 
-Deterministic spatial placement, seeded Poisson-disk scattering, tight directional shadow frustum fitting, and obstacle/ceiling-safe `OrbitControls` for Three.js (`v0.5.0`, compatible with `three@0.174` through `three@latest`).
+Deterministic spatial placement, seeded Poisson-disk scattering, tight directional shadow frustum fitting, and obstacle/ceiling-safe `OrbitControls` for Three.js (`v0.6.0`, compatible with `three@0.174` through `three@latest`).
 
 ## Install
 

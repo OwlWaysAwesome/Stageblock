@@ -92,3 +92,14 @@ export {
   type OverlapIssue,
   type StageblockGlobalAPI,
 } from './lens';
+
+export {
+  createGaussianSplat,
+  decodeDotSplatBuffer,
+  decodeSpzBuffer,
+  loadSplat,
+  type GaussianSplatHandle,
+  type GaussianSplatOptions,
+  type ParsedSplatData,
+  type SplatAssetManifest,
+} from './splats';

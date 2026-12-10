@@ -1,6 +1,6 @@
 # stageblock
 
-CLI, asset pipeline, manifest-driven 10-block Stage Kit registry (`three@0.174`..`three@latest`), project health checker, and headless 1080p cinema recorder for agent-native Three.js scenes (`v0.5.0`).
+CLI, asset pipeline, manifest-driven 11-block Stage Kit registry (`three@0.174`..`three@latest`), project health checker, Tier 3 Gaussian Splat compiler, and headless 1080p cinema recorder for agent-native Three.js scenes (`v0.6.0`).
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/OwlWaysAwesome/Stageblock/blob/main/LICENSE)
 
@@ -22,7 +22,7 @@ npx stageblock doctor --dir . --json
 
 ### `stageblock init` & `stageblock add`
 
-Scaffolds copy-in Three.js Stage Kit TypeScript modules (`stage`, `rig`, `sky`, `portal`, `weathering`, `water`, `foliage`, `assets`, `lens`, `index`) into `src/stageblock/`, writes `stageblock.json`, configures `resolve.dedupe: ['three']` in `vite.config.{ts,mts,js,mjs}`, adds `"@stageblock/layout": "^0.5.0"` to `package.json` if absent, and optionally installs `.agents/skills/stageblock/SKILL.md`. Running `stageblock add assets` automatically includes its block dependencies (`weathering`, `foliage`).
+Scaffolds copy-in Three.js Stage Kit TypeScript modules (`stage`, `rig`, `sky`, `portal`, `weathering`, `water`, `foliage`, `assets`, `splats`, `lens`, `index`) into `src/stageblock/`, writes `stageblock.json`, configures `resolve.dedupe: ['three']` in `vite.config.{ts,mts,js,mjs}`, adds `"@stageblock/layout": "^0.6.0"` to `package.json` if absent, and optionally installs `.agents/skills/stageblock/SKILL.md`. Running `stageblock add assets` automatically includes its block dependencies (`weathering`, `foliage`).
 
 ### `stageblock doctor`
 
@@ -36,17 +36,18 @@ Fetches CC0 Poly Haven HDRIs, 1K/2K WebP PBR texture sets (`_diff.webp`, `_nor_g
 
 Deterministic asset compilers for custom RGBA foliage/decal cutouts and seamless shadowless albedo + height PBR maps:
 
-- `pack-card`: validates RGBA alpha, dilates opaque RGB outward into transparent pixels, resizes cleanly, and writes cutout WebP + manifest (`alphaTest: 0.45`) loadable via `loadFoliageCard()`.
-- `pack-pbr`: supports `--seam-mode toroidal|masonry|none` (mortar-aligned rolling avoids splitting brick/stone courses and warns when periodic masonry is detected in default toroidal mode) and `--max-kb <n>` (auto-steps WebP quality/size to stay under budget), emitting zero-DC-bias Scharr `_nor_gl.webp` + `_arm.webp` drop-in compatible with `loadPbrMaterial()` and `loadVolumetricFoliage()`.
+- `pack-card`: validates RGBA alpha — or keys solid-background AI cutouts via `--chroma-key <hex>` (e.g. `#ff00ff`) with spill suppression and alpha feathering — dilates opaque RGB outward into transparent pixels, resizes cleanly, and writes cutout WebP + manifest (`alphaTest: 0.45`) loadable via `loadFoliageCard()`.
+- `pack-pbr`: supports `--auto-height` (pixel-locked multi-band height derivation from a single flat shadowless orthographic albedo, eliminating AI pixel drift), `--seam-mode toroidal|masonry|none` (mortar-aligned rolling avoids splitting brick/stone courses), and `--max-kb <n>` (auto-steps WebP quality/size to stay under budget), emitting zero-DC-bias Scharr `_nor_gl.webp` + `_arm.webp` drop-in compatible with `loadPbrMaterial()` and `loadVolumetricFoliage()`.
 
 ```bash
-npx stageblock pack-card ./raw/pine_bough.png --name pine_bough --out public/assets --json
-npx stageblock pack-pbr --albedo ./raw/brick_albedo.png --height ./raw/brick_height.png --name stone --seam-mode masonry --max-kb 350 --out public/assets --json
+npx stageblock pack-card ./raw/fern_magenta.jpg --chroma-key #ff00ff --name fern_card --out public/assets --json
+npx stageblock pack-pbr --albedo ./raw/red_sandstone.png --auto-height --name stone --seam-mode masonry --max-kb 350 --out public/assets --json
 ```
 
-### `stageblock ingest`
+### `stageblock ingest` & `stageblock ingest-splat`
 
-Normalizes any local `.glb`/`.gltf` (`min.y = 0`, XZ centered, optional `--height <m>`), applies Meshopt decimation (`lockBorder: true` by default; pass `--unlock-border` to relax border locking) + WebP texture compression + PBR clamping, and emits a `.manifest.json` loadable via `loadModel()`.
+- `ingest`: normalizes any local `.glb`/`.gltf` (`min.y = 0`, XZ centered, optional `--height <m>`), applies Meshopt decimation (`lockBorder: true` by default; pass `--unlock-border` to relax border locking) + WebP texture compression + PBR clamping, and emits a `.manifest.json` loadable via `loadModel()`.
+- `ingest-splat`: compiles static Gaussian Splat scans (`.ply`, `.splat`, `.spz`) into compact open-standard Niantic `.spz` v2 + manifest with floater pruning (`--min-alpha`), importance capping (`--max-splats`), height/ground normalization, and `--max-kb` budget stepping, loadable via `loadSplat()` in `splats.ts`.
 
 ### `stageblock record`
 
