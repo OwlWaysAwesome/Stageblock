@@ -50,6 +50,7 @@ describe('StageblockMeta helpers', () => {
     setStageblockMeta(obj, { role: 'hero', boundsShape: 'cylinder', anchors: { top: [0, 2, 0] } });
     setStageblockMeta(obj, {
       allowFloat: false,
+      excludeFromGtao: true,
       anchors: { base: [0, 0, 0] },
     });
 
@@ -58,6 +59,7 @@ describe('StageblockMeta helpers', () => {
       role: 'hero',
       boundsShape: 'cylinder',
       allowFloat: false,
+      excludeFromGtao: true,
       anchors: { top: [0, 2, 0], base: [0, 0, 0] },
     });
   });

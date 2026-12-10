@@ -343,7 +343,8 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
   const fogDensity = opts.fogDensity ?? base.fogDensity;
   const shadowMapSize = opts.shadowMapSize ?? 2048;
   const shadowFrustumSize = opts.shadowFrustumSize ?? 28;
-  const skyRadius = opts.skyRadius ?? 220;
+  const maxSafeSkyRadius = Math.max(40, stage.camera.far * 0.85);
+  const skyRadius = opts.skyRadius ?? Math.min(220, maxSafeSkyRadius);
   const envIntensity = opts.envIntensity ?? base.envIntensity;
 
   if (opts.exposure !== undefined) {
@@ -396,12 +397,15 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
   const backgroundIntensity = opts.backgroundIntensity ?? 1.0;
   const backgroundBlurriness = opts.backgroundBlurriness ?? 0.03;
 
+  // Initialize scene.environmentIntensity once synchronously; subsequent PMREM refreshes
+  // or async HDRI completions NEVER overwrite caller-owned environmentIntensity (prevents indoor strobe flickers).
+  stage.scene.environmentIntensity = envIntensity;
+
   function bakeProceduralIbl(): void {
     if (disposed) return;
     const prevTarget = envRenderTarget;
     envRenderTarget = pmremGenerator.fromScene(iblSkyScene, 0.04);
     stage.scene.environment = envRenderTarget.texture;
-    stage.scene.environmentIntensity = envIntensity;
     if (prevTarget) {
       prevTarget.dispose();
     }
@@ -425,7 +429,6 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
         envRenderTarget = nextEnv;
         usingCustomHdri = true;
         stage.scene.environment = envRenderTarget.texture;
-        stage.scene.environmentIntensity = envIntensity;
 
         if (useHdriBackground) {
           hdriBgTexture = hdrTexture;

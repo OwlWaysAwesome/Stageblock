@@ -258,4 +258,128 @@ describe('stageblock args + pack-card + pack-pbr', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('pack-pbr detects running-bond masonry courses, supports --seam-mode masonry|none, and hits --max-kb budget', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-pack-masonry-'));
+    try {
+      const size = 512;
+      const albedoBuf = Buffer.alloc(size * size * 3);
+      const heightBuf = Buffer.alloc(size * size);
+
+      // Synthetic 7-course running-bond brick wall (odd course count so naive 50% roll splits row 3 in half!)
+      const courseH = size / 7;
+      for (let y = 0; y < size; y++) {
+        const courseIdx = Math.floor(y / courseH);
+        const yInCourse = y - courseIdx * courseH;
+        const isHorizMortar = yInCourse < 4 || yInCourse > courseH - 4;
+        const brickW = 128;
+        const stagger = (courseIdx % 2) * (brickW / 2);
+
+        for (let x = 0; x < size; x++) {
+          const xInBrick = (x + stagger) % brickW;
+          const isVertMortar = xInBrick < 3 || xInBrick > brickW - 3;
+          const grain = ((x * 37 ^ y * 17) & 31) - 16;
+          const isMortar = isHorizMortar || isVertMortar;
+
+          const h = isMortar ? Math.max(12, 34 + (grain >> 1)) : Math.min(240, 200 + grain);
+          heightBuf[y * size + x] = h;
+
+          const o = (y * size + x) * 3;
+          if (isMortar) {
+            albedoBuf[o] = 148 + (grain >> 2);
+            albedoBuf[o + 1] = 142 + (grain >> 2);
+            albedoBuf[o + 2] = 134 + (grain >> 2);
+          } else {
+            albedoBuf[o] = Math.min(230, 178 + grain);
+            albedoBuf[o + 1] = Math.min(210, 128 + grain);
+            albedoBuf[o + 2] = Math.min(190, 96 + grain);
+          }
+        }
+      }
+
+      const albedoPath = path.join(tmpDir, 'brick_albedo.png');
+      const heightPath = path.join(tmpDir, 'brick_height.png');
+      await Promise.all([
+        sharp(albedoBuf, { raw: { width: size, height: size, channels: 3 } }).png().toFile(albedoPath),
+        sharp(heightBuf, { raw: { width: size, height: size, channels: 1 } }).png().toFile(heightPath),
+      ]);
+
+      // 1) Default toroidal mode detects masonry and warns with clear diagnostic
+      const { stdout: torOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-pbr',
+        '--albedo',
+        albedoPath,
+        '--height',
+        heightPath,
+        '--out',
+        path.join(tmpDir, 'out-tor'),
+        '--name',
+        'brick_tor',
+        '--size',
+        '512',
+        '--json',
+      ]);
+      const torRes = JSON.parse(torOut) as PackPbrResult;
+      assert.equal(torRes.seamMode, 'toroidal');
+      assert.equal(torRes.masonryDetected, true);
+      assert.ok(
+        (torRes.warnings ?? []).some((w) => w.includes('--seam-mode masonry')),
+        `Expected masonry suggestion warning, got ${JSON.stringify(torRes.warnings)}`,
+      );
+
+      // 2) --seam-mode masonry + --max-kb 90 respects budget cleanly without masonry warning
+      const { stdout: masOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-pbr',
+        '--albedo',
+        albedoPath,
+        '--height',
+        heightPath,
+        '--out',
+        path.join(tmpDir, 'out-mas'),
+        '--name',
+        'brick_mas',
+        '--size',
+        '512',
+        '--seam-mode',
+        'masonry',
+        '--max-kb',
+        '90',
+        '--json',
+      ]);
+      const masRes = JSON.parse(masOut) as PackPbrResult;
+      assert.equal(masRes.seamMode, 'masonry');
+      assert.equal(masRes.masonryDetected, true);
+      assert.equal(masRes.maxKb, 90);
+      assert.ok(
+        masRes.manifest.metrics.totalBytes <= 90 * 1024,
+        `Expected totalBytes <= 90 KB, got ${(masRes.manifest.metrics.totalBytes / 1024).toFixed(1)} KB`,
+      );
+
+      // 3) --seam-mode none disables seam blending cleanly
+      const { stdout: noneOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-pbr',
+        '--albedo',
+        albedoPath,
+        '--height',
+        heightPath,
+        '--out',
+        path.join(tmpDir, 'out-none'),
+        '--name',
+        'brick_none',
+        '--size',
+        '256',
+        '--seam-mode',
+        'none',
+        '--json',
+      ]);
+      const noneRes = JSON.parse(noneOut) as PackPbrResult;
+      assert.equal(noneRes.seamMode, 'none');
+      assert.equal(noneRes.tiled, false);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

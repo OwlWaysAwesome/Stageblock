@@ -142,6 +142,8 @@ export interface SeamMetrics {
   topBottomMad: number;
 }
 
+export type PackPbrSeamMode = 'toroidal' | 'masonry' | 'none';
+
 export interface PackPbrResult {
   status: 'OK';
   albedoInputPath: string;
@@ -151,6 +153,9 @@ export interface PackPbrResult {
   manifest: AssetManifest;
   size: number;
   tiled: boolean;
+  seamMode: PackPbrSeamMode;
+  masonryDetected: boolean;
+  maxKb?: number;
   normalMeanRGB: [number, number, number];
   seamBefore: {
     albedo: SeamMetrics;
@@ -195,4 +200,20 @@ export interface DoctorResult {
     missingFiles: string[];
     manifests: DoctorAssetEntry[];
   };
+}
+
+export interface RecordResult {
+  status: 'OK';
+  url: string;
+  outputPath: string;
+  width: number;
+  height: number;
+  fps: number;
+  durationSec: number;
+  loopOverlapSec: number;
+  capturedFrames: number;
+  totalBytes: number;
+  driver: 'playwright' | 'chrome-cdp';
+  usedDeterministicStep: boolean;
+  warnings?: string[];
 }

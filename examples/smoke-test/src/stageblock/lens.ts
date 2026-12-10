@@ -17,6 +17,7 @@ interface StageblockMeta {
   allowFloat?: boolean;
   allowOverlap?: boolean;
   boundsShape?: 'box' | 'cylinder';
+  excludeFromGtao?: boolean;
   anchors?: Record<string, [number, number, number]>;
 }
 
@@ -73,6 +74,7 @@ export interface StageblockGlobalAPI {
   audit: () => AuditReport;
   setLens: (mode: LensMode | null) => void;
   getStats: () => StageStats;
+  renderFrame?: (timeSec: number) => void;
 }
 
 export interface DirectorLensHandle {
@@ -1859,6 +1861,7 @@ export function attachDirectorLens(
     audit,
     setLens,
     getStats: () => ({ ...stage.stats }),
+    renderFrame: (timeSec: number) => stage.renderFrame(timeSec),
   };
 
   if (typeof window !== 'undefined') {

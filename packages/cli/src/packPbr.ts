@@ -1,7 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
-import type { AssetManifest, MoodPreset, PackPbrResult, SeamMetrics } from './types.js';
+import type {
+  AssetManifest,
+  MoodPreset,
+  PackPbrResult,
+  PackPbrSeamMode,
+  SeamMetrics,
+} from './types.js';
 
 export interface PackPbrOptions {
   albedoPath: string;
@@ -14,6 +20,10 @@ export interface PackPbrOptions {
   roughnessMax?: number;
   metalness?: number;
   tile?: boolean;
+  /** Seam blending mode: `'toroidal'` (default when `tile !== false`), `'masonry'` (mortar-aligned roll avoiding split courses), or `'none'`. */
+  seamMode?: PackPbrSeamMode;
+  /** Optional total output byte budget in KB across diff + nor_gl + arm WebP files; auto-steps WebP quality/size to stay under budget. */
+  maxKb?: number;
   mood?: MoodPreset;
 }
 
@@ -180,6 +190,160 @@ function applySeparableToroidalBlend(
 
       heightP2[dstIdx] = Math.round(heightP1[rolledIdx] * (1 - w) + heightP1[dstIdx] * w);
 
+      const d3 = dstIdx * 3;
+      const r3 = rolledIdx * 3;
+      albedoP2[d3] = Math.round(albedoP1[r3] * (1 - w) + albedoP1[d3] * w);
+      albedoP2[d3 + 1] = Math.round(albedoP1[r3 + 1] * (1 - w) + albedoP1[d3 + 1] * w);
+      albedoP2[d3 + 2] = Math.round(albedoP1[r3 + 2] * (1 - w) + albedoP1[d3 + 2] * w);
+    }
+  }
+
+  return { albedo: albedoP2, height: heightP2 };
+}
+
+interface MasonryAnalysis {
+  detected: boolean;
+  mortarRowY: number;
+  courseCount: number;
+  horizontalStrength: number;
+}
+
+/**
+ * Analyzes height-map row-mean profiles to detect structured horizontal masonry/brick
+ * mortar courses and locate the strongest mortar trough near mid-height (`0.32..0.68`).
+ */
+function analyzeMasonryStructure(height: Uint8Array, size: number): MasonryAnalysis {
+  const rowMeans = new Float32Array(size);
+  const colMeans = new Float32Array(size);
+  let globalMean = 0;
+
+  for (let y = 0; y < size; y++) {
+    const rowOff = y * size;
+    let sum = 0;
+    for (let x = 0; x < size; x++) {
+      const v = height[rowOff + x];
+      sum += v;
+      colMeans[x] += v;
+    }
+    rowMeans[y] = sum / size;
+    globalMean += rowMeans[y];
+  }
+  globalMean /= size;
+  for (let x = 0; x < size; x++) {
+    colMeans[x] /= size;
+  }
+
+  let rowVar = 0;
+  let colVar = 0;
+  for (let i = 0; i < size; i++) {
+    const dr = rowMeans[i] - globalMean;
+    const dc = colMeans[i] - globalMean;
+    rowVar += dr * dr;
+    colVar += dc * dc;
+  }
+  rowVar /= size;
+  colVar /= size;
+  const rowStd = Math.sqrt(rowVar);
+  const colStd = Math.sqrt(colVar);
+
+  // Count distinct deep horizontal mortar troughs below (globalMean - 0.85 * rowStd)
+  const troughThresh = globalMean - Math.max(8, rowStd * 0.85);
+  let troughCount = 0;
+  let inTrough = false;
+  for (let y = 0; y < size; y++) {
+    if (rowMeans[y] < troughThresh) {
+      if (!inTrough) {
+        troughCount++;
+        inTrough = true;
+      }
+    } else {
+      inTrough = false;
+    }
+  }
+
+  // Find strongest horizontal mortar trough near mid-height so vertical roll avoids splitting brick rows
+  const searchMin = Math.floor(size * 0.32);
+  const searchMax = Math.ceil(size * 0.68);
+  let mortarRowY = Math.floor(size / 2);
+  let minRowVal = Infinity;
+  for (let y = searchMin; y <= searchMax && y < size; y++) {
+    if (rowMeans[y] < minRowVal) {
+      minRowVal = rowMeans[y];
+      mortarRowY = y;
+    }
+  }
+
+  const horizontalStrength = rowStd / Math.max(1, colStd + 4);
+  const detected = rowStd >= 9 && troughCount >= 2 && horizontalStrength >= 1.25;
+
+  return {
+    detected,
+    mortarRowY,
+    courseCount: troughCount,
+    horizontalStrength: Number(horizontalStrength.toFixed(2)),
+  };
+}
+
+/**
+ * Mortar-aware seam blending: rolls vertically onto the detected mid-height mortar trough
+ * with a tight blend band so running-bond brick/stone rows are never sliced in half, and
+ * applies a narrow horizontal seam blend along X.
+ */
+function applyMasonrySeamBlend(
+  albedo: Uint8Array,
+  height: Uint8Array,
+  size: number,
+  mortarRowY: number,
+): { albedo: Uint8Array; height: Uint8Array } {
+  const halfX = Math.floor(size / 2);
+  const bandX = Math.max(4, Math.round(size * 0.08));
+  const bandY = Math.max(3, Math.round(size * 0.045));
+
+  // Pass 1: narrow horizontal roll & seam blend
+  const albedoP1 = new Uint8Array(albedo.length);
+  const heightP1 = new Uint8Array(height.length);
+  for (let y = 0; y < size; y++) {
+    const rowOff = y * size;
+    const jitter = periodicHarmonic(y, size, 0.7);
+    const localBand = bandX * (0.82 + 0.18 * jitter);
+    for (let x = 0; x < size; x++) {
+      const rx = (x + halfX) % size;
+      const dist = Math.abs(x - halfX);
+      let w = 0;
+      if (dist < localBand) {
+        w = 0.5 + 0.5 * Math.cos((Math.PI * dist) / localBand);
+      }
+      const dstIdx = rowOff + x;
+      const rolledIdx = rowOff + rx;
+      heightP1[dstIdx] = Math.round(height[rolledIdx] * (1 - w) + height[dstIdx] * w);
+      const d3 = dstIdx * 3;
+      const r3 = rolledIdx * 3;
+      albedoP1[d3] = Math.round(albedo[r3] * (1 - w) + albedo[d3] * w);
+      albedoP1[d3 + 1] = Math.round(albedo[r3 + 1] * (1 - w) + albedo[d3 + 1] * w);
+      albedoP1[d3 + 2] = Math.round(albedo[r3 + 2] * (1 - w) + albedo[d3 + 2] * w);
+    }
+  }
+
+  // Pass 2: roll vertically so original top/bottom seam lands onto the mid-height mortar trough
+  const rollY = Math.max(1, Math.min(size - 1, mortarRowY));
+  const seamPosY = (size - rollY) % size;
+  const albedoP2 = new Uint8Array(albedo.length);
+  const heightP2 = new Uint8Array(height.length);
+
+  for (let y = 0; y < size; y++) {
+    const ry = (y + rollY) % size;
+    const rawDist = Math.abs(y - seamPosY);
+    const dist = Math.min(rawDist, size - rawDist);
+    let w = 0;
+    if (dist < bandY) {
+      w = 0.5 + 0.5 * Math.cos((Math.PI * dist) / bandY);
+    }
+    const dstRow = y * size;
+    const rolledRow = ry * size;
+    for (let x = 0; x < size; x++) {
+      const dstIdx = dstRow + x;
+      const rolledIdx = rolledRow + x;
+      heightP2[dstIdx] = Math.round(heightP1[rolledIdx] * (1 - w) + heightP1[dstIdx] * w);
       const d3 = dstIdx * 3;
       const r3 = rolledIdx * 3;
       albedoP2[d3] = Math.round(albedoP1[r3] * (1 - w) + albedoP1[d3] * w);
@@ -365,7 +529,13 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
   const roughnessMin = Math.max(0.04, Math.min(1, options.roughnessMin ?? 0.45));
   const roughnessMax = Math.max(roughnessMin, Math.min(1, options.roughnessMax ?? 0.88));
   const metalness = Math.max(0, Math.min(1, options.metalness ?? 0));
-  const tile = options.tile ?? true;
+  const seamMode: PackPbrSeamMode =
+    options.seamMode ?? (options.tile === false ? 'none' : 'toroidal');
+  const tile = seamMode !== 'none';
+  const maxKb =
+    options.maxKb !== undefined && Number.isFinite(options.maxKb) && options.maxKb > 0
+      ? options.maxKb
+      : undefined;
 
   await Promise.all([fs.stat(albedoInputPath), fs.stat(heightInputPath)]);
 
@@ -390,13 +560,30 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
   const lumBounds = options.mood ? MOOD_LUM_BOUNDS[options.mood] : DEFAULT_LUM_BOUNDS;
   clampAlbedoLuminance(albedoBuf, lumBounds);
 
+  const masonryInfo = analyzeMasonryStructure(heightBuf, size);
+  const warnings: string[] = [];
+
   const seamBefore = {
     albedo: measureSeamMetrics(albedoBuf, size, 3),
     height: measureSeamMetrics(heightBuf, size, 1),
   };
 
-  if (tile) {
+  if (seamMode === 'toroidal') {
+    if (masonryInfo.detected && options.seamMode === undefined) {
+      warnings.push(
+        `Detected periodic horizontal masonry/mortar courses (~${masonryInfo.courseCount} bands); consider --seam-mode masonry or --seam-mode none to avoid splitting courses along the 50% toroidal roll.`,
+      );
+    }
     const blended = applySeparableToroidalBlend(albedoBuf, heightBuf, size);
+    albedoBuf = blended.albedo;
+    heightBuf = blended.height;
+  } else if (seamMode === 'masonry') {
+    if (!masonryInfo.detected) {
+      warnings.push(
+        'Masonry seam mode requested, but no strong horizontal mortar courses were detected; rolled along the deepest mid-height trough.',
+      );
+    }
+    const blended = applyMasonrySeamBlend(albedoBuf, heightBuf, size, masonryInfo.mortarRowY);
     albedoBuf = blended.albedo;
     heightBuf = blended.height;
   }
@@ -415,7 +602,6 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
   const blurredHeight = await computeLocalMeanHeight(heightBuf, size, tile);
   const armBuf = packArmBuffer(heightBuf, blurredHeight, size, roughnessMin, roughnessMax, metalness);
 
-  const warnings: string[] = [];
   if (Math.abs(normalMeanRGB[0] - 128) > 2 || Math.abs(normalMeanRGB[1] - 128) > 2) {
     warnings.push(
       `Normal map mean XY (${normalMeanRGB[0]}, ${normalMeanRGB[1]}) deviates >2 LSB from neutral 128.`,
@@ -433,34 +619,105 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
   const norPath = path.join(texOutDir, norName);
   const armPath = path.join(texOutDir, armName);
 
-  const armSize = Math.min(512, size);
-  const armBase = sharp(Buffer.from(armBuf), {
-    raw: { width: size, height: size, channels: 3 },
-  });
-  const armPipeline =
-    armSize < size ? armBase.resize(armSize, armSize, { fit: 'fill' }) : armBase;
+  interface EncodeTier {
+    outSize: number;
+    armSize: number;
+    diffQuality: number;
+    norNearLossless: boolean;
+    norQuality: number;
+    armNearLossless: boolean;
+    armQuality: number;
+  }
 
-  await Promise.all([
-    sharp(Buffer.from(albedoBuf), { raw: { width: size, height: size, channels: 3 } })
-      .webp({ quality: 85, smartSubsample: true })
-      .toFile(diffPath),
-    sharp(Buffer.from(normalBuf), { raw: { width: size, height: size, channels: 3 } })
-      .webp({ nearLossless: true, quality: 65 })
-      .toFile(norPath),
-    armPipeline
-      .webp({ nearLossless: true, quality: 65 })
-      .toFile(armPath),
-  ]);
+  const defaultTier: EncodeTier = {
+    outSize: size,
+    armSize: Math.min(512, size),
+    diffQuality: 85,
+    norNearLossless: true,
+    norQuality: 65,
+    armNearLossless: true,
+    armQuality: 65,
+  };
 
-  const [diffStat, norStat, armStat] = await Promise.all([
-    fs.stat(diffPath),
-    fs.stat(norPath),
-    fs.stat(armPath),
-  ]);
-  const totalBytes = diffStat.size + norStat.size + armStat.size;
+  const encodeTiers: EncodeTier[] = [defaultTier];
+  if (maxKb !== undefined) {
+    encodeTiers.push(
+      { outSize: size, armSize: Math.min(512, size), diffQuality: 78, norNearLossless: true, norQuality: 45, armNearLossless: true, armQuality: 45 },
+      { outSize: size, armSize: Math.min(512, size), diffQuality: 74, norNearLossless: false, norQuality: 82, armNearLossless: false, armQuality: 80 },
+      { outSize: size, armSize: Math.min(384, size), diffQuality: 68, norNearLossless: false, norQuality: 74, armNearLossless: false, armQuality: 72 },
+    );
+    for (const candidateSize of [768, 512, 384, 256]) {
+      if (candidateSize < size) {
+        encodeTiers.push(
+          { outSize: candidateSize, armSize: Math.min(384, candidateSize), diffQuality: 74, norNearLossless: false, norQuality: 78, armNearLossless: false, armQuality: 76 },
+          { outSize: candidateSize, armSize: Math.min(256, candidateSize), diffQuality: 64, norNearLossless: false, norQuality: 68, armNearLossless: false, armQuality: 66 },
+        );
+      }
+    }
+    encodeTiers.push({
+      outSize: Math.min(256, size),
+      armSize: Math.min(128, size),
+      diffQuality: 55,
+      norNearLossless: false,
+      norQuality: 60,
+      armNearLossless: false,
+      armQuality: 58,
+    });
+  }
+
+  const maxBytes = maxKb !== undefined ? Math.round(maxKb * 1024) : Infinity;
+  let finalSize = size;
+  let totalBytes = 0;
+
+  for (let tIdx = 0; tIdx < encodeTiers.length; tIdx++) {
+    const tier = encodeTiers[tIdx];
+    const diffPipe = sharp(Buffer.from(albedoBuf), { raw: { width: size, height: size, channels: 3 } });
+    const norPipe = sharp(Buffer.from(normalBuf), { raw: { width: size, height: size, channels: 3 } });
+    const armPipe = sharp(Buffer.from(armBuf), { raw: { width: size, height: size, channels: 3 } });
+
+    const diffSized = tier.outSize < size ? diffPipe.resize(tier.outSize, tier.outSize, { fit: 'fill' }) : diffPipe;
+    const norSized = tier.outSize < size ? norPipe.resize(tier.outSize, tier.outSize, { fit: 'fill' }) : norPipe;
+    const armSized = tier.armSize < size ? armPipe.resize(tier.armSize, tier.armSize, { fit: 'fill' }) : armPipe;
+
+    const [diffBytesBuf, norBytesBuf, armBytesBuf] = await Promise.all([
+      diffSized.webp({ quality: tier.diffQuality, smartSubsample: true }).toBuffer(),
+      norSized
+        .webp(
+          tier.norNearLossless
+            ? { nearLossless: true, quality: tier.norQuality }
+            : { quality: tier.norQuality, smartSubsample: false },
+        )
+        .toBuffer(),
+      armSized
+        .webp(
+          tier.armNearLossless
+            ? { nearLossless: true, quality: tier.armQuality }
+            : { quality: tier.armQuality, smartSubsample: false },
+        )
+        .toBuffer(),
+    ]);
+
+    totalBytes = diffBytesBuf.length + norBytesBuf.length + armBytesBuf.length;
+    finalSize = tier.outSize;
+
+    if (totalBytes <= maxBytes || tIdx === encodeTiers.length - 1) {
+      await Promise.all([
+        fs.writeFile(diffPath, diffBytesBuf),
+        fs.writeFile(norPath, norBytesBuf),
+        fs.writeFile(armPath, armBytesBuf),
+      ]);
+      break;
+    }
+  }
+
+  if (maxKb !== undefined && totalBytes > maxBytes) {
+    warnings.push(
+      `Compressed PBR payload (${(totalBytes / 1024).toFixed(1)} KB) still exceeded --max-kb ${maxKb} at minimum quality tier.`,
+    );
+  }
 
   const resolutionLabel =
-    size === 1024 ? '1k' : size === 2048 ? '2k' : `${size}px`;
+    finalSize === 1024 ? '1k' : finalSize === 2048 ? '2k' : `${finalSize}px`;
 
   const manifest: AssetManifest = {
     id,
@@ -490,8 +747,11 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
     outputDir: texOutDir,
     manifestPath,
     manifest,
-    size,
+    size: finalSize,
     tiled: tile,
+    seamMode,
+    masonryDetected: masonryInfo.detected,
+    ...(maxKb !== undefined ? { maxKb } : {}),
     normalMeanRGB,
     seamBefore,
     seamAfter,

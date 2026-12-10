@@ -51,11 +51,33 @@ export interface SpecularAAOptions {
   wetRoughnessFloor?: number;
 }
 
+export interface FarWeatheringOptions {
+  /** Primary large-scale patina frequency in cycles per meter (default `0.09`, ~11 m period paired with a ~4 m harmonic). */
+  scale?: number;
+  /** Dual-scale albedo & roughness mottling strength in `[0, 1]` (default `0.24`). */
+  strength?: number;
+  /** Warm aged mineral/patina tint for high-octave regions (default `#c9b497`). */
+  warmTint?: THREE.ColorRepresentation;
+  /** Cool shaded mineral tint for low-octave regions (default `#8e9aa8`). */
+  coolTint?: THREE.ColorRepresentation;
+  /** Distant normal-map persistence floor at `100–175 m` so far architecture retains micro-contrast (default `0.30`). */
+  normalFloor?: number;
+}
+
+export interface CavityAoOptions {
+  /** Analytical darkening strength on downward-facing overhangs/cornices/eaves/soffits (`[0, 1]`, default `0.42`). */
+  undersideStrength?: number;
+}
+
 export interface SurfaceWeatheringOptions {
   triplanar?: TriplanarOptions;
   heightBand?: HeightBandOptions;
   slopeBlend?: SlopeBlendOptions;
   macroVariation?: MacroVariationOptions;
+  /** Long-range dual-scale (`3–18 m`) patina mottling & distant normal persistence floor (`100–175 m`). */
+  farWeathering?: FarWeatheringOptions;
+  /** Analytical overhang/cornice/soffit darkening that remains crisp beyond GTAO range. */
+  cavityAo?: CavityAoOptions;
   /** Normal-map specular anti-aliasing (defaults to `true` whenever `material.normalMap` or `heightBand` is present). */
   specularAA?: boolean | SpecularAAOptions;
   /** UV channel index for `material.aoMap` (default `0` so procedural geometries without `uv1` sample ARM AO from `uv0`). */
@@ -178,12 +200,22 @@ export function applySurfaceWeathering<
   const hasHeightBand = Boolean(opts.heightBand);
   const hasSlopeBlend = Boolean(opts.slopeBlend);
   const hasMacro = Boolean(opts.macroVariation);
+  const hasFarWeathering = Boolean(opts.farWeathering);
+  const hasCavityAo = Boolean(opts.cavityAo);
   const hasSpecularAA =
     opts.specularAA !== undefined
       ? opts.specularAA !== false
       : Boolean(material.normalMap || opts.heightBand);
 
-  if (!hasTriplanar && !hasHeightBand && !hasSlopeBlend && !hasMacro && !hasSpecularAA) {
+  if (
+    !hasTriplanar &&
+    !hasHeightBand &&
+    !hasSlopeBlend &&
+    !hasMacro &&
+    !hasFarWeathering &&
+    !hasCavityAo &&
+    !hasSpecularAA
+  ) {
     return material;
   }
 
@@ -195,11 +227,13 @@ export function applySurfaceWeathering<
     ensureRepeatWrapping(material.metalnessMap);
   }
 
-  const keyParts = ['sb_weather_v2'];
+  const keyParts = ['sb_weather_v3'];
   if (hasTriplanar) keyParts.push('tri');
   if (hasHeightBand) keyParts.push('hband');
   if (hasSlopeBlend) keyParts.push('slope');
   if (hasMacro) keyParts.push('macro');
+  if (hasFarWeathering) keyParts.push('far');
+  if (hasCavityAo) keyParts.push('cav');
   if (hasSpecularAA) keyParts.push('saa');
   const cacheKey = keyParts.join('_');
 
@@ -251,6 +285,21 @@ export function applySurfaceWeathering<
     };
   }
 
+  if (opts.farWeathering) {
+    uniforms.uScFarScale = { value: Math.max(opts.farWeathering.scale ?? 0.09, 1e-4) };
+    uniforms.uScFarStrength = {
+      value: THREE.MathUtils.clamp(opts.farWeathering.strength ?? 0.24, 0.0, 1.0),
+    };
+    uniforms.uScFarWarmTint = { value: new THREE.Color(opts.farWeathering.warmTint ?? '#c9b497') };
+    uniforms.uScFarCoolTint = { value: new THREE.Color(opts.farWeathering.coolTint ?? '#8e9aa8') };
+  }
+
+  if (opts.cavityAo) {
+    uniforms.uScCavityUnderside = {
+      value: THREE.MathUtils.clamp(opts.cavityAo.undersideStrength ?? 0.42, 0.0, 1.0),
+    };
+  }
+
   if (hasSpecularAA) {
     const saaOpts = typeof opts.specularAA === 'object' ? opts.specularAA : undefined;
     uniforms.uScSpecAaStrength = {
@@ -258,6 +307,13 @@ export function applySurfaceWeathering<
     };
     uniforms.uScWetRoughFloor = {
       value: THREE.MathUtils.clamp(saaOpts?.wetRoughnessFloor ?? 0.14, 0.04, 0.85),
+    };
+    uniforms.uScNormalFloor = {
+      value: THREE.MathUtils.clamp(
+        opts.farWeathering ? (opts.farWeathering.normalFloor ?? 0.30) : 0.22,
+        0.12,
+        0.95,
+      ),
     };
   }
 
@@ -355,14 +411,26 @@ varying vec3 vScWorldNormal;`,
         'uniform float uScMacroRoughJitter;',
       );
     }
+    if (hasFarWeathering) {
+      fragDecls.push(
+        'uniform float uScFarScale;',
+        'uniform float uScFarStrength;',
+        'uniform vec3 uScFarWarmTint;',
+        'uniform vec3 uScFarCoolTint;',
+      );
+    }
+    if (hasCavityAo) {
+      fragDecls.push('uniform float uScCavityUnderside;');
+    }
     if (hasSpecularAA) {
       fragDecls.push(
         'uniform float uScSpecAaStrength;',
         'uniform float uScWetRoughFloor;',
+        'uniform float uScNormalFloor;',
       );
     }
 
-    if (hasHeightBand || hasSlopeBlend || hasMacro) {
+    if (hasHeightBand || hasSlopeBlend || hasMacro || hasFarWeathering) {
       fragDecls.push(WEATHERING_GLSL_NOISE);
     }
     if (hasTriplanar) {
@@ -374,13 +442,25 @@ varying vec3 vScWorldNormal;`,
       fragDecls.join('\n'),
     );
 
+    const cavityAoGlsl = hasCavityAo
+      ? /* glsl */ `
+{
+  float scCavUnder = smoothstep( 0.05, -0.75, normalize( vScWorldNormal ).y );
+  float scCavFactor = clamp( 1.0 - scCavUnder * uScCavityUnderside, 0.22, 1.0 );
+  reflectedLight.indirectDiffuse *= scCavFactor;
+  #if defined( USE_ENVMAP ) && defined( STANDARD )
+    reflectedLight.indirectSpecular *= mix( 1.0, scCavFactor, 0.65 );
+  #endif
+}`
+      : '';
+
     // --- Fragment Triplanar Texture Sampling ---
     if (hasTriplanar) {
       const triObjectSpaceSaa = hasSpecularAA
         ? /* glsl */ `
   {
     float scNormalPerturb = length( normal - nonPerturbedNormal );
-    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, uScNormalFloor, 1.0 );
     normal = normalize( mix( nonPerturbedNormal, normal, scNormalAtten ) );
     float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
     roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
@@ -389,7 +469,7 @@ varying vec3 vScWorldNormal;`,
       const triTangentSpaceSaa = hasSpecularAA
         ? /* glsl */ `
     float scNormalPerturb = length( scNx.xy ) * scTriW.x + length( scNy.xy ) * scTriW.y + length( scNz.xy ) * scTriW.z;
-    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, uScNormalFloor, 1.0 );
     scNx.xy *= scNormalAtten;
     scNy.xy *= scNormalAtten;
     scNz.xy *= scNormalAtten;
@@ -400,7 +480,7 @@ varying vec3 vScWorldNormal;`,
         ? /* glsl */ `
   {
     float scNormalPerturb = length( normal - nonPerturbedNormal );
-    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, uScNormalFloor, 1.0 );
     normal = normalize( mix( nonPerturbedNormal, normal, scNormalAtten ) );
     float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
     roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
@@ -486,7 +566,7 @@ varying vec3 vScWorldNormal;`,
     float dotNV = saturate( dot( geometryNormal, geometryViewDir ) );
     reflectedLight.indirectSpecular *= computeSpecularOcclusion( dotNV, ambientOcclusion, material.roughness );
   #endif
-#endif`,
+#endif${cavityAoGlsl}`,
         );
     } else if (hasSpecularAA) {
       shader.fragmentShader = shader.fragmentShader.replace(
@@ -502,7 +582,7 @@ varying vec3 vScWorldNormal;`,
   normal = normalize( normalMatrix * normal );
   {
     float scNormalPerturb = length( normal - nonPerturbedNormal );
-    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, uScNormalFloor, 1.0 );
     normal = normalize( mix( nonPerturbedNormal, normal, scNormalAtten ) );
     float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
     roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
@@ -512,7 +592,7 @@ varying vec3 vScWorldNormal;`,
   mapN.xy *= normalScale;
   {
     float scNormalPerturb = length( mapN.xy );
-    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, uScNormalFloor, 1.0 );
     mapN.xy *= scNormalAtten;
     float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
     roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
@@ -522,12 +602,19 @@ varying vec3 vScWorldNormal;`,
   normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );
   {
     float scNormalPerturb = length( normal - nonPerturbedNormal );
-    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, 0.22, 1.0 );
+    float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, uScNormalFloor, 1.0 );
     normal = normalize( mix( nonPerturbedNormal, normal, scNormalAtten ) );
     float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
     roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
   }
 #endif`,
+      );
+    }
+
+    if (!hasTriplanar && hasCavityAo) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <aomap_fragment>',
+        `#include <aomap_fragment>${cavityAoGlsl}`,
       );
     }
 
@@ -546,6 +633,20 @@ float scMacroDelta = ( scMacroVal - 0.5 ) * 2.0;
 diffuseColor.rgb *= clamp( 1.0 + scMacroDelta * uScMacroStrength, 0.25, 1.75 );`);
       roughInject.push(/* glsl */ `
 roughnessFactor = clamp( roughnessFactor + scMacroDelta * uScMacroRoughJitter, 0.04, 1.0 );`);
+    }
+
+    if (hasFarWeathering) {
+      colorInject.push(/* glsl */ `
+float scFarCamDist = length( cameraPosition - vScWorldPos );
+float scFarDistWeight = mix( 0.35, 1.0, smoothstep( 12.0, 68.0, scFarCamDist ) );
+float scFarOctA = scFbm3( vScWorldPos * uScFarScale );
+float scFarOctB = scFbm3( vScWorldPos * ( uScFarScale * 2.75 ) + vec3( 31.4, 17.2, 43.9 ) );
+float scFarBlend = clamp( scFarOctA * 0.62 + scFarOctB * 0.38, 0.0, 1.0 );
+vec3 scFarPatina = mix( uScFarCoolTint, uScFarWarmTint, scFarBlend );
+float scFarLumaMod = clamp( 1.0 + ( scFarBlend - 0.5 ) * 1.15 * uScFarStrength * scFarDistWeight, 0.55, 1.45 );
+diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * ( scFarPatina / max( dot( scFarPatina, vec3( 0.2126, 0.7152, 0.0722 ) ), 0.15 ) ), uScFarStrength * 0.55 * scFarDistWeight ) * scFarLumaMod;`);
+      roughInject.push(/* glsl */ `
+roughnessFactor = clamp( roughnessFactor + ( 0.5 - scFarBlend ) * uScFarStrength * 0.42 * scFarDistWeight, 0.06, 1.0 );`);
     }
 
     if (hasSlopeBlend) {

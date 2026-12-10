@@ -7,6 +7,26 @@ export interface WaterOptions {
   mode?: WaterMode;
   waterLevel?: number;
   size?: [number, number] | { radius: number };
+  /**
+   * Optional custom planar `BufferGeometry` in local XY (`+Z` normal, rotated onto world XZ at `waterLevel`)
+   * so multi-channel pools (e.g. cruciform reflecting channels + central basins) share ONE `Reflector` pass.
+   * Supports an optional `aEdgeDist` float attribute (meters from coping) for shallow turquoise edge tint & dark meniscus.
+   */
+  geometry?: THREE.BufferGeometry;
+  /** Whether `dispose()` should also dispose a caller-supplied `geometry` (default `false` for custom geometry). */
+  disposeGeometry?: boolean;
+  /** Shallow turquoise edge transition distance in meters when `aEdgeDist` vertex attribute is present (default `0.85`). */
+  edgeWidth?: number;
+  /** Dark stone-contact meniscus width in meters when `aEdgeDist` is present (default `0.14`). */
+  meniscusWidth?: number;
+  /** Meniscus edge darkening factor in `[0, 1]` when `aEdgeDist` is present (default `0.42`). */
+  meniscusDarken?: number;
+  /** Optional custom uniforms merged into the water shader (e.g. physical aerial mist uniforms from `sky.ts`). */
+  fogUniforms?: Record<string, THREE.IUniform<unknown>>;
+  /** Optional GLSL declarations injected into the fragment header for custom aerial mist. */
+  fogParsFragment?: string;
+  /** Optional GLSL snippet replacing `#include <fog_fragment>` so custom aerial mist blends seamlessly with water. */
+  fogFragment?: string;
   deepColor?: THREE.ColorRepresentation;
   shallowColor?: THREE.ColorRepresentation;
   roughness?: number;
@@ -199,6 +219,7 @@ function createReflectivePool(
   geometry: THREE.BufferGeometry,
   halfSize: [number, number],
   isCircle: boolean,
+  ownsGeometry: boolean,
 ): WaterHandle {
   const waterLevel = opts.waterLevel ?? 0;
   const deepColor = new THREE.Color(opts.deepColor ?? '#0a2533');
@@ -208,6 +229,10 @@ function createReflectivePool(
   const waveScale = opts.waveScale ?? 1.0;
   const caustics = opts.caustics ?? false;
   const shoreFoam = opts.shoreFoam ?? false;
+  const hasEdgeDist = Boolean(geometry.getAttribute('aEdgeDist'));
+  const edgeWidth = Math.max(opts.edgeWidth ?? 0.85, 0.05);
+  const meniscusWidth = Math.max(opts.meniscusWidth ?? 0.14, 0.005);
+  const meniscusDarken = THREE.MathUtils.clamp(opts.meniscusDarken ?? 0.42, 0, 0.9);
   const isSecondary = opts.secondary ?? false;
   const hasExplicitTexSize = opts.reflectionTextureSize !== undefined;
   const reflectionScale = THREE.MathUtils.clamp(
@@ -232,6 +257,9 @@ function createReflectivePool(
   const sunColor = new THREE.Color(opts.sunColor ?? '#fff4e0');
   const opacity = THREE.MathUtils.clamp(opts.opacity ?? 0.96, 0.1, 1.0);
 
+  const fogParsFrag = opts.fogParsFragment ?? '';
+  const fogFragReplacement = opts.fogFragment ?? '#include <fog_fragment>';
+
   const reflectorShader = {
     name: 'StageblockReflectivePoolShader',
     uniforms: THREE.UniformsUtils.merge([
@@ -252,10 +280,14 @@ function createReflectivePool(
         uShoreFoam: { value: shoreFoam ? 1.0 : 0.0 },
         uHalfSize: { value: new THREE.Vector2(Math.max(halfSize[0], 0.1), Math.max(halfSize[1], 0.1)) },
         uIsCircle: { value: isCircle ? 1.0 : 0.0 },
+        uEdgeWidth: { value: edgeWidth },
+        uMeniscusWidth: { value: meniscusWidth },
+        uMeniscusDarken: { value: meniscusDarken },
         uOpacity: { value: opacity },
       },
     ]),
     vertexShader: /* glsl */ `
+      ${hasEdgeDist ? 'attribute float aEdgeDist; varying float vEdgeDist;' : ''}
       uniform mat4 textureMatrix;
       varying vec4 vReflectUv;
       varying vec3 vWorldPos;
@@ -266,6 +298,7 @@ function createReflectivePool(
       #include <logdepthbuf_pars_vertex>
 
       void main() {
+        ${hasEdgeDist ? 'vEdgeDist = aEdgeDist;' : ''}
         vLocalPos = position.xy;
         vReflectUv = textureMatrix * vec4( position, 1.0 );
         vec4 worldPosition = modelMatrix * vec4( position, 1.0 );
@@ -278,6 +311,7 @@ function createReflectivePool(
       }
     `,
     fragmentShader: /* glsl */ `
+      ${hasEdgeDist ? 'varying float vEdgeDist;' : ''}
       uniform sampler2D tDiffuse;
       uniform vec3 color;
       uniform float uTime;
@@ -292,6 +326,9 @@ function createReflectivePool(
       uniform float uShoreFoam;
       uniform vec2 uHalfSize;
       uniform float uIsCircle;
+      uniform float uEdgeWidth;
+      uniform float uMeniscusWidth;
+      uniform float uMeniscusDarken;
       uniform float uOpacity;
 
       varying vec4 vReflectUv;
@@ -301,6 +338,7 @@ function createReflectivePool(
       #include <common>
       #include <fog_pars_fragment>
       #include <logdepthbuf_pars_fragment>
+      ${fogParsFrag}
 
       ${SHARED_WATER_HELPERS}
 
@@ -332,11 +370,18 @@ function createReflectivePool(
           scWaterSanitize( reflRaw.b )
         );
 
-        // Edge proximity for shallow tint & optional shore foam
-        float edgeNorm = uIsCircle > 0.5
+        // Edge proximity for shallow turquoise tint, dark stone-contact meniscus, & optional shore foam
+        ${
+          hasEdgeDist
+            ? `float edgeNorm = 1.0 - smoothstep( 0.0, uEdgeWidth, max( vEdgeDist, 0.0 ) );
+        float shallowFactor = edgeNorm;
+        float meniscusMask = 1.0 - smoothstep( 0.0, uMeniscusWidth, max( vEdgeDist, 0.0 ) );`
+            : `float edgeNorm = uIsCircle > 0.5
           ? clamp( length( vLocalPos ) / max( uHalfSize.x, 0.1 ), 0.0, 1.0 )
           : max( abs( vLocalPos.x ) / max( uHalfSize.x, 0.1 ), abs( vLocalPos.y ) / max( uHalfSize.y, 0.1 ) );
         float shallowFactor = smoothstep( 0.55, 1.0, edgeNorm );
+        float meniscusMask = 0.0;`
+        }
 
         vec3 waterBody = mix( uDeepColor, uShallowColor, shallowFactor * 0.7 + 0.15 );
 
@@ -351,6 +396,9 @@ function createReflectivePool(
         fresnel *= ( 1.0 - uRoughness * 0.55 );
 
         vec3 col = mix( waterBody, reflColor * color, fresnel );
+        if ( meniscusMask > 0.001 ) {
+          col *= ( 1.0 - meniscusMask * uMeniscusDarken );
+        }
 
         // Coupled crisp sun specular highlight
         vec3 L = normalize( uSunDir );
@@ -371,7 +419,7 @@ function createReflectivePool(
 
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
-        #include <fog_fragment>
+        ${fogFragReplacement}
       }
     `,
   };
@@ -386,6 +434,12 @@ function createReflectivePool(
   });
 
   const mat = reflector.material as THREE.ShaderMaterial;
+  // Attach live reference to custom fogUniforms AFTER Reflector clones shader uniforms
+  if (opts.fogUniforms) {
+    for (const [k, u] of Object.entries(opts.fogUniforms)) {
+      mat.uniforms[k] = u;
+    }
+  }
   mat.fog = true;
   mat.transparent = opacity < 0.999;
   mat.depthWrite = true;
@@ -433,12 +487,30 @@ function createReflectivePool(
       }
     }
 
-    reflector.camera.layers.mask = camera.layers.mask;
+    const prevCamMask = camera.layers.mask;
     for (let i = 0; i < excludeLayers.length; i++) {
-      reflector.camera.layers.disable(excludeLayers[i]);
+      camera.layers.disable(excludeLayers[i]);
     }
+    try {
+      const reflCompat = reflector as Reflector & {
+        camera?: THREE.PerspectiveCamera;
+        getReflectionCamera?: (cam?: THREE.Camera) => THREE.PerspectiveCamera;
+      };
+      const virtualCam =
+        typeof reflCompat.getReflectionCamera === 'function'
+          ? reflCompat.getReflectionCamera(camera)
+          : reflCompat.camera;
+      if (virtualCam) {
+        virtualCam.layers.mask = camera.layers.mask;
+        for (let i = 0; i < excludeLayers.length; i++) {
+          virtualCam.layers.disable(excludeLayers[i]);
+        }
+      }
 
-    rawOnBeforeRender.call(this, renderer, scene, camera, geom, material, group);
+      rawOnBeforeRender.call(this, renderer, scene, camera, geom, material, group);
+    } finally {
+      camera.layers.mask = prevCamMask;
+    }
     hasRenderedOnce = true;
   };
 
@@ -463,7 +535,9 @@ function createReflectivePool(
       mat.uniforms.uTime.value = simTime;
     },
     dispose() {
-      geometry.dispose();
+      if (ownsGeometry) {
+        geometry.dispose();
+      }
       reflector.dispose();
     },
   };
@@ -585,6 +659,7 @@ function createOpenSea(
   geometry: THREE.BufferGeometry,
   halfSize: [number, number],
   isCircle: boolean,
+  ownsGeometry: boolean,
 ): WaterHandle {
   const waterLevel = opts.waterLevel ?? 0;
   const deepColor = new THREE.Color(opts.deepColor ?? '#072035');
@@ -602,7 +677,10 @@ function createOpenSea(
   const skyTopColor = new THREE.Color(opts.skyTopColor ?? '#2f5b8c');
   const opacity = THREE.MathUtils.clamp(opts.opacity ?? 0.98, 0.1, 1.0);
 
-  const uniforms = THREE.UniformsUtils.merge([
+  const fogParsFrag = opts.fogParsFragment ?? '';
+  const fogFragReplacement = opts.fogFragment ?? '#include <fog_fragment>';
+
+  const uniforms: Record<string, THREE.IUniform<unknown>> = THREE.UniformsUtils.merge([
     THREE.UniformsLib.fog,
     {
       uTime: { value: 0 },
@@ -624,6 +702,11 @@ function createOpenSea(
       uOpacity: { value: opacity },
     },
   ]);
+  if (opts.fogUniforms) {
+    for (const [k, u] of Object.entries(opts.fogUniforms)) {
+      uniforms[k] = u;
+    }
+  }
 
   const material = new THREE.ShaderMaterial({
     name: 'StageblockOpenSeaShader',
@@ -728,6 +811,7 @@ function createOpenSea(
       #include <common>
       #include <fog_pars_fragment>
       #include <logdepthbuf_pars_fragment>
+      ${fogParsFrag}
 
       ${SHARED_WATER_HELPERS}
 
@@ -806,7 +890,7 @@ function createOpenSea(
 
         gl_FragColor = vec4( max( col, vec3( 0.0 ) ), uOpacity );
 
-        #include <fog_fragment>
+        ${fogFragReplacement}
       }
     `,
   });
@@ -832,7 +916,9 @@ function createOpenSea(
       material.uniforms.uTime.value = simTime;
     },
     dispose() {
-      geometry.dispose();
+      if (ownsGeometry) {
+        geometry.dispose();
+      }
       material.dispose();
     },
   };
@@ -846,8 +932,26 @@ export function createWater(opts: WaterOptions = {}): WaterHandle {
   let geometry: THREE.BufferGeometry;
   let halfSize: [number, number];
   let isCircle = false;
+  let ownsGeometry = true;
 
-  if (Array.isArray(sizeSpec)) {
+  if (opts.geometry) {
+    geometry = opts.geometry;
+    ownsGeometry = opts.disposeGeometry ?? false;
+    if (!geometry.boundingBox) {
+      geometry.computeBoundingBox();
+    }
+    if (geometry.boundingBox && !geometry.boundingBox.isEmpty()) {
+      const bb = geometry.boundingBox;
+      halfSize = [
+        Math.max(0.5, (bb.max.x - bb.min.x) * 0.5),
+        Math.max(0.5, (bb.max.y - bb.min.y) * 0.5),
+      ];
+    } else if (Array.isArray(sizeSpec)) {
+      halfSize = [Math.max(sizeSpec[0], 0.5) * 0.5, Math.max(sizeSpec[1], 0.5) * 0.5];
+    } else {
+      halfSize = [Math.max(sizeSpec.radius, 0.5), Math.max(sizeSpec.radius, 0.5)];
+    }
+  } else if (Array.isArray(sizeSpec)) {
     const w = Math.max(sizeSpec[0], 0.5);
     const d = Math.max(sizeSpec[1], 0.5);
     halfSize = [w * 0.5, d * 0.5];
@@ -866,7 +970,7 @@ export function createWater(opts: WaterOptions = {}): WaterHandle {
   }
 
   if (mode === 'reflective-pool') {
-    return createReflectivePool(opts, geometry, halfSize, isCircle);
+    return createReflectivePool(opts, geometry, halfSize, isCircle, ownsGeometry);
   }
-  return createOpenSea(opts, geometry, halfSize, isCircle);
+  return createOpenSea(opts, geometry, halfSize, isCircle, ownsGeometry);
 }

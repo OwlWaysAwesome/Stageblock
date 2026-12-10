@@ -115,6 +115,8 @@ export interface LoadModelOptions {
   role?: 'hero' | 'support' | 'prop' | 'foliage' | 'terrain' | 'water' | 'collider' | 'atmosphere';
   /** Optional collision hull shape written to `object.userData.stageblock`. */
   boundsShape?: 'box' | 'cylinder';
+  /** Exclude model subtree from GTAO depth/normal prepass (for shader-clipped / cutaway meshes). */
+  excludeFromGtao?: boolean;
   allowFloat?: boolean;
   allowOverlap?: boolean;
 }
@@ -360,6 +362,7 @@ export async function loadModel(
     ...existingMeta,
     ...(opts.role !== undefined ? { role: opts.role } : {}),
     ...(opts.boundsShape !== undefined ? { boundsShape: opts.boundsShape } : {}),
+    ...(opts.excludeFromGtao !== undefined ? { excludeFromGtao: opts.excludeFromGtao } : {}),
     ...(opts.allowFloat !== undefined ? { allowFloat: opts.allowFloat } : {}),
     ...(opts.allowOverlap !== undefined ? { allowOverlap: opts.allowOverlap } : {}),
   };

@@ -24,21 +24,40 @@ export interface StageStats {
   p5Fps: number;
 }
 
+export interface OpticalPassOptions {
+  /** Luma-weighted silver-halide film grain amplitude (default `0.028`). */
+  grain?: number;
+  /** Natural optical lens vignette strength (default `0.24`). */
+  vignette?: number;
+  /** Peripheral-only lateral chromatic aberration shift in UV units (default `0.0018`). */
+  chroma?: number;
+}
+
 export interface StageHandle {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
   composer: EffectComposer;
+  /** Optional `GTAOPass` instance when `gtao: true` (null if GTAO was disabled at creation). */
+  readonly gtaoPass: GTAOPass | null;
+  /** Optional post-tone-mapping `opticalPass` when `optical` is enabled. */
+  readonly opticalPass: ShaderPass | null;
   gltfLoader: GLTFLoader;
   stats: StageStats;
+  /** Toggle GTAO pass cleanly without rebuilding `composer`. */
+  setGtaoEnabled(enabled: boolean): void;
   /** Render the full post-processed Hero frame at (width, height) either to screen (target=null) or into a WebGLRenderTarget. Updates stats cleanly across all passes. */
   renderHero(target?: THREE.WebGLRenderTarget | null, width?: number, height?: number): void;
+  /** Deterministically step simulation & render a single frame at exact `timeSec` (pauses live `rAF` cleanly for headless cinema capture). */
+  renderFrame(timeSec: number): void;
   /** Register per-frame update callback; returns unsubscribe function. */
   onTick(fn: (dt: number, elapsed: number) => void): () => void;
   /** Override the main render hook (used by lens.ts when ?lens=sheet/clay/ortho is active). Pass null to restore default renderHero(). */
   setRenderOverride(fn: ((dt: number, elapsed: number) => void) | null): void;
   /** Start the rAF loop. */
   start(): void;
+  /** Pause the rAF loop without disposing renderer resources. */
+  pause(): void;
   /** Cleanly dispose renderer, composer, targets, listeners. */
   dispose(): void;
 }
@@ -56,6 +75,8 @@ export interface StageOptions {
   bloomThreshold?: number;
   bloomStrength?: number;
   bloomRadius?: number;
+  /** Optional final cinema optical pass after `OutputPass` (luma-weighted grain, vignette, peripheral lateral chromatic aberration). */
+  optical?: boolean | OpticalPassOptions;
   shadows?: boolean;
   toneMapping?: THREE.ToneMapping;
 }
@@ -110,6 +131,69 @@ const BlitCopyShader = {
     varying vec2 vUv;
     void main() {
       gl_FragColor = texture2D(tDiffuse, vUv);
+    }
+  `,
+};
+
+const OpticalFinishShader = {
+  name: 'StageblockOpticalPassShader',
+  uniforms: {
+    tDiffuse: { value: null as THREE.Texture | null },
+    uTime: { value: 0 },
+    uGrain: { value: 0.028 },
+    uVignette: { value: 0.24 },
+    uChroma: { value: 0.0018 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float uTime;
+    uniform float uGrain;
+    uniform float uVignette;
+    uniform float uChroma;
+    varying vec2 vUv;
+
+    float sbOpticalHash(vec2 p) {
+      vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+
+    void main() {
+      vec2 centered = vUv - 0.5;
+      float r2 = dot(centered, centered);
+
+      // Peripheral-only lateral chromatic aberration (zero center blur)
+      float edgeMask = smoothstep(0.08, 0.45, r2);
+      vec2 caShift = centered * (uChroma * edgeMask * 2.2);
+      vec4 base = texture2D(tDiffuse, vUv);
+      vec3 col = base.rgb;
+      if (uChroma > 0.00001 && edgeMask > 0.001) {
+        col.r = texture2D(tDiffuse, clamp(vUv + caShift, vec2(0.001), vec2(0.999))).r;
+        col.b = texture2D(tDiffuse, clamp(vUv - caShift, vec2(0.001), vec2(0.999))).b;
+      }
+
+      // Natural cos^4-inspired optical vignette
+      if (uVignette > 0.0001) {
+        float vig = clamp(1.0 - r2 * (uVignette * 2.1), 0.35, 1.0);
+        col *= vig;
+      }
+
+      // Luma-weighted silver-halide grain (strongest in midtones, quiet in crushed blacks & specular whites)
+      if (uGrain > 0.0001) {
+        float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        float midtoneWeight = 4.0 * luma * (1.0 - luma);
+        float n = sbOpticalHash(gl_FragCoord.xy + fract(uTime * 17.13) * 197.3) - 0.5;
+        col += vec3(n * uGrain * (0.35 + 0.65 * midtoneWeight));
+      }
+
+      gl_FragColor = vec4(clamp(col, 0.0, 1.0), base.a);
     }
   `,
 };
@@ -290,43 +374,41 @@ export function createStage(opts: StageOptions = {}): StageHandle {
       );
     };
 
-    // Exclude atmosphere / non-depth-writing transparent volumes from GTAO G-buffer
-    const rawOverrideVisibility = gtaoPass.overrideVisibility.bind(gtaoPass);
-    gtaoPass.overrideVisibility = () => {
-      rawOverrideVisibility();
+    // Version-safe GTAO prepass filter (works across three@0.174..0.187+ without touching renamed overrideVisibility):
+    // Hides excludeFromGtao subtrees, atmosphere, alpha-cutout foliage, and non-depth-writing transparent volumes.
+    const rawGtaoRender = gtaoPass.render.bind(gtaoPass);
+    gtaoPass.render = (ren, writeBuf, readBuf, deltaTime, maskActive) => {
+      const hiddenForGtao: THREE.Object3D[] = [];
       scene.traverse((obj) => {
         if (!obj.visible) return;
-        const meta = obj.userData?.stageblock as { role?: string } | undefined;
-        if (meta?.role === 'atmosphere') {
+        const meta = obj.userData?.stageblock as
+          | { role?: string; excludeFromGtao?: boolean }
+          | undefined;
+        if (
+          meta?.excludeFromGtao === true ||
+          meta?.role === 'atmosphere' ||
+          meta?.role === 'foliage'
+        ) {
+          hiddenForGtao.push(obj);
           obj.visible = false;
           return;
         }
         if ((obj as THREE.Mesh).isMesh) {
           const mat = (obj as THREE.Mesh).material;
-          if (!Array.isArray(mat) && mat && mat.transparent && mat.depthWrite === false) {
+          const isTransparentNoDepth = Array.isArray(mat)
+            ? mat.length > 0 && mat.every((m) => Boolean(m && m.transparent && m.depthWrite === false))
+            : Boolean(mat && mat.transparent && mat.depthWrite === false);
+          if (isTransparentNoDepth) {
+            hiddenForGtao.push(obj);
             obj.visible = false;
           }
-        }
-      });
-    };
-
-    // Hide alpha-cutout foliage cards during GTAOPass so solid card quads never stamp grey AO ghosts
-    const rawGtaoRender = gtaoPass.render.bind(gtaoPass);
-    gtaoPass.render = (ren, writeBuf, readBuf, deltaTime, maskActive) => {
-      const hiddenFoliage: THREE.Object3D[] = [];
-      scene.traverse((obj) => {
-        if (!obj.visible) return;
-        const meta = obj.userData?.stageblock as { role?: string } | undefined;
-        if (meta?.role === 'foliage') {
-          hiddenFoliage.push(obj);
-          obj.visible = false;
         }
       });
       try {
         rawGtaoRender(ren, writeBuf, readBuf, deltaTime, maskActive);
       } finally {
-        for (let i = 0; i < hiddenFoliage.length; i++) {
-          hiddenFoliage[i].visible = true;
+        for (let i = 0; i < hiddenForGtao.length; i++) {
+          hiddenForGtao[i].visible = true;
         }
       }
     };
@@ -350,6 +432,16 @@ export function createStage(opts: StageOptions = {}): StageHandle {
 
   const outputPass = new OutputPass();
   composer.addPass(outputPass);
+
+  let opticalPass: ShaderPass | null = null;
+  if (opts.optical) {
+    const optCfg = typeof opts.optical === 'object' ? opts.optical : {};
+    opticalPass = new ShaderPass(OpticalFinishShader);
+    opticalPass.uniforms.uGrain.value = THREE.MathUtils.clamp(optCfg.grain ?? 0.028, 0, 0.25);
+    opticalPass.uniforms.uVignette.value = THREE.MathUtils.clamp(optCfg.vignette ?? 0.24, 0, 1.0);
+    opticalPass.uniforms.uChroma.value = THREE.MathUtils.clamp(optCfg.chroma ?? 0.0018, 0, 0.02);
+    composer.addPass(opticalPass);
+  }
 
   // Fullscreen triangle blit for copying composer.readBuffer -> external target cleanly
   const blitGeometry = new THREE.BufferGeometry();
@@ -478,6 +570,7 @@ export function createStage(opts: StageOptions = {}): StageHandle {
   let rafId: number | null = null;
   let lastTimestamp = 0;
   let startTimestamp = 0;
+  let lastManualTimeSec: number | null = null;
   let disposed = false;
 
   const frameWindowMs: number[] = [];
@@ -524,6 +617,10 @@ export function createStage(opts: StageOptions = {}): StageHandle {
 
     const dt = Math.min(Math.max(rawMs / 1000, 0), 0.1);
     const elapsed = (now - startTimestamp) / 1000;
+
+    if (opticalPass) {
+      opticalPass.uniforms.uTime.value = elapsed;
+    }
 
     for (const fn of tickCallbacks) {
       fn(dt, elapsed);
@@ -586,10 +683,69 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     renderOverride = fn;
   }
 
+  function setGtaoEnabled(enabled: boolean): void {
+    if (gtaoPass) {
+      gtaoPass.enabled = enabled;
+    }
+  }
+
+  function pause(): void {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+
+  function renderFrame(timeSec: number): void {
+    if (disposed) return;
+    // Pause live rAF cleanly so offline frame stepping is 100% deterministic
+    pause();
+
+    const safeTime = Number.isFinite(timeSec) ? Math.max(0, timeSec) : 0;
+    const dt =
+      lastManualTimeSec !== null ? Math.min(Math.max(safeTime - lastManualTimeSec, 0), 0.25) : 0;
+    lastManualTimeSec = safeTime;
+
+    if (opticalPass) {
+      opticalPass.uniforms.uTime.value = safeTime;
+    }
+
+    for (const fn of tickCallbacks) {
+      fn(dt, safeTime);
+    }
+
+    heroFlushedThisFrame = false;
+    if (renderOverride) {
+      resetRenderAccumulators();
+      const t0 = performance.now();
+      renderOverride(dt, safeTime);
+      const cpuMs = performance.now() - t0;
+      if (!heroFlushedThisFrame) {
+        flushRenderStats(cpuMs);
+      }
+    } else {
+      renderHero();
+    }
+  }
+
+  // Expose deterministic renderFrame hook on window.__stageblock for `stageblock record`
+  const stageWindow = window as unknown as {
+    __stageblock?: Record<string, unknown>;
+  };
+  if (!stageWindow.__stageblock) {
+    stageWindow.__stageblock = {
+      renderFrame,
+      getStats: () => ({ ...stats }),
+    };
+  } else {
+    stageWindow.__stageblock.renderFrame = renderFrame;
+  }
+
   function start(): void {
     if (disposed || rafId !== null) return;
     lastTimestamp = 0;
     startTimestamp = 0;
+    lastManualTimeSec = null;
     recordedFrames = 0;
     frameWindowMs.length = 0;
     rafId = window.requestAnimationFrame(tick);
@@ -619,14 +775,21 @@ export function createStage(opts: StageOptions = {}): StageHandle {
 
     if (gtaoPass) {
       gtaoPass.dispose();
-      gtaoPass.gtaoMaterial.dispose();
-      gtaoPass.blendMaterial.dispose();
+      const gtaoCompat = gtaoPass as unknown as {
+        gtaoMaterial?: THREE.Material;
+        blendMaterial?: THREE.Material;
+      };
+      gtaoCompat.gtaoMaterial?.dispose();
+      gtaoCompat.blendMaterial?.dispose();
     }
     sanitizePass.dispose();
     if (bloomPass) {
       bloomPass.dispose();
     }
     outputPass.dispose();
+    if (opticalPass) {
+      opticalPass.dispose();
+    }
     composer.dispose();
     blitGeometry.dispose();
     blitMaterial.dispose();
@@ -645,12 +808,17 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     scene,
     camera,
     composer,
+    gtaoPass,
+    opticalPass,
     gltfLoader,
     stats,
+    setGtaoEnabled,
     renderHero,
+    renderFrame,
     onTick,
     setRenderOverride,
     start,
+    pause,
     dispose,
   };
 }

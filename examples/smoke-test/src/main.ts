@@ -2,7 +2,10 @@ import * as THREE from 'three';
 import {
   createStage,
   createCoupledRig,
+  createPhysicalSky,
+  createInteriorPortalController,
   createWater,
+  loadVolumetricFoliage,
   attachDirectorLens,
   loadPbrMaterial,
   loadModel,
@@ -20,12 +23,16 @@ import {
 
 const params = new URLSearchParams(window.location.search);
 const presetParam = params.get('preset');
-const presetMode: 'golden' | 'nocturnal' | 'gallery' =
+const presetMode: 'golden' | 'nocturnal' | 'gallery' | 'monument' | 'portal' =
   presetParam === 'nocturnal'
     ? 'nocturnal'
     : presetParam === 'gallery'
       ? 'gallery'
-      : 'golden';
+      : presetParam === 'monument'
+        ? 'monument'
+        : presetParam === 'portal'
+          ? 'portal'
+          : 'golden';
 
 const rawMaxDrawCalls = params.get('maxDrawCalls');
 const customMaxDrawCalls =
@@ -772,11 +779,569 @@ async function runGalleryPreset(): Promise<void> {
   stage.start();
 }
 
+/**
+ * Helper building a single-draw-call cruciform multi-basin water plane in local XY
+ * (`+Z` normal for Reflector) with an accurate `aEdgeDist` vertex attribute (meters to nearest stone coping).
+ */
+function buildCruciformPoolGeometry(
+  mainLen: number,
+  mainW: number,
+  crossLen: number,
+  crossW: number,
+): THREE.BufferGeometry {
+  const segsX = 24;
+  const segsY = 40;
+  const parts: Array<{ cx: number; cy: number; w: number; h: number }> = [
+    { cx: 0, cy: 0, w: mainW, h: mainLen },
+    { cx: -crossLen * 0.25 - mainW * 0.25, cy: 0, w: (crossLen - mainW) * 0.5, h: crossW },
+    { cx: crossLen * 0.25 + mainW * 0.25, cy: 0, w: (crossLen - mainW) * 0.5, h: crossW },
+  ];
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const edgeDists: number[] = [];
+  const indices: number[] = [];
+  let vBase = 0;
+
+  for (const p of parts) {
+    const nx = p.w > p.h ? segsY : segsX;
+    const ny = p.h > p.w ? segsY : segsX;
+    for (let iy = 0; iy <= ny; iy++) {
+      const fy = iy / ny;
+      const ly = p.cy - p.h * 0.5 + fy * p.h;
+      for (let ix = 0; ix <= nx; ix++) {
+        const fx = ix / nx;
+        const lx = p.cx - p.w * 0.5 + fx * p.w;
+        positions.push(lx, ly, 0);
+        normals.push(0, 0, 1);
+        uvs.push(fx, fy);
+
+        // Distance to nearest coping edge of the cruciform union
+        const dMain = Math.min(mainW * 0.5 - Math.abs(lx), mainLen * 0.5 - Math.abs(ly));
+        const dCross = Math.min(crossLen * 0.5 - Math.abs(lx), crossW * 0.5 - Math.abs(ly));
+        edgeDists.push(Math.max(0, Math.max(dMain, dCross)));
+      }
+    }
+    const stride = nx + 1;
+    for (let iy = 0; iy < ny; iy++) {
+      for (let ix = 0; ix < nx; ix++) {
+        const a = vBase + iy * stride + ix;
+        const b = a + 1;
+        const c = a + stride;
+        const d = c + 1;
+        indices.push(a, b, c, b, d, c);
+      }
+    }
+    vBase += (nx + 1) * (ny + 1);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('aEdgeDist', new THREE.Float32BufferAttribute(edgeDists, 1));
+  geo.setIndex(indices);
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+async function runMonumentPreset(): Promise<void> {
+  // =========================================================================
+  // PRESET D (v0.5.0): LONG-RANGE ARCHITECTURAL MONUMENT + PHYSICAL SKY +
+  // CRUCIFORM MULTI-BASIN WATER + VOLUMETRIC FOLIAGE + FAR WEATHERING + OPTICAL
+  // =========================================================================
+  const timeParam = Number(params.get('time') ?? '0.72');
+  const initialTime = Number.isFinite(timeParam) ? THREE.MathUtils.clamp(timeParam, 0, 1) : 0.72;
+
+  const stage = createStage({
+    container,
+    fov: 38,
+    near: 0.25,
+    far: 550,
+    exposure: 1.0,
+    gtao: true,
+    gtaoScale: 0.5,
+    bloom: true,
+    bloomThreshold: 1.2,
+    bloomStrength: 0.2,
+    optical: { grain: 0.022, vignette: 0.22, chroma: 0.0014 },
+    shadows: true,
+  });
+
+  const sky = createPhysicalSky(stage, {
+    time: initialTime,
+    envIntensity: 0.85,
+    mistStartDist: 100,
+    mistEndDist: 250,
+    mistMaxOpacity: 0.45,
+    mistHeightFalloff: 32,
+  });
+
+  const [sandstoneLoaded, courtyardLoaded] = await Promise.all([
+    loadPbrMaterial(STONE_MANIFEST, {
+      color: '#e5d4c0',
+      aoMapIntensity: 0.85,
+      weathering: {
+        triplanar: { scale: 0.35 },
+        farWeathering: {
+          scale: 0.08,
+          strength: 0.24,
+          warmTint: '#d6be9c',
+          coolTint: '#8f9cac',
+          normalFloor: 0.32,
+        },
+        cavityAo: { undersideStrength: 0.44 },
+      },
+    }),
+    loadPbrMaterial(STONE_MANIFEST, {
+      color: '#a89f92',
+      weathering: {
+        triplanar: { scale: 0.28 },
+        farWeathering: { scale: 0.06, strength: 0.18, normalFloor: 0.28 },
+      },
+    }),
+  ]);
+
+  sky.applyAerialMist(sandstoneLoaded.material);
+  sky.applyAerialMist(courtyardLoaded.material);
+
+  const ground = new THREE.Mesh(
+    new THREE.BoxGeometry(240, 0.4, 260),
+    courtyardLoaded.material,
+  );
+  ground.name = 'monument_plaza_ground';
+  ground.position.set(0, -0.2, 20);
+  ground.receiveShadow = true;
+  setStageblockMeta(ground, { role: 'terrain' });
+  stage.scene.add(ground);
+
+  // Monument centerpiece at z = -45 (viewed across a 95m reflecting-pool sightline)
+  const heroRoot = new THREE.Group();
+  heroRoot.name = 'grand_monument';
+  stage.scene.add(heroRoot);
+
+  const plinth = new THREE.Mesh(new THREE.BoxGeometry(34, 3.2, 34), sandstoneLoaded.material);
+  plinth.name = 'monument_plinth';
+  plinth.castShadow = true;
+  plinth.receiveShadow = true;
+  heroRoot.add(plinth);
+  place(plinth).on(ground, { x: 0, z: -45, role: 'hero' });
+
+  const mainMass = new THREE.Mesh(new THREE.BoxGeometry(22, 16, 22), sandstoneLoaded.material);
+  mainMass.name = 'monument_sanctum';
+  mainMass.castShadow = true;
+  mainMass.receiveShadow = true;
+  heroRoot.add(mainMass);
+  place(mainMass).on(plinth, { x: 0, z: -45, role: 'hero' });
+
+  // Deep overhanging cornice eave demonstrating analytical cavityAo underside contrast beyond GTAO range
+  const cornice = new THREE.Mesh(new THREE.BoxGeometry(25.2, 1.3, 25.2), sandstoneLoaded.material);
+  cornice.name = 'monument_cornice';
+  cornice.castShadow = true;
+  cornice.receiveShadow = true;
+  heroRoot.add(cornice);
+  place(cornice).on(mainMass, { x: 0, z: -45, role: 'support' });
+
+  const dome = new THREE.Mesh(
+    new THREE.SphereGeometry(7.6, 36, 22, 0, Math.PI * 2, 0, Math.PI * 0.52),
+    sandstoneLoaded.material,
+  );
+  dome.name = 'monument_dome';
+  dome.castShadow = true;
+  dome.receiveShadow = true;
+  heroRoot.add(dome);
+  place(dome).on(cornice, { x: 0, z: -45, sink: 0.15, role: 'hero', boundsShape: 'cylinder' });
+
+  // Four corner minarets around plinth corners
+  const towerOffsets: Array<[number, number, string]> = [
+    [-14.5, -59.5, 'minaret_nw'],
+    [14.5, -59.5, 'minaret_ne'],
+    [-14.5, -30.5, 'minaret_sw'],
+    [14.5, -30.5, 'minaret_se'],
+  ];
+  for (const [tx, tz, name] of towerOffsets) {
+    const tower = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.35, 1.85, 22, 20),
+      sandstoneLoaded.material,
+    );
+    tower.name = name;
+    tower.castShadow = true;
+    tower.receiveShadow = true;
+    heroRoot.add(tower);
+    place(tower).on(plinth, { x: tx, z: tz, role: 'support', boundsShape: 'cylinder' });
+  }
+
+  // Single shared Reflector for a cruciform multi-basin pool with aEdgeDist + physical aerial mist
+  const cruciformGeo = buildCruciformPoolGeometry(68, 7.6, 34, 5.4);
+  const pool = createWater({
+    mode: 'reflective-pool',
+    geometry: cruciformGeo,
+    disposeGeometry: true,
+    waterLevel: 0.04,
+    reflectionScale: 0.5,
+    deepColor: '#0e2c38',
+    shallowColor: '#257078',
+    edgeWidth: 1.1,
+    meniscusWidth: 0.18,
+    meniscusDarken: 0.44,
+    roughness: 0.05,
+    waveSpeed: 0.4,
+    sunDirection: sky.sunDirection,
+    sunColor: sky.sunLight.color,
+    fogUniforms: sky.mistUniforms,
+    fogParsFragment: sky.mistParsFragment,
+    fogFragment: sky.mistFragment,
+  });
+  pool.mesh.name = 'cruciform_reflecting_pool';
+  pool.mesh.position.set(0, 0.04, 14);
+  stage.scene.add(pool.mesh);
+
+  // Volumetric PBR cypresses flanking the reflecting channel + broadleaf background treeline
+  const cypressMatrices: THREE.Matrix4[] = [];
+  const tmpM = new THREE.Matrix4();
+  for (let i = 0; i < 8; i++) {
+    const zPos = -14 + i * 8.5;
+    tmpM.makeTranslation(-7.2, 0, zPos);
+    cypressMatrices.push(tmpM.clone());
+    tmpM.makeTranslation(7.2, 0, zPos);
+    cypressMatrices.push(tmpM.clone());
+  }
+  const cypressRow = await loadVolumetricFoliage(STONE_MANIFEST, {
+    preset: 'cypress',
+    height: 6.2,
+    radius: 0.95,
+    color: '#345431',
+    triplanarScale: 0.9,
+    normalScale: 2.0,
+    translucency: 0.42,
+    sunDirection: sky.sunDirection,
+    sunColor: sky.sunLight.color,
+    instances: cypressMatrices,
+    hueVariation: 0.04,
+    heightVariation: 0.14,
+    seed: 505,
+  });
+  stage.scene.add(cypressRow.mesh);
+
+  const broadleafMatrices: THREE.Matrix4[] = [];
+  for (let i = 0; i < 10; i++) {
+    const xPos = -58 + i * 12.8;
+    if (Math.abs(xPos) < 20) continue;
+    tmpM.makeTranslation(xPos, 0, -56 - (i % 3) * 5.5);
+    broadleafMatrices.push(tmpM.clone());
+  }
+  const rearTrees = await loadVolumetricFoliage(STONE_MANIFEST, {
+    preset: 'broadleaf',
+    height: 7.5,
+    radius: 3.4,
+    color: '#3c5e35',
+    triplanarScale: 0.65,
+    normalScale: 1.7,
+    translucency: 0.35,
+    sunDirection: sky.sunDirection,
+    sunColor: sky.sunLight.color,
+    instances: broadleafMatrices,
+    hueVariation: 0.05,
+    heightVariation: 0.16,
+    seed: 909,
+  });
+  stage.scene.add(rearTrees.mesh);
+
+  // Subtle decorative arch frame tagged excludeFromGtao: true (verifying Milestone 1 GTAO exclusion)
+  const gtaoExcludedMarker = new THREE.Mesh(
+    new THREE.RingGeometry(1.1, 1.35, 32),
+    new THREE.MeshStandardMaterial({ color: '#c9a66b', roughness: 0.35, metalness: 0.7, side: THREE.DoubleSide }),
+  );
+  gtaoExcludedMarker.name = 'excluded_solar_ring';
+  gtaoExcludedMarker.position.set(0, 12.0, -33.7);
+  setStageblockMeta(gtaoExcludedMarker, {
+    role: 'prop',
+    allowFloat: true,
+    allowOverlap: true,
+    excludeFromGtao: true,
+  });
+  heroRoot.add(gtaoExcludedMarker);
+
+  // Camera framing the full 105 m sightline along the cruciform pool toward the monument
+  stage.camera.position.set(0, 5.2, 62);
+  const orbit = createObstacleSafeOrbit(stage.camera, stage.renderer.domElement, {
+    target: { x: 0, y: 10.5, z: -45 },
+    fov: 38,
+    minFloorY: 1.2,
+    minDistance: 12,
+    maxDistance: 140,
+    colliders: [plinth, mainMass],
+    clearance: 0.6,
+  });
+
+  fitShadowFrustum(sky.sunLight, [heroRoot, cypressRow.mesh], { padding: 4.0, texelSnap: true });
+
+  const animateTime = params.get('animateTime') === '1';
+  stage.onTick((dt, elapsed) => {
+    if (animateTime) {
+      // Smooth continuous dawn -> dusk sweep during deterministic recording
+      const nextT = THREE.MathUtils.clamp(initialTime + elapsed * 0.03, 0, 1);
+      sky.setTime(nextT, { immediateIbl: true });
+    }
+    pool.update(dt, elapsed);
+    cypressRow.update(dt, elapsed);
+    rearTrees.update(dt, elapsed);
+    orbit.update();
+  });
+
+  attachDirectorLens(stage, {
+    heroRoot,
+    maxDrawCalls: customMaxDrawCalls,
+  });
+
+  stage.start();
+}
+
+async function runPortalPreset(): Promise<void> {
+  // =========================================================================
+  // PRESET E (v0.5.0): WALKABLE EXTERIOR <-> INTERIOR PORTAL SANCTUARY
+  // =========================================================================
+  const stage = createStage({
+    container,
+    fov: 38,
+    near: 0.15,
+    far: 240,
+    exposure: 1.0,
+    gtao: true,
+    gtaoScale: 0.5,
+    bloom: true,
+    bloomThreshold: 1.15,
+    bloomStrength: 0.2,
+    shadows: true,
+  });
+
+  const sky = createPhysicalSky(stage, {
+    time: 0.42,
+    envIntensity: 0.9,
+    mistStartDist: 100,
+    mistEndDist: 220,
+  });
+
+  const stoneLoaded = await loadPbrMaterial(STONE_MANIFEST, {
+    color: '#d8cbb8',
+    aoMapIntensity: 0.85,
+    weathering: {
+      triplanar: { scale: 0.45 },
+      cavityAo: { undersideStrength: 0.45 },
+    },
+  });
+  const stoneMat = stoneLoaded.material;
+  const interiorPlasterMat = new THREE.MeshStandardMaterial({
+    color: '#c9bfb0',
+    roughness: 0.86,
+    metalness: 0.0,
+  });
+
+  const ground = new THREE.Mesh(new THREE.BoxGeometry(90, 0.4, 90), stoneMat);
+  ground.name = 'sanctuary_ground';
+  ground.position.set(0, -0.2, 0);
+  ground.receiveShadow = true;
+  setStageblockMeta(ground, { role: 'terrain' });
+  stage.scene.add(ground);
+
+  // Exterior-only garden group (culled automatically once camera enters deep interior)
+  const exteriorGarden = new THREE.Group();
+  exteriorGarden.name = 'exterior_garden';
+  stage.scene.add(exteriorGarden);
+
+  const forecourtPool = createWater({
+    mode: 'reflective-pool',
+    size: [5.5, 10],
+    waterLevel: 0.03,
+    reflectionScale: 0.5,
+    deepColor: '#102b36',
+    shallowColor: '#266b75',
+    sunDirection: sky.sunDirection,
+    sunColor: sky.sunLight.color,
+  });
+  forecourtPool.mesh.name = 'forecourt_pool';
+  forecourtPool.mesh.position.set(0, 0.03, 13.5);
+  exteriorGarden.add(forecourtPool.mesh);
+
+  const gardenTrees = await loadVolumetricFoliage(STONE_MANIFEST, {
+    preset: 'cypress',
+    height: 5.5,
+    radius: 0.85,
+    color: '#355732',
+    sunDirection: sky.sunDirection,
+    instances: [
+      new THREE.Matrix4().makeTranslation(-5.2, 0, 11),
+      new THREE.Matrix4().makeTranslation(5.2, 0, 11),
+      new THREE.Matrix4().makeTranslation(-5.2, 0, 16),
+      new THREE.Matrix4().makeTranslation(5.2, 0, 16),
+    ],
+    seed: 77,
+  });
+  exteriorGarden.add(gardenTrees.mesh);
+
+  // Walkable sanctuary chamber centered at (0, 0, 0), inner span 10m x 5.2m x 10m, doorway opening on +Z (z = 5)
+  const heroRoot = new THREE.Group();
+  heroRoot.name = 'walkable_sanctuary';
+  stage.scene.add(heroRoot);
+
+  const makeSlab = (
+    name: string,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.Material = stoneMat,
+  ): THREE.Mesh => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.name = name;
+    m.position.set(x, y, z);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    setStageblockMeta(m, {
+      role: 'support',
+      relation: { kind: 'groundedOn', targetName: ground.name },
+    });
+    heroRoot.add(m);
+    return m;
+  };
+
+  makeSlab('wall_north', 10.8, 5.2, 0.45, 0, 2.6, -5.2);
+  makeSlab('wall_west', 0.45, 5.2, 10.0, -5.2, 2.6, 0);
+  makeSlab('wall_east', 0.45, 5.2, 10.0, 5.2, 2.6, 0);
+  // South facade split with a 3.4m wide central doorway portal
+  makeSlab('wall_south_left', 3.7, 5.2, 0.45, -3.55, 2.6, 5.2);
+  makeSlab('wall_south_right', 3.7, 5.2, 0.45, 3.55, 2.6, 5.2);
+  const doorLintel = makeSlab('door_lintel', 3.4, 1.5, 0.45, 0, 4.45, 5.2);
+  setStageblockMeta(doorLintel, {
+    role: 'support',
+    allowFloat: true,
+    relation: { kind: 'spannedBetween', targetA: 'wall_south_left', targetB: 'wall_south_right' },
+  });
+  const roof = makeSlab('sanctuary_roof', 11.2, 0.45, 11.2, 0, 5.425, 0, interiorPlasterMat);
+  setStageblockMeta(roof, {
+    role: 'support',
+    allowFloat: true,
+    relation: { kind: 'alignedTo', targetName: 'wall_north', side: 'top' },
+  });
+
+  // Interior centerpiece altar + pre-shadowed warm SpotLight (castShadow = true from frame 0!)
+  const interiorAltar = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.95, 1.05, 1.15, 32),
+    interiorPlasterMat,
+  );
+  interiorAltar.name = 'sanctuary_altar';
+  interiorAltar.castShadow = true;
+  interiorAltar.receiveShadow = true;
+  heroRoot.add(interiorAltar);
+  place(interiorAltar).on(ground, { x: 0, z: -1.6, role: 'hero', boundsShape: 'cylinder' });
+
+  const chamberSpot = new THREE.SpotLight('#ffcf96', 0, 18, Math.PI * 0.36, 0.6, 1.4);
+  chamberSpot.position.set(0, 4.9, -1.2);
+  chamberSpot.target.position.set(0, 0.5, -1.6);
+  chamberSpot.castShadow = true;
+  chamberSpot.shadow.mapSize.set(1024, 1024);
+  chamberSpot.shadow.bias = -0.0005;
+  chamberSpot.shadow.normalBias = 0.02;
+  stage.scene.add(chamberSpot);
+  stage.scene.add(chamberSpot.target);
+
+  const baseSunIntensity = sky.sunLight.intensity;
+  const baseHemiIntensity = sky.hemiLight.intensity;
+
+  const portal = createInteriorPortalController(stage, {
+    zones: [
+      {
+        kind: 'box',
+        box: { min: [-4.9, 0, -4.9], max: [4.9, 5.1, 4.9] },
+        transitionMeters: 3.5,
+      },
+    ],
+    exteriorExposure: 1.0,
+    interiorExposure: 1.24,
+    adaptationSpeed: 8.0,
+    exteriorEnvIntensity: 0.9,
+    interiorEnvIntensity: 0.28,
+    sunLight: sky.sunLight,
+    exteriorSunIntensity: baseSunIntensity,
+    hemiLight: sky.hemiLight,
+    exteriorHemiIntensity: baseHemiIntensity,
+    interiorHemiIntensity: 0.24,
+    sunShadowCutoff: 0.85,
+    interiorLights: [{ light: chamberSpot, maxIntensity: 32 }],
+    exteriorOnly: [exteriorGarden],
+  });
+
+  // Allow Playwright / URL to place camera smoothly along the exterior (0) -> interior (1) walk path
+  const portalPosRaw = params.get('portalPos');
+  const setWalkProgress = (p: number, instant = true): void => {
+    const t = THREE.MathUtils.clamp(p, 0, 1);
+    const camZ = THREE.MathUtils.lerp(15.0, 1.8, t);
+    const camY = THREE.MathUtils.lerp(2.3, 1.75, t);
+    stage.camera.position.set(0, camY, camZ);
+    stage.camera.lookAt(0, 1.5, -2.5);
+    portal.update(0, stage.camera.position, instant);
+  };
+
+  if (portalPosRaw !== null && Number.isFinite(Number(portalPosRaw))) {
+    setWalkProgress(Number(portalPosRaw), true);
+  } else {
+    setWalkProgress(0, true);
+  }
+
+  fitShadowFrustum(sky.sunLight, [heroRoot, exteriorGarden], { padding: 3.0, texelSnap: true });
+
+  stage.onTick((dt, elapsed) => {
+    forecourtPool.update(dt, elapsed);
+    gardenTrees.update(dt, elapsed);
+    portal.update(dt);
+  });
+
+  // Expose portal telemetry & walk helper for Playwright transition flicker audit
+  const win = window as unknown as {
+    __setPortalWalk?: (p: number) => Record<string, unknown>;
+    __portalTelemetry?: () => Record<string, unknown>;
+  };
+  win.__portalTelemetry = () => ({
+    interiorFactor: Number(portal.interiorFactor.toFixed(4)),
+    exposure: Number(stage.renderer.toneMappingExposure.toFixed(4)),
+    envIntensity: Number(stage.scene.environmentIntensity.toFixed(4)),
+    sunIntensity: Number(sky.sunLight.intensity.toFixed(4)),
+    sunCastShadow: sky.sunLight.castShadow,
+    spotIntensity: Number(chamberSpot.intensity.toFixed(4)),
+    spotCastShadow: chamberSpot.castShadow,
+    exteriorVisible: exteriorGarden.visible,
+    drawCalls: stage.stats.drawCalls,
+  });
+  win.__setPortalWalk = (p: number) => {
+    setWalkProgress(p, true);
+    // Also trigger a PMREM bake mid-transition to prove sky.ts NEVER clobbers portal's adapted environmentIntensity!
+    sky.bakeIbl();
+    stage.renderFrame(p * 2.0);
+    return win.__portalTelemetry!();
+  };
+
+  attachDirectorLens(stage, {
+    heroRoot,
+    interiorSection: true,
+    maxDrawCalls: customMaxDrawCalls,
+  });
+
+  stage.start();
+}
+
 const runner =
   presetMode === 'nocturnal'
     ? runNocturnalPreset
     : presetMode === 'gallery'
       ? runGalleryPreset
-      : runGoldenHourPreset;
+      : presetMode === 'monument'
+        ? runMonumentPreset
+        : presetMode === 'portal'
+          ? runPortalPreset
+          : runGoldenHourPreset;
 
 void runner();

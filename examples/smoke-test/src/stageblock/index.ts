@@ -2,10 +2,26 @@ export {
   createStage,
   DEFAULT_MAX_DRAW_CALLS,
   DEFAULT_MIN_AVG_FPS,
+  type OpticalPassOptions,
   type StageHandle,
   type StageOptions,
   type StageStats,
 } from './stage';
+
+export {
+  createPhysicalSky,
+  type PhysicalSkyHandle,
+  type PhysicalSkyOptions,
+  type SetTimeOptions,
+} from './sky';
+
+export {
+  createInteriorPortalController,
+  type InteriorLightSpec,
+  type InteriorPortalHandle,
+  type InteriorPortalOptions,
+  type PortalZone,
+} from './portal';
 
 export {
   createCoupledRig,
@@ -18,6 +34,8 @@ export {
 export {
   applySurfaceWeathering,
   ensureAoMapChannel,
+  type CavityAoOptions,
+  type FarWeatheringOptions,
   type HeightBandOptions,
   type MacroVariationOptions,
   type SlopeBlendOptions,
@@ -35,9 +53,15 @@ export {
 
 export {
   createFoliageCards,
+  createVolumetricFoliage,
+  loadVolumetricFoliage,
   type FoliageCardHandle,
   type FoliageCardMode,
   type FoliageCardOptions,
+  type VolumetricFoliageHandle,
+  type VolumetricFoliageOptions,
+  type VolumetricFoliagePreset,
+  type VolumetricFoliageTextures,
 } from './foliage';
 
 export {

@@ -39,3 +39,7 @@ jobs:
         run: |
           npm --prefix starter ci
           npm run starter:build
+
+      - name: Verify Three.js compatibility (pinned 0.174.0 + three@latest)
+        if: matrix.node-version == 22
+        run: npm run test:three-compat

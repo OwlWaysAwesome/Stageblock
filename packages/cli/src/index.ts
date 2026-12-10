@@ -11,12 +11,14 @@ import { ingestAsset } from './ingest.js';
 import { packCard } from './packCard.js';
 import { packPbr } from './packPbr.js';
 import { fetchAsset } from './polyhaven.js';
+import { parseVideoSize, recordSceneVideo } from './record.js';
 import { addBlocks, initProject } from './scaffold.js';
 import {
   ASSET_TYPES,
   MOOD_PRESETS,
   type AssetType,
   type MoodPreset,
+  type PackPbrSeamMode,
 } from './types.js';
 import { CLI_VERSION } from './version.js';
 
@@ -36,11 +38,14 @@ Usage:
                                    [--bleed-px <n>] [--alpha-test <n>] [--json]
   stageblock pack-pbr --albedo <file> --height <file> [--out <dir>] [--name <id>]
                       [--size <px>] [--normal-strength <n>] [--roughness-min <n>]
-                      [--roughness-max <n>] [--metalness <n>] [--no-tile]
-                      [--mood <preset>] [--json]
+                      [--roughness-max <n>] [--metalness <n>] [--seam-mode toroidal|masonry|none]
+                      [--no-tile] [--max-kb <n>] [--mood <preset>] [--json]
   stageblock init [--dir <path>] [--install-skill] [--registry <dir>] [--json]
   stageblock add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
   stageblock doctor [--dir <path>] [--assets <dir>] [--max-assets-mb <n>] [--registry <dir>] [--json]
+  stageblock record --url <url> --duration <sec> [--fps 30] [--size 1920x1080]
+                    [--loop-overlap <sec>] [--audio <file>] [--out output.mp4]
+                    [--wait-ms <n>] [--chrome <path>] [--ffmpeg <path>] [--json]
 
 Mood presets:
   golden-hour | overcast-mist | nocturnal-neon | gallery-matte
@@ -69,6 +74,15 @@ function parseMood(raw?: string): MoodPreset | undefined {
     return norm as MoodPreset;
   }
   throw new Error(`Invalid --mood "${raw}". Expected one of: ${MOOD_PRESETS.join(', ')}`);
+}
+
+function parseSeamMode(raw?: string): PackPbrSeamMode | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase();
+  if (norm === 'toroidal' || norm === 'masonry' || norm === 'none') {
+    return norm;
+  }
+  throw new Error(`Invalid --seam-mode "${raw}". Expected one of: toroidal, masonry, none`);
 }
 
 function formatBytes(bytes: number): string {
@@ -320,6 +334,9 @@ async function main(): Promise<void> {
       const roughnessMax = getNonNegativeNumberFlag(flags, 'roughness-max');
       const metalness = getNonNegativeNumberFlag(flags, 'metalness');
       const noTile = getBoolFlag(flags, 'no-tile');
+      const seamModeFlag = parseSeamMode(getStringFlag(flags, 'seam-mode'));
+      const seamMode: PackPbrSeamMode | undefined = seamModeFlag ?? (noTile ? 'none' : undefined);
+      const maxKb = getNumberFlag(flags, 'max-kb');
       const mood = parseMood(getStringFlag(flags, 'mood'));
 
       const result = await packPbr({
@@ -332,7 +349,9 @@ async function main(): Promise<void> {
         roughnessMin,
         roughnessMax,
         metalness,
-        tile: !noTile,
+        tile: seamMode !== 'none',
+        seamMode,
+        maxKb,
         mood,
       });
 
@@ -372,6 +391,53 @@ async function main(): Promise<void> {
       }
       if (result.status === 'ERROR') {
         process.exitCode = 1;
+      }
+      return;
+    }
+
+    if (command === 'record') {
+      const url = getStringFlag(flags, 'url') ?? positionals[1];
+      if (!url) {
+        throw new Error(
+          'Missing --url. Usage: stageblock record --url <url> --duration <sec> [--fps 30] [--size 1920x1080] [--out output.mp4]',
+        );
+      }
+      const durationSec = getNumberFlag(flags, 'duration');
+      if (durationSec === undefined) {
+        throw new Error('Missing --duration <sec>. Usage: stageblock record --url <url> --duration <sec>');
+      }
+      const fps = getNumberFlag(flags, 'fps') ?? 30;
+      const { width, height } = parseVideoSize(getStringFlag(flags, 'size'));
+      const loopOverlapSec = getNonNegativeNumberFlag(flags, 'loop-overlap') ?? 0;
+      const audioPath = getStringFlag(flags, 'audio');
+      const outPath = getStringFlag(flags, 'out') ?? 'output.mp4';
+      const waitMs = getNonNegativeNumberFlag(flags, 'wait-ms');
+      const chromePath = getStringFlag(flags, 'chrome');
+      const ffmpegPath = getStringFlag(flags, 'ffmpeg');
+
+      const result = await recordSceneVideo({
+        url,
+        durationSec,
+        fps,
+        width,
+        height,
+        loopOverlapSec,
+        audioPath,
+        outPath,
+        waitMs,
+        chromePath,
+        ffmpegPath,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      console.log(`Recorded ${result.width}x${result.height}@${result.fps}fps (${result.durationSec}s, ${result.capturedFrames} frames) -> ${result.outputPath}`);
+      console.log(`  Size:   ${formatBytes(result.totalBytes)} (driver=${result.driver}, deterministic=${result.usedDeterministicStep})`);
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning: ${w}`);
       }
       return;
     }

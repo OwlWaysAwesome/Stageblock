@@ -14,6 +14,8 @@ export interface StageblockMeta {
   allowOverlap?: boolean;
   /** Optional collision hull hint for Director's Lens overlap narrow-phase (`'box'` default, `'cylinder'` for circular terraces/columns). */
   boundsShape?: 'box' | 'cylinder';
+  /** Exclude this object subtree from `GTAOPass` depth/normal prepass (prevents AO ghosts on shader-clipped / cutaway meshes). */
+  excludeFromGtao?: boolean;
   anchors?: Record<string, [number, number, number]>;
 }
 
