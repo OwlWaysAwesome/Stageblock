@@ -12,6 +12,8 @@ import {
 
 type ViewMode = 'compare' | 'live' | 'sheet';
 type TrackId = 'baseline' | 'stageblock';
+type V09ViewerMode = 'card' | 'live' | 'sheet';
+type V10ViewerMode = 'card' | 'live' | 'sheet';
 
 interface AppState {
   sceneId: SceneId;
@@ -20,6 +22,8 @@ interface AppState {
   sheetLive: boolean;
   mobileTrack: TrackId;
   isDesktop: boolean;
+  v09Mode: V09ViewerMode;
+  v10Mode: V10ViewerMode;
 }
 
 const desktopMedia = window.matchMedia('(min-width: 900px)');
@@ -31,7 +35,33 @@ const state: AppState = {
   sheetLive: false,
   mobileTrack: 'stageblock',
   isDesktop: desktopMedia.matches,
+  v09Mode: 'card',
+  v10Mode: 'card',
 };
+
+const V10_DEMO_URL = './demos/v10-geo-showcase/index.html';
+const V10_SHEET_URL = './demos/v10-geo-showcase/index.html?lens=sheet';
+const V10_WEBGPU_URL = './demos/v10-geo-showcase/index.html?renderer=webgpu';
+
+const V10_FEATURES = [
+  { name: 'stageblock mcp', detail: 'Stdio JSON-RPC server exposing all 8 tools + inline PNG screenshots' },
+  { name: 'fetch-geo + tiles.ts', detail: 'Keyless OSM buildings/roads + Terrarium DEM + optional 3D Tiles fallback' },
+  { name: 'webgpu.ts + TSL', detail: 'Opt-in three/webgpu forward stage + createTslPbrMaterial (?renderer=webgpu)' },
+  { name: 'geo.ts + audit()', detail: 'Grounded Civic Monument inside 16-building city plaza (0 float, 0 overlap)' },
+];
+
+const V09_DEMO_URL = './demos/v09-living-world/index.html';
+const V09_SHEET_URL = './demos/v09-living-world/index.html?lens=sheet';
+
+const V09_FEATURES = [
+  { name: 'terrain.ts', detail: '4-layer splatmap + spline-carved river gorge & plateau' },
+  { name: 'water.ts', detail: 'Spline rivers + waterfall cascade + plunge pool foam' },
+  { name: 'sky.ts', detail: 'Golden-hour Rayleigh/Mie sky + animated volumetric clouds' },
+  { name: 'csm.ts', detail: '3-cascade directional shadows chained to sky.sunLight' },
+  { name: 'probes.ts', detail: 'Sanctuary interior reflection probe + bounce light' },
+  { name: 'fx.ts', detail: 'GPU instanced waterfall spray, fireflies & drifting leaves' },
+  { name: 'stage.ts', detail: 'Linear-HDR Depth of Field + Kodak-Warm 3D LUT + KTX2' },
+];
 
 const WORKFLOW_STEPS = [
   {
@@ -135,10 +165,10 @@ function buildPageSkeleton(): void {
         <div class="brand">
           <span class="brand-dot" aria-hidden="true"></span>
           <span>Stageblock</span>
-          <span class="version-pill">v0.2.1</span>
+          <span class="version-pill">v1.0.0</span>
         </div>
         <div class="topbar-right">
-          <span class="topbar-tagline">Zero runtime CAD WASM · CC0 pipeline · Director Lens</span>
+          <span class="topbar-tagline">Stageblock MCP · Real-World GIS · Opt-In WebGPU/TSL · Director Lens</span>
           <button type="button" class="install-pill" data-copy-text="npm i stageblock">
             <span>npm i stageblock</span>
             <span class="install-pill-action">Copy</span>
@@ -175,6 +205,121 @@ function buildPageSkeleton(): void {
         </div>
 
         <div class="telemetry-strip" id="telemetry-strip"></div>
+      </section>
+
+      <section class="section-block" aria-labelledby="v10-heading">
+        <div class="section-head">
+          <div>
+            <p class="section-kicker">v1.0 Real-World GIS + Stageblock MCP + WebGPU/TSL</p>
+            <h2 class="section-title" id="v10-heading">Civic Plaza — OSM + DEM City Context &amp; Opt-In WebGPU</h2>
+          </div>
+          <div class="mode-controls">
+            <div class="segmented" id="v10-mode-switch" role="tablist" aria-label="v1.0 Geo Showcase Modes">
+              <button type="button" class="mode-btn is-active" data-v10-mode="card">Overview</button>
+              <button type="button" class="mode-btn" data-v10-mode="live">Live 3D</button>
+              <button type="button" class="mode-btn" data-v10-mode="sheet">Director Sheet</button>
+            </div>
+            <a
+              class="copy-btn"
+              href="${V10_WEBGPU_URL}"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="display:inline-flex;align-items:center;text-decoration:none;"
+            >
+              WebGPU (?renderer=webgpu)
+            </a>
+            <a
+              class="copy-btn"
+              href="${V10_DEMO_URL}"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="display:inline-flex;align-items:center;text-decoration:none;"
+            >
+              Open Standalone
+            </a>
+          </div>
+        </div>
+
+        <div class="stage-frame" id="v10-stage-frame" style="width:100%;aspect-ratio:16/9;">
+          <div class="stage-body" id="v10-stage-body"></div>
+        </div>
+
+        <div class="telemetry-strip" style="margin-top:10px;">
+          <div class="telemetry-items">
+            <div class="telemetry-item">
+              <span class="telemetry-k">Context</span>
+              <span class="telemetry-v is-amber">16 OSM Buildings + 33x33 DEM</span>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-k">Backends</span>
+              <span class="telemetry-v">WebGL2 Default · WebGPU + TSL Opt-In</span>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-k">MCP Server</span>
+              <span class="telemetry-v">8 Stdio Tools + Inline PNGs</span>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-k">Payload</span>
+              <span class="telemetry-v">25.4 KB Offline Geo Manifest</span>
+            </div>
+          </div>
+          <div class="telemetry-takeaway">
+            Real-world GIS terrain &amp; city block context with WebGL2/WebGPU dual-backend forward stage
+          </div>
+        </div>
+      </section>
+
+      <section class="section-block" aria-labelledby="v09-heading">
+        <div class="section-head">
+          <div>
+            <p class="section-kicker">v0.9 Living Worlds &amp; Studio Lighting</p>
+            <h2 class="section-title" id="v09-heading">Cascading Sanctuary — All 7 v0.9 Modules Live</h2>
+          </div>
+          <div class="mode-controls">
+            <div class="segmented" id="v09-mode-switch" role="tablist" aria-label="v0.9 Living World Modes">
+              <button type="button" class="mode-btn is-active" data-v09-mode="card">Overview</button>
+              <button type="button" class="mode-btn" data-v09-mode="live">Live 3D</button>
+              <button type="button" class="mode-btn" data-v09-mode="sheet">Director Sheet</button>
+            </div>
+            <a
+              class="copy-btn"
+              href="${V09_DEMO_URL}"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="display:inline-flex;align-items:center;text-decoration:none;"
+            >
+              Open Standalone
+            </a>
+          </div>
+        </div>
+
+        <div class="stage-frame" id="v09-stage-frame" style="width:100%;aspect-ratio:16/9;">
+          <div class="stage-body" id="v09-stage-body"></div>
+        </div>
+
+        <div class="telemetry-strip" style="margin-top:10px;">
+          <div class="telemetry-items">
+            <div class="telemetry-item">
+              <span class="telemetry-k">Stack</span>
+              <span class="telemetry-v is-amber">7 v0.9 Modules</span>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-k">Shadows</span>
+              <span class="telemetry-v">3-Cascade CSM</span>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-k">Post</span>
+              <span class="telemetry-v">HDR DOF + 3D LUT + MSAA 4x</span>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-k">Assets</span>
+              <span class="telemetry-v">Zero external media · Procedural + KTX2 ready</span>
+            </div>
+          </div>
+          <div class="telemetry-takeaway">
+            Interactive starter scene built with Stageblock v0.9 Stage Kit modules
+          </div>
+        </div>
       </section>
 
       <section class="section-block" aria-labelledby="aggregate-heading">
@@ -310,7 +455,7 @@ function buildPageSkeleton(): void {
       </section>
 
       <footer class="footer">
-        <span>Stageblock v0.2.1 · MIT License</span>
+        <span>Stageblock v1.0.0 · MIT License</span>
         <span>All benchmark telemetry imported directly from audited showdown JSON logs</span>
       </footer>
     </main>
@@ -596,10 +741,176 @@ function renderTelemetry(): void {
   `;
 }
 
+function renderV09Section(): void {
+  const bodyEl = document.getElementById('v09-stage-body');
+  if (!bodyEl) return;
+
+  unmountAllIframes(bodyEl);
+  bodyEl.innerHTML = '';
+
+  const btns = document.querySelectorAll<HTMLButtonElement>('#v09-mode-switch .mode-btn');
+  for (const btn of btns) {
+    btn.classList.toggle('is-active', btn.dataset.v09Mode === state.v09Mode);
+  }
+
+  if (state.v09Mode === 'live') {
+    bodyEl.appendChild(createLivePane('v0.9 Living World', V09_DEMO_URL, true));
+    return;
+  }
+
+  if (state.v09Mode === 'sheet') {
+    bodyEl.appendChild(createLivePane('v0.9 Director Lens (?lens=sheet)', V09_SHEET_URL, true));
+    return;
+  }
+
+  const card = document.createElement('div');
+  card.style.cssText = [
+    'width:100%',
+    'height:100%',
+    'padding:clamp(18px,3vw,34px)',
+    'display:flex',
+    'flex-direction:column',
+    'justify-content:space-between',
+    'gap:16px',
+    'overflow-y:auto',
+    'background:radial-gradient(ellipse 80% 70% at 25% 20%, rgba(245,158,11,0.16), transparent 60%), radial-gradient(ellipse 70% 60% at 85% 80%, rgba(56,189,248,0.12), transparent 60%), #090b10',
+  ].join(';');
+
+  const topRow = document.createElement('div');
+  topRow.style.cssText = 'display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;';
+  topRow.innerHTML = `
+    <div style="max-width:620px;">
+      <div style="font-family:var(--font-mono);font-size:11px;color:var(--amber);letter-spacing:0.08em;text-transform:uppercase;margin-bottom:6px;">
+        Interactive v0.9 Starter Showcase
+      </div>
+      <h3 style="margin:0 0 8px;font-size:clamp(18px,2vw,24px);letter-spacing:-0.02em;">
+        Cascading Sanctuary · Golden-Hour Living World
+      </h3>
+      <p style="margin:0;font-size:13.5px;line-height:1.5;color:var(--text-muted);">
+        Exercises all 7 Stageblock v0.9 capabilities in one scene: spline-carved 4-layer splatmap terrain,
+        ballistic waterfall &amp; plunge pool, volumetric drifting clouds, 3-cascade CSM shadows,
+        sanctuary interior reflection probe, GPU particles, and linear-HDR DOF + Kodak-Warm 3D LUT.
+      </p>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <button type="button" class="mode-btn is-active" data-v09-launch="live" style="height:34px;padding:0 16px;border-radius:9px;">
+        Launch Live 3D World
+      </button>
+      <button type="button" class="copy-btn" data-v09-launch="sheet" style="height:34px;">
+        Inspect ?lens=sheet
+      </button>
+    </div>
+  `;
+
+  const grid = document.createElement('div');
+  grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;';
+  for (const feat of V09_FEATURES) {
+    const item = document.createElement('div');
+    item.style.cssText = [
+      'padding:11px 13px',
+      'border-radius:10px',
+      'border:1px solid var(--border)',
+      'background:rgba(255,255,255,0.03)',
+    ].join(';');
+    item.innerHTML = `
+      <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--amber);margin-bottom:4px;">${feat.name}</div>
+      <div style="font-size:12px;line-height:1.4;color:var(--text-muted);">${feat.detail}</div>
+    `;
+    grid.appendChild(item);
+  }
+
+  card.append(topRow, grid);
+  bodyEl.appendChild(card);
+}
+
+function renderV10Section(): void {
+  const bodyEl = document.getElementById('v10-stage-body');
+  if (!bodyEl) return;
+
+  unmountAllIframes(bodyEl);
+  bodyEl.innerHTML = '';
+
+  const btns = document.querySelectorAll<HTMLButtonElement>('#v10-mode-switch .mode-btn');
+  for (const btn of btns) {
+    btn.classList.toggle('is-active', btn.dataset.v10Mode === state.v10Mode);
+  }
+
+  if (state.v10Mode === 'live') {
+    bodyEl.appendChild(createLivePane('v1.0 Civic Plaza GIS', V10_DEMO_URL, true));
+    return;
+  }
+
+  if (state.v10Mode === 'sheet') {
+    bodyEl.appendChild(createLivePane('v1.0 Director Lens (?lens=sheet)', V10_SHEET_URL, true));
+    return;
+  }
+
+  const card = document.createElement('div');
+  card.style.cssText = [
+    'width:100%',
+    'height:100%',
+    'padding:clamp(18px,3vw,34px)',
+    'display:flex',
+    'flex-direction:column',
+    'justify-content:space-between',
+    'gap:16px',
+    'overflow-y:auto',
+    'background:radial-gradient(ellipse 80% 70% at 20% 25%, rgba(56,189,248,0.14), transparent 60%), radial-gradient(ellipse 70% 60% at 85% 75%, rgba(245,158,11,0.14), transparent 60%), #090b10',
+  ].join(';');
+
+  const topRow = document.createElement('div');
+  topRow.style.cssText = 'display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;';
+  topRow.innerHTML = `
+    <div style="max-width:640px;">
+      <div style="font-family:var(--font-mono);font-size:11px;color:var(--amber);letter-spacing:0.08em;text-transform:uppercase;margin-bottom:6px;">
+        Interactive v1.0 Real-World GIS + WebGPU Showcase
+      </div>
+      <h3 style="margin:0 0 8px;font-size:clamp(18px,2vw,24px);letter-spacing:-0.02em;">
+        Civic Plaza · Keyless OSM + DEM Context &amp; Dual WebGL2 / WebGPU Forward Stage
+      </h3>
+      <p style="margin:0;font-size:13.5px;line-height:1.5;color:var(--text-muted);">
+        Grounds a sculpted marble &amp; bronze Civic Monument inside a 33&times;33 hillside DEM terrain,
+        16 surrounding OpenStreetMap buildings, road network, and reflecting basin via <code>tiles.ts</code>,
+        with opt-in <code>three/webgpu</code> + TSL node materials via <code>?renderer=webgpu</code>.
+      </p>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <button type="button" class="mode-btn is-active" data-v10-launch="live" style="height:34px;padding:0 16px;border-radius:9px;">
+        Launch Live 3D World
+      </button>
+      <button type="button" class="copy-btn" data-v10-launch="sheet" style="height:34px;">
+        Inspect ?lens=sheet
+      </button>
+    </div>
+  `;
+
+  const grid = document.createElement('div');
+  grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;';
+  for (const feat of V10_FEATURES) {
+    const item = document.createElement('div');
+    item.style.cssText = [
+      'padding:11px 13px',
+      'border-radius:10px',
+      'border:1px solid var(--border)',
+      'background:rgba(255,255,255,0.03)',
+    ].join(';');
+    item.innerHTML = `
+      <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--amber);margin-bottom:4px;">${feat.name}</div>
+      <div style="font-size:12px;line-height:1.4;color:var(--text-muted);">${feat.detail}</div>
+    `;
+    grid.appendChild(item);
+  }
+
+  card.append(topRow, grid);
+  bodyEl.appendChild(card);
+}
+
 function renderAll(): void {
   renderControls();
   renderStage();
   renderTelemetry();
+  renderV10Section();
+  renderV09Section();
 }
 
 function bindGlobalEvents(): void {
@@ -611,6 +922,42 @@ function bindGlobalEvents(): void {
     state.mode = nextMode;
     state.sheetLive = false;
     renderAll();
+  });
+
+  const v10Switch = document.getElementById('v10-mode-switch');
+  v10Switch?.addEventListener('click', (e) => {
+    const target = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-v10-mode]');
+    const nextMode = target?.dataset.v10Mode as V10ViewerMode | undefined;
+    if (!nextMode || nextMode === state.v10Mode) return;
+    state.v10Mode = nextMode;
+    renderV10Section();
+  });
+
+  const v10Body = document.getElementById('v10-stage-body');
+  v10Body?.addEventListener('click', (e) => {
+    const target = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-v10-launch]');
+    const nextMode = target?.dataset.v10Launch as V10ViewerMode | undefined;
+    if (!nextMode) return;
+    state.v10Mode = nextMode;
+    renderV10Section();
+  });
+
+  const v09Switch = document.getElementById('v09-mode-switch');
+  v09Switch?.addEventListener('click', (e) => {
+    const target = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-v09-mode]');
+    const nextMode = target?.dataset.v09Mode as V09ViewerMode | undefined;
+    if (!nextMode || nextMode === state.v09Mode) return;
+    state.v09Mode = nextMode;
+    renderV09Section();
+  });
+
+  const v09Body = document.getElementById('v09-stage-body');
+  v09Body?.addEventListener('click', (e) => {
+    const target = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-v09-launch]');
+    const nextMode = target?.dataset.v09Launch as V09ViewerMode | undefined;
+    if (!nextMode) return;
+    state.v09Mode = nextMode;
+    renderV09Section();
   });
 
   const mobileToggle = document.getElementById('mobile-track-toggle');

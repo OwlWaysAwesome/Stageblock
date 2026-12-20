@@ -1,6 +1,6 @@
 # stageblock
 
-CLI, asset pipeline, manifest-driven 11-block Stage Kit registry (`three@0.174`..`three@latest`), project health checker, Tier 3 Gaussian Splat compiler, and headless 1080p cinema recorder for agent-native Three.js scenes (`v0.6.0`).
+CLI, asset pipeline, manifest-driven 19-block Stage Kit registry (`three@0.174`..`three@latest`), project scaffolder (`create`), stdio MCP server (`mcp`), real-world GIS context loader (`fetch-geo` + `tiles.ts`), opt-in WebGPU/TSL path (`webgpu.ts`), multi-angle visual inspector (`inspect`), quality-profile health checker (`doctor`), 3D model generator (`generate-model`), KTX2 compressor (`compress-ktx2`), Tier 3 Gaussian Splat compiler, and headless 1080p cinema recorder for agent-native Three.js scenes (`v1.0.0`).
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/OwlWaysAwesome/Stageblock/blob/main/LICENSE)
 
@@ -20,13 +20,31 @@ npx stageblock doctor --dir . --json
 
 ## Commands
 
-### `stageblock init` & `stageblock add`
+### `stageblock create`, `init`, & `add`
 
-Scaffolds copy-in Three.js Stage Kit TypeScript modules (`stage`, `rig`, `sky`, `portal`, `weathering`, `water`, `foliage`, `assets`, `splats`, `lens`, `index`) into `src/stageblock/`, writes `stageblock.json`, configures `resolve.dedupe: ['three']` in `vite.config.{ts,mts,js,mjs}`, adds `"@stageblock/layout": "^0.6.0"` to `package.json` if absent, and optionally installs `.agents/skills/stageblock/SKILL.md`. Running `stageblock add assets` automatically includes its block dependencies (`weathering`, `foliage`).
+- `stageblock create <dir> [--template minimal|stylized|architectural] [--profile web|showcase|cinema]`: scaffolds a complete ready-to-run Vite + Three.js + Stageblock project with all 19 Stage Kit modules (`stage`, `rig`, `sky`, `portal`, `weathering`, `water`, `foliage`, `assets`, `materials`, `splats`, `lens`, `geo`, `csm`, `probes`, `terrain`, `fx`, `tiles`, `webgpu`, `index`), Vite `resolve.dedupe: ['three']`, and `SKILL.md`.
+- `stageblock init` / `add`: initializes an existing Vite project, writes `stageblock.json` (`profile`), adds `"@stageblock/layout": "^1.0.0"`, and installs selected or `--all` blocks.
+
+### `stageblock mcp`
+
+Runs a standard stdio JSON-RPC 2.0 MCP server exposing 8 typed tools (`create_project`, `search_assets`, `generate_3d_model`, `compile_pbr`, `inspect_views`, `audit_scene`, `compare_reference`, `record_video`), returning structured JSON alongside inline rendered PNG/WebP screenshot blocks.
+
+### `stageblock fetch-geo`
+
+Fetches keyless OpenStreetMap building footprints/heights, roads, water, and Terrarium/Open-Elevation DEM elevation terrain into a self-contained `.geo.json` manifest loadable via `tiles.ts` (`loadGeoContext` / `createGeoContext`). Supports optional `GOOGLE_3D_TILES_API_KEY` and `CESIUM_ION_TOKEN` probing with clean keyless OSM + DEM fallback.
+
+### `stageblock generate-model` & `stageblock compress-ktx2`
+
+- `generate-model`: generates hero 3D models via configured providers (Meshy, Tripo, Hunyuan3D) and passes results directly through `ingest`.
+- `compress-ktx2`: compresses PBR/texture assets to GPU-ready KTX2 using the bundled Basis transcoder (`public/basis/`).
+
+### `stageblock inspect`
+
+Captures 6 standardized camera angles (`hero`, `orbit-left`, `orbit-right`, `eye-level`, `closeup`, `sheet`) via headless Playwright / Chrome CDP, runs `window.__stageblock.audit()`, collects console/page errors, optionally builds a side-by-side `compare.png` (`--ref <image>`), and emits `inspection.json` with the 10-dimension critique rubric.
 
 ### `stageblock doctor`
 
-Audits `stageblock.json` version sync, `package.json` dependencies (`three`, `@stageblock/layout`), Vite `resolve.dedupe`, Stage Kit block drift, and all `public/assets/**/*.manifest.json` files against the 4 MB asset budget.
+Audits `stageblock.json` version/profile sync, `package.json` dependencies (`three`, `@stageblock/layout`), Vite `resolve.dedupe`, Stage Kit block drift, and all `public/assets/**/*.manifest.json` files against the selected quality profile budget (`web: 4 MB`, `showcase: 20 MB`, `cinema: 60 MB`).
 
 ### `stageblock fetch`
 

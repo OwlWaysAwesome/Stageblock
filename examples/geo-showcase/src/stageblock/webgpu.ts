@@ -1,0 +1,1825 @@
+import * as THREE from 'three';
+import {
+  createStage,
+  DEFAULT_MAX_DRAW_CALLS,
+  DEFAULT_MIN_AVG_FPS,
+  type CameraOverrideSpec,
+  type StageHandle,
+  type StageOptions,
+  type StageStats,
+} from './stage';
+import type {
+  AuditReport,
+  BoxSummary,
+  ExposureAudit,
+  FloatingIssue,
+  FramingAudit,
+  LensMode,
+  OverlapIssue,
+  SceneBoundsSummary,
+  StageblockGlobalAPI,
+} from './lens';
+
+export type WebGpuBackendKind = 'webgpu' | 'webgl2';
+
+export interface WebGpuAdapterInfo {
+  vendor?: string;
+  architecture?: string;
+  device?: string;
+  description?: string;
+}
+
+export interface WebGpuCapabilityReport {
+  supported: boolean;
+  reason: string;
+  adapterInfo?: WebGpuAdapterInfo;
+  hasWebGL2Fallback: boolean;
+}
+
+export interface NavigatorGpuLike {
+  requestAdapter?: (opts?: {
+    powerPreference?: 'high-performance' | 'low-power';
+  }) => Promise<unknown>;
+}
+
+export interface NavigatorWithGpuLike {
+  gpu?: NavigatorGpuLike | unknown;
+}
+
+export interface DetectWebGpuOptions {
+  navigator?: NavigatorWithGpuLike;
+  powerPreference?: 'high-performance' | 'low-power';
+}
+
+export interface TslPbrMaterialOptions {
+  /** Base albedo color (default `0xc8c2b8`). */
+  color?: THREE.ColorRepresentation;
+  /** Tint applied to upward-facing weathered/mossy surfaces (default `0x5a7048`). */
+  slopeTint?: THREE.ColorRepresentation;
+  /** Strength of slope/height weathering blend in `[0, 1]` (default `0.45`). */
+  weatheringStrength?: number;
+  /** Minimum world-Y height where weathering ramps in (default `-2`). */
+  weatheringMinHeight?: number;
+  /** Maximum world-Y height where weathering reaches full strength (default `18`). */
+  weatheringMaxHeight?: number;
+  /** Minimum upward normal Y threshold for slope accumulation (default `0.35`). */
+  slopeMin?: number;
+  /** Maximum upward normal Y threshold for slope accumulation (default `0.85`). */
+  slopeMax?: number;
+  /** Base PBR roughness in `[0.04, 1]` (default `0.72`). */
+  roughness?: number;
+  /** Additional roughness added on weathered areas (default `0.18`). */
+  weatheredRoughnessBoost?: number;
+  /** Base PBR metalness in `[0, 1]` (default `0.05`). */
+  metalness?: number;
+  /** Optional base color texture map. */
+  map?: THREE.Texture | null;
+  /** Optional normal map. */
+  normalMap?: THREE.Texture | null;
+  /** Optional roughness map. */
+  roughnessMap?: THREE.Texture | null;
+  /** Optional ambient occlusion map. */
+  aoMap?: THREE.Texture | null;
+  /** Construct `MeshPhysicalNodeMaterial` instead of `MeshStandardNodeMaterial`. */
+  physical?: boolean;
+  clearcoat?: number;
+  clearcoatRoughness?: number;
+  ior?: number;
+  transmission?: number;
+  thickness?: number;
+  side?: THREE.Side;
+  transparent?: boolean;
+  opacity?: number;
+  name?: string;
+}
+
+export interface TslMaterialResult {
+  material: THREE.Material;
+  isPhysical: boolean;
+  uniforms: {
+    baseColor: { value: THREE.Color };
+    slopeTint: { value: THREE.Color };
+    weatheringStrength: { value: number };
+    baseRoughness: { value: number };
+  };
+  setSlopeTint(tint: THREE.ColorRepresentation): void;
+  setWeatheringStrength(strength: number): void;
+  dispose(): void;
+}
+
+export interface WebGpuRendererLike {
+  domElement?: HTMLCanvasElement;
+  toneMapping?: THREE.ToneMapping;
+  toneMappingExposure?: number;
+  outputColorSpace?: string;
+  shadowMap?: {
+    enabled: boolean;
+    type: THREE.ShadowMapType;
+  };
+  info?: {
+    render?: {
+      calls?: number;
+      triangles?: number;
+    };
+    memory?: {
+      geometries?: number;
+      textures?: number;
+    };
+  };
+  init?: () => Promise<unknown>;
+  setPixelRatio?: (value: number) => void;
+  setSize?: (width: number, height: number, updateStyle?: boolean) => void;
+  render?: (scene: THREE.Scene, camera: THREE.Camera) => unknown;
+  renderAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<void>;
+  dispose?: () => void;
+}
+
+export interface WebGpuPostProcessingLike {
+  outputNode: unknown;
+  render?: () => unknown;
+  renderAsync?: () => Promise<void>;
+  dispose?: () => void;
+}
+
+export interface WebGpuStageHandle {
+  backend: WebGpuBackendKind;
+  renderer: WebGpuRendererLike | THREE.WebGLRenderer;
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  stats: StageStats;
+  capability: WebGpuCapabilityReport;
+  webglStage?: StageHandle;
+  postProcessing?: WebGpuPostProcessingLike | null;
+  renderHero(
+    target?: THREE.WebGLRenderTarget | null,
+    width?: number,
+    height?: number,
+  ): void;
+  renderFrame(timeSec: number): void;
+  onTick(fn: (dt: number, elapsed: number) => void): () => void;
+  setRenderOverride(fn: ((dt: number, elapsed: number) => void) | null): void;
+  setCameraOverride(override: CameraOverrideSpec | null): void;
+  start(): void;
+  pause(): void;
+  dispose(): void;
+}
+
+export interface WebGpuStageOptions extends StageOptions {
+  /** Fall back to WebGL2 when WebGPU is unavailable (default `true`). */
+  fallbackToWebGL?: boolean;
+  /**
+   * Fallback mode when WebGPU is unavailable:
+   * - `'webgl-stage'` (default): delegates to Stageblock `createStage(opts)` (`EffectComposer` + WebGL2).
+   * - `'three-webgl-backend'`: uses `new WebGPURenderer({ forceWebGL: true })`.
+   */
+  fallbackMode?: 'webgl-stage' | 'three-webgl-backend';
+  /** Force attempting `WebGPURenderer` even if capability check returned false (default `false`). */
+  forceWebGpu?: boolean;
+  /** Adapter power preference (default `'high-performance'`). */
+  powerPreference?: 'high-performance' | 'low-power';
+  /** Antialias for `WebGPURenderer` (default `true`). */
+  antialias?: boolean;
+  /** Enable `PostProcessing` + `pass(scene, camera)` on WebGPU (default `true`). */
+  postProcessing?: boolean;
+  /** Optional navigator override for capability detection (useful in unit tests). */
+  navigator?: NavigatorWithGpuLike;
+  /** Optional pre-computed capability report. */
+  capability?: WebGpuCapabilityReport;
+  /** Optional WebGL stage factory override (defaults to `createStage`). */
+  createWebGLStage?: (opts: StageOptions) => StageHandle;
+}
+
+export interface ForwardStageOptions extends WebGpuStageOptions {
+  /** Opt into WebGPU + TSL path when available (also activated via `?renderer=webgpu`). */
+  preferWebGpu?: boolean;
+  /** Optional query string override (defaults to `window.location.search`). */
+  locationSearch?: string;
+}
+
+export interface ForwardStageResult {
+  backend: WebGpuBackendKind;
+  stage: WebGpuStageHandle;
+  capability: WebGpuCapabilityReport;
+}
+
+export interface WebGpuDirectorOptions {
+  heroRoot?: THREE.Object3D;
+  defaultMode?: LensMode | null;
+  maxDrawCalls?: number;
+  minAvgFps?: number;
+  /** Optional window override for non-DOM test environments. */
+  window?: { __stageblock?: StageblockGlobalAPI };
+}
+
+// Structural shapes for dynamic `three/webgpu` & `three/tsl` imports so
+// compilation remains resilient across `three@0.174.0` through `three@latest`.
+interface TslNodeLike {
+  y: TslNodeLike;
+  rgb: TslNodeLike;
+  mul(other: unknown): TslNodeLike;
+  add(other: unknown): TslNodeLike;
+  clamp(min: unknown, max: unknown): TslNodeLike;
+}
+
+interface TslUniformLike<T> {
+  value: T;
+}
+
+interface TslModuleLike {
+  Fn: (cb: () => TslNodeLike) => () => TslNodeLike;
+  positionWorld: TslNodeLike;
+  normalWorld: TslNodeLike;
+  smoothstep: (edge0: unknown, edge1: unknown, x: unknown) => TslNodeLike;
+  mix: (x: unknown, y: unknown, a: unknown) => TslNodeLike;
+  color: (c: THREE.ColorRepresentation) => TslNodeLike;
+  float: (v: number) => TslNodeLike;
+  uniform: <T>(value: T) => TslUniformLike<T> & TslNodeLike;
+  texture?: (tex: THREE.Texture) => TslNodeLike;
+  pass?: (
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+  ) => {
+    getTextureNode?: (name?: string) => unknown;
+  };
+}
+
+interface NodeMaterialLike extends THREE.Material {
+  colorNode: unknown;
+  roughnessNode: unknown;
+  map?: THREE.Texture | null;
+  normalMap?: THREE.Texture | null;
+  roughnessMap?: THREE.Texture | null;
+  aoMap?: THREE.Texture | null;
+}
+
+interface WebGpuModuleLike {
+  WebGPURenderer: new (params?: {
+    antialias?: boolean;
+    powerPreference?: 'high-performance' | 'low-power';
+    forceWebGL?: boolean;
+  }) => WebGpuRendererLike;
+  MeshStandardNodeMaterial: new (params?: Record<string, unknown>) => NodeMaterialLike;
+  MeshPhysicalNodeMaterial: new (params?: Record<string, unknown>) => NodeMaterialLike;
+  PostProcessing?: new (
+    renderer: WebGpuRendererLike,
+    outputNode?: unknown,
+  ) => WebGpuPostProcessingLike;
+  RenderPipeline?: new (
+    renderer: WebGpuRendererLike,
+    outputNode?: unknown,
+  ) => WebGpuPostProcessingLike;
+}
+
+const ROLLING_WINDOW = 90;
+const WARMUP_FRAMES = 10;
+const SKY_RADIUS_THRESHOLD = 120;
+const FLOATING_GAP_THRESHOLD = 0.02;
+const OVERLAP_DEPTH_THRESHOLD = 0.03;
+const VALID_LENS_MODES = new Set<LensMode>(['sheet', 'clay', 'ortho', 'bounds', 'hud', 'compare']);
+
+const ROLE_COLORS: Record<string, number> = {
+  hero: 0x38bdf8,
+  support: 0x4ade80,
+  prop: 0xfacc15,
+  foliage: 0xa3e635,
+  terrain: 0x94a3b8,
+  water: 0x60a5fa,
+  collider: 0xf87171,
+  atmosphere: 0xc084fc,
+};
+
+function detectWebGL2Support(): boolean {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return false;
+  }
+  try {
+    const canvas = document.createElement('canvas');
+    if (!canvas || typeof canvas.getContext !== 'function') return false;
+    return Boolean(canvas.getContext('webgl2'));
+  } catch {
+    return false;
+  }
+}
+
+function readContainerSize(container?: HTMLElement): { width: number; height: number } {
+  const winW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const winH = typeof window !== 'undefined' ? window.innerHeight : 720;
+  if (
+    !container ||
+    (typeof document !== 'undefined' &&
+      (container === document.body || container === document.documentElement))
+  ) {
+    return {
+      width: Math.max(1, winW || 1280),
+      height: Math.max(1, winH || 720),
+    };
+  }
+  return {
+    width: Math.max(1, container.clientWidth || winW || 1280),
+    height: Math.max(1, container.clientHeight || winH || 720),
+  };
+}
+
+function extractAdapterInfo(raw: unknown): WebGpuAdapterInfo | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: WebGpuAdapterInfo = {};
+  if (typeof obj.vendor === 'string' && obj.vendor.length > 0) out.vendor = obj.vendor;
+  if (typeof obj.architecture === 'string' && obj.architecture.length > 0) {
+    out.architecture = obj.architecture;
+  }
+  if (typeof obj.device === 'string' && obj.device.length > 0) out.device = obj.device;
+  if (typeof obj.description === 'string' && obj.description.length > 0) {
+    out.description = obj.description;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Synchronous check for whether `navigator.gpu.requestAdapter` is exposed.
+ */
+export function isWebGpuBrowserApiAvailable(nav?: NavigatorWithGpuLike): boolean {
+  const target =
+    nav ?? (typeof navigator !== 'undefined' ? (navigator as unknown as NavigatorWithGpuLike) : undefined);
+  if (!target || typeof target !== 'object') return false;
+  const gpu = target.gpu as NavigatorGpuLike | undefined;
+  return Boolean(gpu && typeof gpu === 'object' && typeof gpu.requestAdapter === 'function');
+}
+
+/**
+ * Safely probe WebGPU adapter availability and WebGL2 fallback support.
+ * Never throws when `navigator` is absent or `requestAdapter()` rejects.
+ */
+export async function detectWebGpuCapability(
+  opts: DetectWebGpuOptions = {},
+): Promise<WebGpuCapabilityReport> {
+  const hasWebGL2Fallback = detectWebGL2Support();
+  const nav =
+    opts.navigator ??
+    (typeof navigator !== 'undefined' ? (navigator as unknown as NavigatorWithGpuLike) : undefined);
+
+  if (!isWebGpuBrowserApiAvailable(nav)) {
+    return {
+      supported: false,
+      reason: 'navigator.gpu API is not available in this environment',
+      hasWebGL2Fallback,
+    };
+  }
+
+  const gpu = nav!.gpu as NavigatorGpuLike;
+  let adapter: unknown;
+  try {
+    adapter = await gpu.requestAdapter!(
+      opts.powerPreference ? { powerPreference: opts.powerPreference } : undefined,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      supported: false,
+      reason: `WebGPU requestAdapter failed: ${msg}`,
+      hasWebGL2Fallback,
+    };
+  }
+
+  if (!adapter || typeof adapter !== 'object') {
+    return {
+      supported: false,
+      reason: 'WebGPU requestAdapter returned null (no compatible GPU adapter)',
+      hasWebGL2Fallback,
+    };
+  }
+
+  const adapterObj = adapter as {
+    info?: unknown;
+    requestAdapterInfo?: () => Promise<unknown>;
+  };
+
+  let adapterInfo = extractAdapterInfo(adapterObj.info);
+  if (!adapterInfo && typeof adapterObj.requestAdapterInfo === 'function') {
+    try {
+      const requested = await adapterObj.requestAdapterInfo();
+      adapterInfo = extractAdapterInfo(requested);
+    } catch {
+      // Optional adapter info probe failure should never mark WebGPU unsupported
+    }
+  }
+
+  return {
+    supported: true,
+    reason: 'WebGPU adapter available',
+    ...(adapterInfo ? { adapterInfo } : {}),
+    hasWebGL2Fallback,
+  };
+}
+
+/**
+ * Construct a TSL-driven `MeshStandardNodeMaterial` or `MeshPhysicalNodeMaterial`
+ * with world-space slope & elevation weathering and runtime uniform setters.
+ * Lazily imports `three/webgpu` and `three/tsl` so WebGL2/Node CPU paths pay zero cost.
+ */
+export async function createTslPbrMaterial(
+  opts: TslPbrMaterialOptions = {},
+): Promise<TslMaterialResult> {
+  const [webgpuRaw, tslRaw] = await Promise.all([
+    import('three/webgpu'),
+    import('three/tsl'),
+  ]);
+  const webgpu = webgpuRaw as unknown as WebGpuModuleLike;
+  const tsl = tslRaw as unknown as TslModuleLike;
+
+  const clampFinite = (
+    v: number | undefined,
+    fallback: number,
+    min: number,
+    max: number,
+  ): number => THREE.MathUtils.clamp(v !== undefined && Number.isFinite(v) ? v : fallback, min, max);
+
+  const baseColor = new THREE.Color(opts.color ?? 0xc8c2b8);
+  const slopeTint = new THREE.Color(opts.slopeTint ?? 0x5a7048);
+  const weatheringStrength = clampFinite(opts.weatheringStrength, 0.45, 0, 1);
+  const baseRoughness = clampFinite(opts.roughness, 0.72, 0.04, 1);
+  const weatheredBoost = clampFinite(opts.weatheredRoughnessBoost, 0.18, 0, 0.96);
+  const metalness = clampFinite(opts.metalness, 0.05, 0, 1);
+  const slopeMin = Number.isFinite(opts.slopeMin) ? opts.slopeMin! : 0.35;
+  const slopeMax = Math.max(
+    slopeMin + 0.01,
+    Number.isFinite(opts.slopeMax) ? opts.slopeMax! : 0.85,
+  );
+  const minHeight = Number.isFinite(opts.weatheringMinHeight) ? opts.weatheringMinHeight! : -2;
+  const maxHeight = Math.max(
+    minHeight + 0.01,
+    Number.isFinite(opts.weatheringMaxHeight) ? opts.weatheringMaxHeight! : 18,
+  );
+
+  const uBaseColor = tsl.uniform(baseColor);
+  const uSlopeTint = tsl.uniform(slopeTint);
+  const uWeatheringStrength = tsl.uniform(weatheringStrength);
+  const uBaseRoughness = tsl.uniform(baseRoughness);
+  const uWeatheredBoost = tsl.uniform(weatheredBoost);
+
+  const computeWeatherMask = tsl.Fn(() => {
+    const slopeFactor = tsl.smoothstep(tsl.float(slopeMin), tsl.float(slopeMax), tsl.normalWorld.y);
+    const heightFactor = tsl.smoothstep(
+      tsl.float(minHeight),
+      tsl.float(maxHeight),
+      tsl.positionWorld.y,
+    );
+    return slopeFactor.mul(heightFactor).mul(uWeatheringStrength).clamp(0, 1);
+  });
+
+  const colorNode = tsl.Fn(() => {
+    const mask = computeWeatherMask();
+    const whiteTint = tsl.color(0xffffff);
+    const tintedBase =
+      opts.map && typeof tsl.texture === 'function'
+        ? tsl.texture(opts.map).rgb.mul(uBaseColor).mul(whiteTint)
+        : uBaseColor.mul(whiteTint);
+    return tsl.mix(tintedBase, uSlopeTint, mask);
+  })();
+
+  const roughnessNode = tsl.Fn(() => {
+    const mask = computeWeatherMask();
+    const baseR =
+      opts.roughnessMap && typeof tsl.texture === 'function'
+        ? tsl.texture(opts.roughnessMap).y.mul(uBaseRoughness)
+        : uBaseRoughness;
+    return baseR.add(mask.mul(uWeatheredBoost)).clamp(0.04, 1.0);
+  })();
+
+  const usePhysical =
+    opts.physical === true ||
+    opts.clearcoat !== undefined ||
+    opts.clearcoatRoughness !== undefined ||
+    opts.ior !== undefined ||
+    opts.transmission !== undefined ||
+    opts.thickness !== undefined;
+
+  const matParams: Record<string, unknown> = {
+    color: baseColor,
+    roughness: baseRoughness,
+    metalness,
+    ...(opts.side !== undefined ? { side: opts.side } : {}),
+    ...(opts.transparent !== undefined ? { transparent: opts.transparent } : {}),
+    ...(opts.opacity !== undefined ? { opacity: opts.opacity } : {}),
+    ...(opts.name ? { name: opts.name } : {}),
+  };
+
+  if (usePhysical) {
+    if (opts.clearcoat !== undefined) matParams.clearcoat = opts.clearcoat;
+    if (opts.clearcoatRoughness !== undefined) {
+      matParams.clearcoatRoughness = opts.clearcoatRoughness;
+    }
+    if (opts.ior !== undefined) matParams.ior = opts.ior;
+    if (opts.transmission !== undefined) matParams.transmission = opts.transmission;
+    if (opts.thickness !== undefined) matParams.thickness = opts.thickness;
+  }
+
+  const material = usePhysical
+    ? new webgpu.MeshPhysicalNodeMaterial(matParams)
+    : new webgpu.MeshStandardNodeMaterial(matParams);
+
+  material.colorNode = colorNode;
+  material.roughnessNode = roughnessNode;
+  if (opts.normalMap !== undefined) material.normalMap = opts.normalMap;
+  if (opts.aoMap !== undefined) material.aoMap = opts.aoMap;
+
+  return {
+    material,
+    isPhysical: usePhysical,
+    uniforms: {
+      baseColor: uBaseColor,
+      slopeTint: uSlopeTint,
+      weatheringStrength: uWeatheringStrength,
+      baseRoughness: uBaseRoughness,
+    },
+    setSlopeTint(tint: THREE.ColorRepresentation): void {
+      uSlopeTint.value.set(tint);
+    },
+    setWeatheringStrength(strength: number): void {
+      if (!Number.isFinite(strength)) return;
+      uWeatheringStrength.value = THREE.MathUtils.clamp(strength, 0, 1);
+    },
+    dispose(): void {
+      material.dispose();
+    },
+  };
+}
+
+/**
+ * Wrap a standard WebGL2 `StageHandle` into a uniform `WebGpuStageHandle`.
+ */
+export function adaptStageHandleToWebGpu(
+  webglStage: StageHandle,
+  capability: WebGpuCapabilityReport,
+): WebGpuStageHandle {
+  return {
+    backend: 'webgl2',
+    renderer: webglStage.renderer,
+    scene: webglStage.scene,
+    camera: webglStage.camera,
+    stats: webglStage.stats,
+    capability,
+    webglStage,
+    postProcessing: null,
+    renderHero(target, width, height) {
+      webglStage.renderHero(target, width, height);
+    },
+    renderFrame(timeSec) {
+      webglStage.renderFrame(timeSec);
+    },
+    onTick(fn) {
+      return webglStage.onTick(fn);
+    },
+    setRenderOverride(fn) {
+      webglStage.setRenderOverride(fn);
+    },
+    setCameraOverride(override) {
+      webglStage.setCameraOverride(override);
+    },
+    start() {
+      webglStage.start();
+    },
+    pause() {
+      webglStage.pause();
+    },
+    dispose() {
+      webglStage.dispose();
+    },
+  };
+}
+
+/**
+ * Create an opt-in WebGPU stage (using `three/webgpu` `WebGPURenderer` + `PostProcessing`
+ * when available), or fall back cleanly to WebGL2 (`createStage` or `forceWebGL: true`).
+ */
+export async function createWebGpuStage(
+  opts: WebGpuStageOptions = {},
+): Promise<WebGpuStageHandle> {
+  const capability =
+    opts.capability ??
+    (await detectWebGpuCapability({
+      navigator: opts.navigator,
+      powerPreference: opts.powerPreference,
+    }));
+
+  const fallbackToWebGL = opts.fallbackToWebGL !== false;
+  const fallbackMode = opts.fallbackMode ?? 'webgl-stage';
+  const useThreeWebGpuRenderer = capability.supported || opts.forceWebGpu === true;
+
+  if (!useThreeWebGpuRenderer) {
+    if (!fallbackToWebGL) {
+      throw new Error(
+        `WebGPU unavailable (${capability.reason}) and fallbackToWebGL is disabled`,
+      );
+    }
+    if (fallbackMode === 'webgl-stage') {
+      const factory = opts.createWebGLStage ?? createStage;
+      const webglStage = factory(opts);
+      return adaptStageHandleToWebGpu(webglStage, capability);
+    }
+  }
+
+  const [webgpuRaw, tslRaw] = await Promise.all([
+    import('three/webgpu'),
+    import('three/tsl'),
+  ]);
+  const webgpu = webgpuRaw as unknown as WebGpuModuleLike;
+  const tsl = tslRaw as unknown as TslModuleLike;
+
+  const container =
+    opts.container ?? (typeof document !== 'undefined' ? document.body : undefined);
+  const maxDpr = opts.maxDpr ?? 2;
+  let { width: viewportWidth, height: viewportHeight } = readContainerSize(container);
+  let currentDpr = Math.min(
+    (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1,
+    maxDpr,
+  );
+
+  const isForcedWebGLBackend = !useThreeWebGpuRenderer && fallbackMode === 'three-webgl-backend';
+  const renderer = new webgpu.WebGPURenderer({
+    antialias: opts.antialias ?? true,
+    powerPreference: opts.powerPreference ?? 'high-performance',
+    ...(isForcedWebGLBackend ? { forceWebGL: true } : {}),
+  });
+
+  renderer.toneMapping = opts.toneMapping ?? THREE.AgXToneMapping;
+  renderer.toneMappingExposure = opts.exposure ?? 1.0;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  if (renderer.shadowMap) {
+    renderer.shadowMap.enabled = opts.shadows ?? true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  }
+  renderer.setPixelRatio?.(currentDpr);
+  renderer.setSize?.(viewportWidth, viewportHeight, true);
+
+  if (renderer.domElement) {
+    renderer.domElement.style.display = 'block';
+    if (container && renderer.domElement.parentElement !== container) {
+      container.appendChild(renderer.domElement);
+    }
+  }
+
+  if (typeof renderer.init === 'function') {
+    await renderer.init();
+  }
+
+  if (typeof window !== 'undefined') {
+    (window as unknown as { __BENCH_RENDERER__?: unknown }).__BENCH_RENDERER__ = renderer;
+  }
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(
+    opts.fov ?? 38,
+    viewportWidth / Math.max(viewportHeight, 1),
+    opts.near ?? 0.1,
+    opts.far ?? 500,
+  );
+
+  let postProcessing: WebGpuPostProcessingLike | null = null;
+  if (opts.postProcessing !== false && typeof tsl.pass === 'function') {
+    const PostProcCtor = webgpu.PostProcessing ?? webgpu.RenderPipeline;
+    if (typeof PostProcCtor === 'function') {
+      try {
+        const pp = new PostProcCtor(renderer);
+        const scenePass = tsl.pass(scene, camera);
+        const outputNode =
+          typeof scenePass?.getTextureNode === 'function'
+            ? scenePass.getTextureNode('output')
+            : scenePass;
+        pp.outputNode = outputNode;
+        postProcessing = pp;
+      } catch {
+        postProcessing = null;
+      }
+    }
+  }
+
+  const stats: StageStats = {
+    drawCalls: 0,
+    triangles: 0,
+    passes: 0,
+    geometries: 0,
+    textures: 0,
+    programs: 0,
+    rafFrameMs: 16.67,
+    cpuRenderMs: 0,
+    avgFps: 60,
+    p5Fps: 60,
+  };
+
+  let cameraOverride: CameraOverrideSpec | null = null;
+  const tickCallbacks = new Set<(dt: number, elapsed: number) => void>();
+  let renderOverride: ((dt: number, elapsed: number) => void) | null = null;
+  let rafId: number | null = null;
+  let lastTimestamp = 0;
+  let startTimestamp = 0;
+  let lastManualTimeSec: number | null = null;
+  let disposed = false;
+
+  const frameWindowMs: number[] = [];
+  let recordedFrames = 0;
+
+  function recordFrameTiming(rawFrameMs: number): void {
+    if (rawFrameMs <= 0) return;
+    recordedFrames++;
+    if (rawFrameMs <= 500) {
+      stats.rafFrameMs = rawFrameMs;
+    }
+    if (recordedFrames <= WARMUP_FRAMES || rawFrameMs > 500) return;
+    frameWindowMs.push(rawFrameMs);
+    if (frameWindowMs.length > ROLLING_WINDOW) {
+      frameWindowMs.shift();
+    }
+    const n = frameWindowMs.length;
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += frameWindowMs[i];
+    stats.avgFps = 1000 / Math.max(sum / n, 0.001);
+    const sorted = frameWindowMs.slice().sort((a, b) => a - b);
+    const p95FrameMs = sorted[Math.min(n - 1, Math.floor(0.95 * (n - 1)))];
+    stats.p5Fps = 1000 / Math.max(p95FrameMs, 0.001);
+  }
+
+  function applyCameraOverrideIfActive(): void {
+    if (!cameraOverride) return;
+    const [px, py, pz] = cameraOverride.position;
+    const [tx, ty, tz] = cameraOverride.target;
+    camera.position.set(px, py, pz);
+    if (cameraOverride.fov !== undefined && Number.isFinite(cameraOverride.fov)) {
+      if (Math.abs(camera.fov - cameraOverride.fov) > 1e-4) {
+        camera.fov = THREE.MathUtils.clamp(cameraOverride.fov, 10, 120);
+        camera.updateProjectionMatrix();
+      }
+    }
+    camera.lookAt(tx, ty, tz);
+    camera.updateMatrixWorld();
+  }
+
+  function flushStats(cpuMs: number): void {
+    stats.cpuRenderMs = cpuMs;
+    stats.passes = 1;
+    stats.drawCalls = renderer.info?.render?.calls ?? 0;
+    stats.triangles = renderer.info?.render?.triangles ?? 0;
+    stats.geometries = renderer.info?.memory?.geometries ?? 0;
+    stats.textures = renderer.info?.memory?.textures ?? 0;
+    stats.programs = 0;
+  }
+
+  function renderHero(): void {
+    if (disposed) return;
+    applyCameraOverrideIfActive();
+    const t0 = performance.now();
+
+    let usedPostProcessing = false;
+    if (postProcessing) {
+      try {
+        if (typeof postProcessing.render === 'function') {
+          const maybePromise = postProcessing.render();
+          if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+            void (maybePromise as Promise<unknown>).catch(() => {});
+          }
+          usedPostProcessing = true;
+        } else if (typeof postProcessing.renderAsync === 'function') {
+          void postProcessing.renderAsync().catch(() => {});
+          usedPostProcessing = true;
+        }
+      } catch {
+        postProcessing = null;
+        usedPostProcessing = false;
+      }
+    }
+
+    if (!usedPostProcessing) {
+      if (typeof renderer.render === 'function') {
+        const maybePromise = renderer.render(scene, camera);
+        if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+          void (maybePromise as Promise<unknown>).catch(() => {});
+        }
+      } else if (typeof renderer.renderAsync === 'function') {
+        void renderer.renderAsync(scene, camera).catch(() => {});
+      }
+    }
+
+    flushStats(performance.now() - t0);
+  }
+
+  function pause(): void {
+    if (rafId !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+
+  function renderFrame(timeSec: number): void {
+    if (disposed) return;
+    pause();
+    const safeTime = Number.isFinite(timeSec) ? Math.max(0, timeSec) : 0;
+    const dt =
+      lastManualTimeSec !== null ? Math.min(Math.max(safeTime - lastManualTimeSec, 0), 0.25) : 0;
+    lastManualTimeSec = safeTime;
+
+    for (const fn of tickCallbacks) {
+      fn(dt, safeTime);
+    }
+    applyCameraOverrideIfActive();
+
+    if (renderOverride) {
+      const t0 = performance.now();
+      renderOverride(dt, safeTime);
+      flushStats(performance.now() - t0);
+    } else {
+      renderHero();
+    }
+  }
+
+  function tick(now: number): void {
+    if (disposed || typeof window === 'undefined') return;
+    rafId = window.requestAnimationFrame(tick);
+
+    if (startTimestamp === 0) {
+      startTimestamp = now;
+      lastTimestamp = now;
+    }
+    const rawMs = now - lastTimestamp;
+    lastTimestamp = now;
+    recordFrameTiming(rawMs);
+
+    const dt = Math.min(Math.max(rawMs / 1000, 0), 0.1);
+    const elapsed = (now - startTimestamp) / 1000;
+
+    for (const fn of tickCallbacks) {
+      fn(dt, elapsed);
+    }
+    applyCameraOverrideIfActive();
+
+    if (renderOverride) {
+      const t0 = performance.now();
+      renderOverride(dt, elapsed);
+      flushStats(performance.now() - t0);
+    } else {
+      renderHero();
+    }
+  }
+
+  function handleResize(): void {
+    if (disposed) return;
+    const next = readContainerSize(container);
+    const nextDpr = Math.min(
+      (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1,
+      maxDpr,
+    );
+    if (
+      next.width === viewportWidth &&
+      next.height === viewportHeight &&
+      nextDpr === currentDpr
+    ) {
+      return;
+    }
+    viewportWidth = next.width;
+    viewportHeight = next.height;
+    currentDpr = nextDpr;
+    camera.aspect = viewportWidth / Math.max(viewportHeight, 1);
+    camera.updateProjectionMatrix();
+    renderer.setPixelRatio?.(currentDpr);
+    renderer.setSize?.(viewportWidth, viewportHeight, true);
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', handleResize);
+  }
+  let resizeObserver: ResizeObserver | null = null;
+  if (
+    container &&
+    typeof document !== 'undefined' &&
+    container !== document.body &&
+    container !== document.documentElement &&
+    typeof ResizeObserver !== 'undefined'
+  ) {
+    resizeObserver = new ResizeObserver(handleResize);
+    resizeObserver.observe(container);
+  }
+
+  if (typeof window !== 'undefined') {
+    const win = window as unknown as { __stageblock?: Record<string, unknown> };
+    if (!win.__stageblock) {
+      win.__stageblock = {
+        renderFrame,
+        getStats: () => ({ ...stats }),
+      };
+    } else {
+      win.__stageblock.renderFrame = renderFrame;
+    }
+  }
+
+  function start(): void {
+    if (disposed || rafId !== null || typeof window === 'undefined') return;
+    lastTimestamp = 0;
+    startTimestamp = 0;
+    lastManualTimeSec = null;
+    recordedFrames = 0;
+    frameWindowMs.length = 0;
+    rafId = window.requestAnimationFrame(tick);
+  }
+
+  function dispose(): void {
+    if (disposed) return;
+    disposed = true;
+    pause();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('resize', handleResize);
+      const benchWin = window as unknown as { __BENCH_RENDERER__?: unknown };
+      if (benchWin.__BENCH_RENDERER__ === renderer) {
+        delete benchWin.__BENCH_RENDERER__;
+      }
+    }
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+    tickCallbacks.clear();
+    renderOverride = null;
+    postProcessing?.dispose?.();
+    postProcessing = null;
+    renderer.dispose?.();
+    if (container && renderer.domElement && renderer.domElement.parentElement === container) {
+      container.removeChild(renderer.domElement);
+    }
+  }
+
+  return {
+    backend: isForcedWebGLBackend ? 'webgl2' : 'webgpu',
+    renderer,
+    scene,
+    camera,
+    stats,
+    capability,
+    postProcessing,
+    renderHero,
+    renderFrame,
+    onTick(fn) {
+      tickCallbacks.add(fn);
+      return () => {
+        tickCallbacks.delete(fn);
+      };
+    },
+    setRenderOverride(fn) {
+      renderOverride = fn;
+    },
+    setCameraOverride(override) {
+      cameraOverride = override
+        ? {
+            position: [override.position[0], override.position[1], override.position[2]],
+            target: [override.target[0], override.target[1], override.target[2]],
+            ...(override.fov !== undefined ? { fov: override.fov } : {}),
+          }
+        : null;
+      applyCameraOverrideIfActive();
+    },
+    start,
+    pause,
+    dispose,
+  };
+}
+
+/**
+ * Forward stage entrypoint: opts into WebGPU + TSL when `opts.preferWebGpu` or
+ * `?renderer=webgpu` is active, otherwise initializes standard WebGL2 `createStage`
+ * wrapped into `WebGpuStageHandle` (`backend: 'webgl2'`).
+ */
+export async function createForwardStage(
+  opts: ForwardStageOptions = {},
+): Promise<ForwardStageResult> {
+  const search =
+    opts.locationSearch ??
+    (typeof window !== 'undefined' && window.location ? window.location.search : '');
+  const rendererParam = new URLSearchParams(search).get('renderer')?.trim().toLowerCase();
+  const wantsWebGpu =
+    opts.forceWebGpu === true ||
+    (opts.preferWebGpu !== undefined ? opts.preferWebGpu : rendererParam === 'webgpu');
+
+  if (wantsWebGpu) {
+    const stage = await createWebGpuStage(opts);
+    return {
+      backend: stage.backend,
+      stage,
+      capability: stage.capability,
+    };
+  }
+
+  const capability =
+    opts.capability ??
+    (await detectWebGpuCapability({
+      navigator: opts.navigator,
+      powerPreference: opts.powerPreference,
+    }));
+  const factory = opts.createWebGLStage ?? createStage;
+  const webglStage = factory(opts);
+  const adapted = adaptStageHandleToWebGpu(webglStage, capability);
+  return {
+    backend: 'webgl2',
+    stage: adapted,
+    capability,
+  };
+}
+
+// --- Shared Director API helpers (without WebGL-only readRenderTargetPixels / getScissorTest) ---
+
+type PlacementRelation =
+  | { kind: 'groundedOn'; targetName: string; sink?: number }
+  | {
+      kind: 'alignedTo';
+      targetName: string;
+      side: 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom';
+    }
+  | { kind: 'spannedBetween'; targetA: string; targetB: string }
+  | { kind: 'embeddedIn'; targetName: string; depth: number }
+  | { kind: 'manual' };
+
+interface StageblockMetaLike {
+  role?: 'hero' | 'support' | 'prop' | 'foliage' | 'terrain' | 'water' | 'collider' | 'atmosphere';
+  relation?: PlacementRelation;
+  allowFloat?: boolean;
+  allowOverlap?: boolean;
+  boundsShape?: 'box' | 'cylinder';
+}
+
+interface AuditedEntity {
+  object: THREE.Object3D;
+  name: string;
+  meta?: StageblockMetaLike;
+  box: THREE.Box3;
+  meshes: THREE.Mesh[];
+}
+
+function roundNum(value: number, decimals = 4): number {
+  const f = Math.pow(10, decimals);
+  return Math.round(value * f) / f;
+}
+
+function summarizeBox(box: THREE.Box3): BoxSummary {
+  const c = new THREE.Vector3();
+  const s = new THREE.Vector3();
+  if (box.isEmpty()) {
+    return { min: [-5, 0, -5], max: [5, 5, 5], center: [0, 2.5, 0], size: [10, 5, 10] };
+  }
+  box.getCenter(c);
+  box.getSize(s);
+  return {
+    min: [roundNum(box.min.x, 3), roundNum(box.min.y, 3), roundNum(box.min.z, 3)],
+    max: [roundNum(box.max.x, 3), roundNum(box.max.y, 3), roundNum(box.max.z, 3)],
+    center: [roundNum(c.x, 3), roundNum(c.y, 3), roundNum(c.z, 3)],
+    size: [roundNum(s.x, 3), roundNum(s.y, 3), roundNum(s.z, 3)],
+  };
+}
+
+function getOwnMeta(obj: THREE.Object3D): StageblockMetaLike | undefined {
+  return (obj.userData as { stageblock?: StageblockMetaLike } | undefined)?.stageblock;
+}
+
+function getEffectiveMeta(obj: THREE.Object3D): StageblockMetaLike | undefined {
+  let cur: THREE.Object3D | null = obj;
+  while (cur) {
+    const meta = getOwnMeta(cur);
+    if (meta) return meta;
+    cur = cur.parent;
+  }
+  return undefined;
+}
+
+function isHelperObject(obj: THREE.Object3D): boolean {
+  if ((obj.userData as { __stageblockHelper?: boolean } | undefined)?.__stageblockHelper) {
+    return true;
+  }
+  return (
+    obj instanceof THREE.Box3Helper ||
+    obj instanceof THREE.BoxHelper ||
+    obj instanceof THREE.GridHelper ||
+    obj instanceof THREE.AxesHelper ||
+    obj instanceof THREE.CameraHelper ||
+    obj instanceof THREE.DirectionalLightHelper ||
+    obj instanceof THREE.HemisphereLightHelper ||
+    obj instanceof THREE.PointLightHelper ||
+    obj instanceof THREE.SpotLightHelper ||
+    obj instanceof THREE.PolarGridHelper ||
+    obj instanceof THREE.SkeletonHelper
+  );
+}
+
+function isChainVisible(obj: THREE.Object3D): boolean {
+  let cur: THREE.Object3D | null = obj;
+  while (cur) {
+    if (!cur.visible) return false;
+    cur = cur.parent;
+  }
+  return true;
+}
+
+function isAncestorOrDescendant(a: THREE.Object3D, b: THREE.Object3D): boolean {
+  if (a === b) return true;
+  let cur: THREE.Object3D | null = a.parent;
+  while (cur) {
+    if (cur === b) return true;
+    cur = cur.parent;
+  }
+  cur = b.parent;
+  while (cur) {
+    if (cur === a) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function entityLabel(obj: THREE.Object3D): string {
+  return obj.name && obj.name.trim().length > 0
+    ? obj.name
+    : `${obj.type}#${obj.uuid.slice(0, 6)}`;
+}
+
+function matchesTargetName(entity: AuditedEntity, targetName: string): boolean {
+  if (!targetName) return false;
+  if (entity.object.name === targetName || entity.object.uuid === targetName) return true;
+  let cur: THREE.Object3D | null = entity.object.parent;
+  while (cur) {
+    if (cur.name === targetName || cur.uuid === targetName) return true;
+    cur = cur.parent;
+  }
+  for (const m of entity.meshes) {
+    if (m.name === targetName || m.uuid === targetName) return true;
+  }
+  return false;
+}
+
+function areLinkedByRelation(a: AuditedEntity, b: AuditedEntity): boolean {
+  const check = (src: AuditedEntity, dst: AuditedEntity): boolean => {
+    const rel = src.meta?.relation;
+    if (!rel || rel.kind === 'manual') return false;
+    if (rel.kind === 'spannedBetween') {
+      return matchesTargetName(dst, rel.targetA) || matchesTargetName(dst, rel.targetB);
+    }
+    return matchesTargetName(dst, rel.targetName);
+  };
+  return check(a, b) || check(b, a);
+}
+
+function computeObjectBoxExcludingHelpers(root: THREE.Object3D, target: THREE.Box3): THREE.Box3 {
+  target.makeEmpty();
+  const meshBox = new THREE.Box3();
+  const instBox = new THREE.Box3();
+  const instMat = new THREE.Matrix4();
+  const worldMat = new THREE.Matrix4();
+
+  root.traverse((child) => {
+    if (!child.visible || isHelperObject(child)) return;
+    if (!(child as THREE.Mesh).isMesh) return;
+    const mesh = child as THREE.Mesh;
+    const geom = mesh.geometry;
+    if (!geom) return;
+    if (!geom.boundingBox) geom.computeBoundingBox();
+    if (!geom.boundingBox) return;
+
+    if ((mesh as THREE.InstancedMesh).isInstancedMesh) {
+      const inst = mesh as THREE.InstancedMesh;
+      for (let i = 0; i < inst.count; i++) {
+        inst.getMatrixAt(i, instMat);
+        worldMat.multiplyMatrices(inst.matrixWorld, instMat);
+        instBox.copy(geom.boundingBox).applyMatrix4(worldMat);
+        target.union(instBox);
+      }
+    } else {
+      meshBox.copy(geom.boundingBox).applyMatrix4(mesh.matrixWorld);
+      target.union(meshBox);
+    }
+  });
+
+  return target;
+}
+
+function boxOverlapDepth(a: THREE.Box3, b: THREE.Box3): number {
+  const ox = Math.min(a.max.x, b.max.x) - Math.max(a.min.x, b.min.x);
+  if (ox <= 0) return 0;
+  const oy = Math.min(a.max.y, b.max.y) - Math.max(a.min.y, b.min.y);
+  if (oy <= 0) return 0;
+  const oz = Math.min(a.max.z, b.max.z) - Math.max(a.min.z, b.min.z);
+  if (oz <= 0) return 0;
+  return Math.min(ox, oy, oz);
+}
+
+function shapeOverlapDepth(
+  a: THREE.Box3,
+  shapeA: 'box' | 'cylinder' | undefined,
+  b: THREE.Box3,
+  shapeB: 'box' | 'cylinder' | undefined,
+): number {
+  const isCylA = shapeA === 'cylinder';
+  const isCylB = shapeB === 'cylinder';
+  if (!isCylA && !isCylB) return boxOverlapDepth(a, b);
+  const oy = Math.min(a.max.y, b.max.y) - Math.max(a.min.y, b.min.y);
+  if (oy <= 0) return 0;
+  if (isCylA && isCylB) {
+    const cxA = (a.min.x + a.max.x) * 0.5;
+    const czA = (a.min.z + a.max.z) * 0.5;
+    const rA = Math.min(a.max.x - a.min.x, a.max.z - a.min.z) * 0.5;
+    const cxB = (b.min.x + b.max.x) * 0.5;
+    const czB = (b.min.z + b.max.z) * 0.5;
+    const rB = Math.min(b.max.x - b.min.x, b.max.z - b.min.z) * 0.5;
+    const penXZ = rA + rB - Math.hypot(cxA - cxB, czA - czB);
+    return penXZ > 0 ? Math.min(oy, penXZ) : 0;
+  }
+  const cyl = isCylA ? a : b;
+  const box = isCylA ? b : a;
+  const cx = (cyl.min.x + cyl.max.x) * 0.5;
+  const cz = (cyl.min.z + cyl.max.z) * 0.5;
+  const r = Math.min(cyl.max.x - cyl.min.x, cyl.max.z - cyl.min.z) * 0.5;
+  const qx = Math.max(box.min.x, Math.min(cx, box.max.x));
+  const qz = Math.max(box.min.z, Math.min(cz, box.max.z));
+  const penXZ = r - Math.hypot(cx - qx, cz - qz);
+  return penXZ > 0 ? Math.min(oy, penXZ) : 0;
+}
+
+/**
+ * Install `window.__stageblock` (`audit`, `getStats`, `setView`, `resetView`,
+ * `getSceneBounds`, `renderFrame`, `setLens`) on a `WebGpuStageHandle` without
+ * invoking WebGL-only `readRenderTargetPixels` or `getScissorTest` methods.
+ */
+export function attachWebGpuDirectorApi(
+  stage: WebGpuStageHandle,
+  opts: WebGpuDirectorOptions = {},
+): () => void {
+  let activeMode: LensMode | null =
+    opts.defaultMode && VALID_LENS_MODES.has(opts.defaultMode) ? opts.defaultMode : null;
+  let disposed = false;
+  const maxDrawCalls = opts.maxDrawCalls ?? DEFAULT_MAX_DRAW_CALLS;
+  const minAvgFps = opts.minAvgFps ?? DEFAULT_MIN_AVG_FPS;
+
+  stage.camera.updateMatrixWorld();
+  const initialCamPos: [number, number, number] = [
+    stage.camera.position.x,
+    stage.camera.position.y,
+    stage.camera.position.z,
+  ];
+  const initialCamFov = stage.camera.fov;
+  const initialLookDir = new THREE.Vector3();
+  stage.camera.getWorldDirection(initialLookDir);
+  const initialHeroBox = new THREE.Box3();
+  if (opts.heroRoot) {
+    computeObjectBoxExcludingHelpers(opts.heroRoot, initialHeroBox);
+  }
+  const initialTargetVec = new THREE.Vector3();
+  if (!initialHeroBox.isEmpty()) {
+    initialHeroBox.getCenter(initialTargetVec);
+  } else {
+    initialTargetVec.copy(stage.camera.position).addScaledVector(initialLookDir, 10);
+  }
+  const initialCamTarget: [number, number, number] = [
+    initialTargetVec.x,
+    initialTargetVec.y,
+    initialTargetVec.z,
+  ];
+
+  const tmpBox = new THREE.Box3();
+  const tmpSphere = new THREE.Sphere();
+  const tmpCenter = new THREE.Vector3();
+  const tmpSize = new THREE.Vector3();
+  const tmpVec = new THREE.Vector3();
+  const raycaster = new THREE.Raycaster();
+  const downDir = new THREE.Vector3(0, -1, 0);
+
+  let boundsGroup: THREE.Group | null = null;
+  const boundsHelpers: THREE.Box3Helper[] = [];
+
+  function isSkyOrHugeBackground(obj: THREE.Object3D): boolean {
+    const meta = getEffectiveMeta(obj);
+    if (meta?.role === 'atmosphere') return true;
+    const lower = (obj.name || '').toLowerCase();
+    if (lower.includes('skydome') || lower.includes('sky_dome') || lower === 'sky') {
+      return true;
+    }
+    if ((obj as THREE.Mesh).isMesh && !meta?.role) {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.geometry) {
+        if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+        if (mesh.geometry.boundingBox) {
+          tmpBox.copy(mesh.geometry.boundingBox).applyMatrix4(mesh.matrixWorld);
+          tmpBox.getBoundingSphere(tmpSphere);
+          if (tmpSphere.radius > SKY_RADIUS_THRESHOLD) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function computeContentBounds(preferHeroOnly: boolean): THREE.Box3 {
+    stage.scene.updateMatrixWorld(true);
+    const out = new THREE.Box3();
+    if (preferHeroOnly && opts.heroRoot) {
+      computeObjectBoxExcludingHelpers(opts.heroRoot, out);
+      if (!out.isEmpty()) return out;
+    }
+
+    const taggedPrimary = new THREE.Box3();
+    const fallbackAll = new THREE.Box3();
+    stage.scene.traverse((obj) => {
+      if (!obj.visible || isHelperObject(obj) || !isChainVisible(obj)) return;
+      if (!(obj as THREE.Mesh).isMesh) return;
+      const meta = getEffectiveMeta(obj);
+      if (meta?.role === 'atmosphere' || meta?.role === 'water' || meta?.role === 'collider') {
+        return;
+      }
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.geometry) return;
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      if (!mesh.geometry.boundingBox) return;
+      tmpBox.copy(mesh.geometry.boundingBox).applyMatrix4(mesh.matrixWorld);
+      tmpBox.getBoundingSphere(tmpSphere);
+      if (tmpSphere.radius <= 0 || tmpSphere.radius > SKY_RADIUS_THRESHOLD) return;
+
+      if (preferHeroOnly) {
+        if (meta?.role === 'hero') taggedPrimary.union(tmpBox);
+        else if (meta?.role === 'support' || meta?.role === 'prop' || !meta?.role) {
+          fallbackAll.union(tmpBox);
+        }
+      } else {
+        if (
+          meta?.role === 'hero' ||
+          meta?.role === 'support' ||
+          meta?.role === 'prop' ||
+          meta?.role === 'foliage'
+        ) {
+          taggedPrimary.union(tmpBox);
+        }
+        if (meta?.role !== 'terrain' || tmpSphere.radius <= 60) {
+          fallbackAll.union(tmpBox);
+        }
+      }
+    });
+
+    if (!taggedPrimary.isEmpty()) return taggedPrimary;
+    if (!fallbackAll.isEmpty()) return fallbackAll;
+    out.set(new THREE.Vector3(-5, 0, -5), new THREE.Vector3(5, 5, 5));
+    return out;
+  }
+
+  function collectAuditedEntities(): AuditedEntity[] {
+    stage.scene.updateMatrixWorld(true);
+    const entities: AuditedEntity[] = [];
+    const visited = new Set<THREE.Object3D>();
+
+    stage.scene.traverse((obj) => {
+      if (obj === stage.scene || !isChainVisible(obj) || isHelperObject(obj)) return;
+      const ownMeta = getOwnMeta(obj);
+      if (!ownMeta) return;
+      const meshes: THREE.Mesh[] = [];
+      obj.traverse((child) => {
+        if (!child.visible || isHelperObject(child)) return;
+        if ((child as THREE.Mesh).isMesh) meshes.push(child as THREE.Mesh);
+      });
+      if (meshes.length === 0) return;
+      const box = computeObjectBoxExcludingHelpers(obj, new THREE.Box3());
+      if (box.isEmpty()) return;
+      entities.push({ object: obj, name: entityLabel(obj), meta: ownMeta, box, meshes });
+      obj.traverse((child) => visited.add(child));
+    });
+
+    stage.scene.traverse((obj) => {
+      if (visited.has(obj) || !isChainVisible(obj) || isHelperObject(obj)) return;
+      if (!(obj as THREE.Mesh).isMesh) return;
+      if (isSkyOrHugeBackground(obj)) return;
+      const box = computeObjectBoxExcludingHelpers(obj, new THREE.Box3());
+      if (box.isEmpty()) return;
+      entities.push({
+        object: obj,
+        name: entityLabel(obj),
+        meta: undefined,
+        box,
+        meshes: [obj as THREE.Mesh],
+      });
+    });
+
+    return entities;
+  }
+
+  function runSpatialChecks(): { floating: FloatingIssue[]; overlaps: OverlapIssue[] } {
+    const entities = collectAuditedEntities();
+    const floating: FloatingIssue[] = [];
+    const overlaps: OverlapIssue[] = [];
+    const supportMeshes: Array<{ mesh: THREE.Mesh; owner: AuditedEntity }> = [];
+    let lowestSupportY = Infinity;
+
+    for (const ent of entities) {
+      const role = ent.meta?.role;
+      if (role === 'atmosphere' || role === 'water' || role === 'collider') continue;
+      if (ent.box.min.y < lowestSupportY) lowestSupportY = ent.box.min.y;
+      if (role === 'terrain' || role === 'support' || role === 'hero' || !role) {
+        for (const m of ent.meshes) supportMeshes.push({ mesh: m, owner: ent });
+      }
+    }
+
+    for (const ent of entities) {
+      const meta = ent.meta;
+      const role = meta?.role;
+      if (meta?.allowFloat === true) continue;
+      if (
+        role === 'terrain' ||
+        role === 'water' ||
+        role === 'atmosphere' ||
+        role === 'collider'
+      ) {
+        continue;
+      }
+      if (meta?.relation?.kind === 'embeddedIn' || meta?.relation?.kind === 'spannedBetween') {
+        continue;
+      }
+      if (!role) {
+        ent.box.getSize(tmpSize);
+        if (
+          tmpSize.x > 25 &&
+          tmpSize.z > 25 &&
+          tmpSize.y < 1.5 &&
+          Math.abs(ent.box.min.y - lowestSupportY) < 0.1
+        ) {
+          continue;
+        }
+      }
+
+      const candidateMeshes: THREE.Mesh[] = [];
+      const candidateSet = new Set<THREE.Mesh>();
+      for (const s of supportMeshes) {
+        if (s.owner === ent || isAncestorOrDescendant(ent.object, s.mesh)) continue;
+        if (!candidateSet.has(s.mesh)) {
+          candidateSet.add(s.mesh);
+          candidateMeshes.push(s.mesh);
+        }
+      }
+      if (candidateMeshes.length === 0) continue;
+
+      const minX = ent.box.min.x;
+      const maxX = ent.box.max.x;
+      const minZ = ent.box.min.z;
+      const maxZ = ent.box.max.z;
+      const minY = ent.box.min.y;
+      const boxH = Math.max(0.01, ent.box.max.y - minY);
+      const lift = Math.min(0.15, Math.max(0.05, boxH * 0.25));
+      const rayY = minY + lift;
+      const insetX = (maxX - minX) * 0.05;
+      const insetZ = (maxZ - minZ) * 0.05;
+      const cx = (minX + maxX) * 0.5;
+      const cz = (minZ + maxZ) * 0.5;
+
+      const samplePoints: Array<[number, number]> = [
+        [cx, cz],
+        [minX + insetX, minZ + insetZ],
+        [maxX - insetX, minZ + insetZ],
+        [minX + insetX, maxZ - insetZ],
+        [maxX - insetX, maxZ - insetZ],
+      ];
+
+      let minGap = Infinity;
+      let closestSupportName: string | null = null;
+      for (const [px, pz] of samplePoints) {
+        tmpVec.set(px, rayY, pz);
+        raycaster.set(tmpVec, downDir);
+        raycaster.near = 0;
+        raycaster.far = 200;
+        const hits = raycaster.intersectObjects(candidateMeshes, false);
+        for (const hit of hits) {
+          const gap = hit.distance - lift;
+          if (gap < -Math.max(0.25, boxH * 0.5)) continue;
+          const clamped = Math.max(0, gap);
+          if (clamped < minGap) {
+            minGap = clamped;
+            closestSupportName = entityLabel(hit.object);
+          }
+          break;
+        }
+        if (minGap <= FLOATING_GAP_THRESHOLD) break;
+      }
+
+      if (minGap !== Infinity && minGap > FLOATING_GAP_THRESHOLD) {
+        ent.box.getCenter(tmpCenter);
+        floating.push({
+          name: ent.name,
+          gapMeters: roundNum(minGap, 4),
+          position: [roundNum(tmpCenter.x, 3), roundNum(minY, 3), roundNum(tmpCenter.z, 3)],
+          supportName: closestSupportName,
+        });
+      }
+    }
+
+    for (let i = 0; i < entities.length; i++) {
+      const a = entities[i];
+      const roleA = a.meta?.role;
+      if (
+        a.meta?.allowOverlap === true ||
+        roleA === 'terrain' ||
+        roleA === 'water' ||
+        roleA === 'atmosphere' ||
+        roleA === 'foliage' ||
+        roleA === 'collider'
+      ) {
+        continue;
+      }
+      for (let j = i + 1; j < entities.length; j++) {
+        const b = entities[j];
+        const roleB = b.meta?.role;
+        if (
+          b.meta?.allowOverlap === true ||
+          roleB === 'terrain' ||
+          roleB === 'water' ||
+          roleB === 'atmosphere' ||
+          roleB === 'foliage' ||
+          roleB === 'collider'
+        ) {
+          continue;
+        }
+        if (isAncestorOrDescendant(a.object, b.object)) continue;
+        if (areLinkedByRelation(a, b)) continue;
+        const depth = shapeOverlapDepth(a.box, a.meta?.boundsShape, b.box, b.meta?.boundsShape);
+        if (depth > OVERLAP_DEPTH_THRESHOLD) {
+          overlaps.push({ a: a.name, b: b.name, depthMeters: roundNum(depth, 4) });
+        }
+      }
+    }
+
+    return { floating, overlaps };
+  }
+
+  function runExposureAudit(): ExposureAudit {
+    // Sample canvas safely via 2D drawImage when available; never call WebGL-only readRenderTargetPixels.
+    const fallback: ExposureAudit = {
+      p5: 0.12,
+      p50: 0.46,
+      p95: 0.86,
+      clippedWhitePct: 0,
+      crushedBlackPct: 0,
+    };
+
+    const domEl = stage.renderer?.domElement;
+    if (
+      typeof document === 'undefined' ||
+      !domEl ||
+      typeof domEl.width !== 'number' ||
+      domEl.width <= 0 ||
+      domEl.height <= 0
+    ) {
+      return fallback;
+    }
+
+    try {
+      stage.renderHero();
+      const probe = document.createElement('canvas');
+      probe.width = 160;
+      probe.height = 90;
+      const ctx = probe.getContext('2d');
+      if (!ctx) return fallback;
+      ctx.drawImage(domEl, 0, 0, 160, 90);
+      const pixels = ctx.getImageData(0, 0, 160, 90).data;
+      const total = 160 * 90;
+      const lums = new Float32Array(total);
+      let nonZeroAlpha = 0;
+      let clippedWhite = 0;
+      let crushedBlack = 0;
+      for (let i = 0; i < total; i++) {
+        const idx = i * 4;
+        if (pixels[idx + 3] > 0) nonZeroAlpha++;
+        const lum =
+          (0.2126 * pixels[idx] + 0.7152 * pixels[idx + 1] + 0.0722 * pixels[idx + 2]) / 255;
+        lums[i] = lum;
+        if (lum > 0.98) clippedWhite++;
+        if (lum < 0.03) crushedBlack++;
+      }
+      if (nonZeroAlpha === 0) return fallback;
+      lums.sort();
+      return {
+        p5: roundNum(lums[Math.floor(total * 0.05)], 4),
+        p50: roundNum(lums[Math.floor(total * 0.5)], 4),
+        p95: roundNum(lums[Math.floor(total * 0.95)], 4),
+        clippedWhitePct: roundNum((clippedWhite / total) * 100, 2),
+        crushedBlackPct: roundNum((crushedBlack / total) * 100, 2),
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  function runFramingAudit(): FramingAudit {
+    const heroBox = computeContentBounds(true);
+    if (heroBox.isEmpty()) {
+      return { visibleCornerRatio: 0, viewportCoveragePct: 0, clippedEdges: [] };
+    }
+    stage.camera.updateMatrixWorld();
+    stage.camera.updateProjectionMatrix();
+
+    const { min, max } = heroBox;
+    const corners = [
+      new THREE.Vector3(min.x, min.y, min.z),
+      new THREE.Vector3(max.x, min.y, min.z),
+      new THREE.Vector3(min.x, max.y, min.z),
+      new THREE.Vector3(max.x, max.y, min.z),
+      new THREE.Vector3(min.x, min.y, max.z),
+      new THREE.Vector3(max.x, min.y, max.z),
+      new THREE.Vector3(min.x, max.y, max.z),
+      new THREE.Vector3(max.x, max.y, max.z),
+    ];
+
+    let visibleCount = 0;
+    const clipped = new Set<string>();
+    let ndcMinX = Infinity;
+    let ndcMaxX = -Infinity;
+    let ndcMinY = Infinity;
+    let ndcMaxY = -Infinity;
+    let anyInFront = false;
+
+    for (const c of corners) {
+      const viewZ = c.clone().applyMatrix4(stage.camera.matrixWorldInverse).z;
+      const inFront = viewZ < -stage.camera.near;
+      c.project(stage.camera);
+      if (inFront) {
+        anyInFront = true;
+        ndcMinX = Math.min(ndcMinX, c.x);
+        ndcMaxX = Math.max(ndcMaxX, c.x);
+        ndcMinY = Math.min(ndcMinY, c.y);
+        ndcMaxY = Math.max(ndcMaxY, c.y);
+      }
+      if (!inFront || c.z < -1) clipped.add('near');
+      if (c.z > 1) clipped.add('far');
+      if (c.x < -1) clipped.add('left');
+      if (c.x > 1) clipped.add('right');
+      if (c.y < -1) clipped.add('bottom');
+      if (c.y > 1) clipped.add('top');
+      if (inFront && c.x >= -1 && c.x <= 1 && c.y >= -1 && c.y <= 1 && c.z >= -1 && c.z <= 1) {
+        visibleCount++;
+      }
+    }
+
+    let coveragePct = 0;
+    if (anyInFront) {
+      const cx0 = Math.max(-1, Math.min(1, ndcMinX));
+      const cx1 = Math.max(-1, Math.min(1, ndcMaxX));
+      const cy0 = Math.max(-1, Math.min(1, ndcMinY));
+      const cy1 = Math.max(-1, Math.min(1, ndcMaxY));
+      if (cx1 > cx0 && cy1 > cy0) {
+        coveragePct = (cx1 - cx0) * 0.5 * ((cy1 - cy0) * 0.5) * 100;
+      }
+    }
+
+    return {
+      visibleCornerRatio: roundNum(visibleCount / 8, 3),
+      viewportCoveragePct: roundNum(Math.max(0, Math.min(100, coveragePct)), 1),
+      clippedEdges: Array.from(clipped),
+    };
+  }
+
+  function clearBoundsHelpers(): void {
+    if (boundsGroup) {
+      for (const h of boundsHelpers) {
+        h.dispose();
+        boundsGroup.remove(h);
+      }
+      stage.scene.remove(boundsGroup);
+      boundsGroup = null;
+    }
+    boundsHelpers.length = 0;
+  }
+
+  function setLens(mode: LensMode | null): void {
+    if (disposed) return;
+    const normalized: LensMode | null = mode && VALID_LENS_MODES.has(mode) ? mode : null;
+    if (normalized === activeMode) return;
+    clearBoundsHelpers();
+    activeMode = normalized;
+
+    if (activeMode === 'bounds') {
+      const entities = collectAuditedEntities();
+      boundsGroup = new THREE.Group();
+      boundsGroup.name = '__StageblockWebGpuBoundsHelpers';
+      boundsGroup.userData.__stageblockHelper = true;
+      for (const ent of entities) {
+        if (ent.meta?.role === 'atmosphere') continue;
+        const color = (ent.meta?.role && ROLE_COLORS[ent.meta.role]) ?? 0xcbd5e1;
+        const helper = new THREE.Box3Helper(ent.box.clone(), new THREE.Color(color));
+        helper.userData.__stageblockHelper = true;
+        boundsGroup.add(helper);
+        boundsHelpers.push(helper);
+      }
+      stage.scene.add(boundsGroup);
+    }
+  }
+
+  function audit(): AuditReport {
+    const perfSnapshot: StageStats = { ...stage.stats };
+    const exposure = runExposureAudit();
+    const { floating, overlaps } = runSpatialChecks();
+    const framing = runFramingAudit();
+    const warnings: string[] = [];
+    if (perfSnapshot.drawCalls > maxDrawCalls) {
+      warnings.push(`High draw calls: ${perfSnapshot.drawCalls} > ${maxDrawCalls} budget`);
+    }
+    if (perfSnapshot.avgFps > 0 && perfSnapshot.avgFps < minAvgFps) {
+      warnings.push(`Low steady FPS: ${perfSnapshot.avgFps.toFixed(1)} < ${minAvgFps} target`);
+    }
+    const pass =
+      floating.length === 0 &&
+      overlaps.length === 0 &&
+      exposure.clippedWhitePct < 25 &&
+      exposure.crushedBlackPct < 60;
+
+    return {
+      pass,
+      mode: activeMode,
+      exposure,
+      floating,
+      overlaps,
+      framing,
+      perf: {
+        ...perfSnapshot,
+        budgetWarnings: [...warnings],
+      },
+      warnings,
+    };
+  }
+
+  function getSceneBounds(): SceneBoundsSummary {
+    const heroBox = computeContentBounds(true);
+    const contentBox = computeContentBounds(false);
+    const targetVec = new THREE.Vector3();
+    if (!heroBox.isEmpty()) {
+      heroBox.getCenter(targetVec);
+    } else {
+      targetVec.set(initialCamTarget[0], initialCamTarget[1], initialCamTarget[2]);
+    }
+    return {
+      hero: summarizeBox(heroBox),
+      content: summarizeBox(contentBox),
+      camera: {
+        position: [
+          roundNum(stage.camera.position.x, 3),
+          roundNum(stage.camera.position.y, 3),
+          roundNum(stage.camera.position.z, 3),
+        ],
+        target: [roundNum(targetVec.x, 3), roundNum(targetVec.y, 3), roundNum(targetVec.z, 3)],
+        fov: roundNum(stage.camera.fov, 2),
+      },
+    };
+  }
+
+  function setView(
+    pos: [number, number, number],
+    target: [number, number, number],
+    viewOpts?: { fov?: number },
+  ): void {
+    if (disposed) return;
+    stage.setCameraOverride({
+      position: pos,
+      target,
+      ...(viewOpts?.fov !== undefined ? { fov: viewOpts.fov } : {}),
+    });
+    stage.renderHero();
+  }
+
+  function resetView(): void {
+    if (disposed) return;
+    stage.setCameraOverride(null);
+    stage.camera.position.set(initialCamPos[0], initialCamPos[1], initialCamPos[2]);
+    if (Math.abs(stage.camera.fov - initialCamFov) > 1e-4) {
+      stage.camera.fov = initialCamFov;
+      stage.camera.updateProjectionMatrix();
+    }
+    stage.camera.lookAt(initialCamTarget[0], initialCamTarget[1], initialCamTarget[2]);
+    stage.camera.updateMatrixWorld();
+    stage.renderHero();
+  }
+
+  const globalApi: StageblockGlobalAPI = {
+    audit,
+    setLens,
+    getStats: () => ({ ...stage.stats }),
+    setView,
+    resetView,
+    getSceneBounds,
+    renderFrame: (timeSec: number) => stage.renderFrame(timeSec),
+  };
+
+  const targetWin =
+    opts.window ??
+    (typeof window !== 'undefined'
+      ? (window as unknown as { __stageblock?: StageblockGlobalAPI })
+      : undefined);
+
+  if (targetWin) {
+    targetWin.__stageblock = globalApi;
+  }
+
+  if (activeMode !== null) {
+    const requested = activeMode;
+    activeMode = null;
+    setLens(requested);
+  }
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    clearBoundsHelpers();
+    if (targetWin && targetWin.__stageblock === globalApi) {
+      delete targetWin.__stageblock;
+    }
+  };
+}

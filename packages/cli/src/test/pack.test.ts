@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -531,6 +532,673 @@ describe('stageblock args + pack-card + pack-pbr', () => {
         0,
         `Expected 0 magenta halo pixels after despill + dilation, found ${magentaHaloPixels}`,
       );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('pack-pbr accepts stylized-daylight and studio-showcase moods', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-pack-moods-'));
+    try {
+      const size = 64;
+      const rgb = Buffer.alloc(size * size * 3);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const idx = (y * size + x) * 3;
+          rgb[idx] = 248;
+          rgb[idx + 1] = 140 + ((x * 3) % 80);
+          rgb[idx + 2] = 190 + ((y * 2) % 50);
+        }
+      }
+      const albedoPath = path.join(tmpDir, 'frosting.png');
+      await sharp(rgb, { raw: { width: size, height: size, channels: 3 } })
+        .png()
+        .toFile(albedoPath);
+
+      for (const mood of ['stylized-daylight', 'studio-showcase']) {
+        const { stdout } = await execFileAsync(process.execPath, [
+          CLI_ENTRY,
+          'pack-pbr',
+          '--albedo',
+          albedoPath,
+          '--auto-height',
+          '--name',
+          `frost_${mood.replace('-', '_')}`,
+          '--size',
+          '64',
+          '--mood',
+          mood,
+          '--out',
+          path.join(tmpDir, 'assets'),
+          '--json',
+        ]);
+        const res = JSON.parse(stdout) as PackPbrResult;
+        assert.equal(res.status, 'OK');
+        assert.equal(res.autoHeight, true);
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('pack-pbr --delight removes uneven low-frequency illumination while preserving local texture detail', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-pack-delight-'));
+    try {
+      const size = 128;
+      const rgb = Buffer.alloc(size * size * 3);
+
+      // Synthetic stone texture with a strong directional illumination shadow ramp (0.38x -> 1.45x)
+      // plus crisp high-frequency micro-grain detail
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const u = x / (size - 1);
+          const v = y / (size - 1);
+          const shadowField = 0.42 + 0.95 * u * 0.75 + 0.28 * Math.sin(v * Math.PI);
+          const detail = ((x >> 2) + (y >> 2)) % 2 === 0 ? 18 : -18;
+          const base = Math.max(20, Math.min(245, Math.round((138 + detail) * shadowField)));
+          const o = (y * size + x) * 3;
+          rgb[o] = Math.min(255, Math.round(base * 1.04));
+          rgb[o + 1] = base;
+          rgb[o + 2] = Math.max(0, Math.round(base * 0.92));
+        }
+      }
+
+      const albedoPath = path.join(tmpDir, 'shadowed_stone.png');
+      await sharp(rgb, { raw: { width: size, height: size, channels: 3 } }).png().toFile(albedoPath);
+
+      // Passing --delight alone without --height/--auto-height/--estimate-normals/--decal must still fail clearly
+      await assert.rejects(
+        execFileAsync(process.execPath, [
+          CLI_ENTRY,
+          'pack-pbr',
+          '--albedo',
+          albedoPath,
+          '--delight',
+          '--json',
+        ]),
+        (err: { code?: number; stdout?: string }) => {
+          assert.equal(err.code, 1);
+          const parsed = JSON.parse(err.stdout ?? '{}') as { status?: string; error?: string };
+          assert.equal(parsed.status, 'ERROR');
+          assert.ok(parsed.error?.includes('--height'));
+          return true;
+        },
+      );
+
+      const { stdout } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-pbr',
+        '--albedo',
+        albedoPath,
+        '--auto-height',
+        '--delight',
+        '--seam-mode',
+        'none',
+        '--name',
+        'delit_stone',
+        '--size',
+        String(size),
+        '--out',
+        path.join(tmpDir, 'assets'),
+        '--json',
+      ]);
+      const res = JSON.parse(stdout) as PackPbrResult;
+      assert.equal(res.status, 'OK');
+      assert.equal(res.delighted, true);
+      assert.equal(res.inferenceSource, 'local-fallback');
+      assert.equal(res.size, size);
+
+      const diffPath = path.join(res.outputDir, res.manifest.files.diffuse!);
+      const { data: outData, info } = await sharp(diffPath).raw().toBuffer({ resolveWithObject: true });
+      assert.equal(info.width, size);
+      assert.equal(info.height, size);
+      assert.equal(info.channels, 3);
+
+      // Measure 4x4 coarse spatial block-mean luminance variance before vs after delighting
+      const blockVariance = (buf: Uint8Array): number => {
+        const grid = 4;
+        const cell = size / grid;
+        const means: number[] = [];
+        for (let gy = 0; gy < grid; gy++) {
+          for (let gx = 0; gx < grid; gx++) {
+            let sum = 0;
+            for (let y = gy * cell; y < (gy + 1) * cell; y++) {
+              for (let x = gx * cell; x < (gx + 1) * cell; x++) {
+                const o = (y * size + x) * 3;
+                sum += 0.2126 * buf[o] + 0.7152 * buf[o + 1] + 0.0722 * buf[o + 2];
+              }
+            }
+            means.push(sum / (cell * cell));
+          }
+        }
+        const avg = means.reduce((a, b) => a + b, 0) / means.length;
+        return means.reduce((a, b) => a + (b - avg) ** 2, 0) / means.length;
+      };
+
+      const inVar = blockVariance(rgb);
+      const outVar = blockVariance(outData);
+      assert.ok(
+        outVar < inVar * 0.35,
+        `Expected low-frequency illumination variance to drop sharply: ${inVar.toFixed(1)} -> ${outVar.toFixed(1)}`,
+      );
+
+      // Verify local checkerboard detail contrast survived delighting
+      let highFreqDiffSum = 0;
+      for (let y = 8; y < size - 8; y++) {
+        for (let x = 8; x < size - 8; x++) {
+          const o0 = (y * size + x) * 3;
+          const o1 = (y * size + (x + 4)) * 3;
+          highFreqDiffSum += Math.abs(outData[o0 + 1] - outData[o1 + 1]);
+        }
+      }
+      const meanLocalContrast = highFreqDiffSum / ((size - 16) * (size - 16));
+      assert.ok(meanLocalContrast > 8, `Expected preserved local texture detail, got contrast=${meanLocalContrast.toFixed(2)}`);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('pack-pbr --estimate-normals works standalone without --height or --auto-height', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-pack-estnorm-'));
+    try {
+      const size = 128;
+      const rgb = Buffer.alloc(size * size * 3);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const tileEdge = x % 32 < 3 || y % 32 < 3;
+          const o = (y * size + x) * 3;
+          const v = tileEdge ? 82 : 178 + ((x * 7 + y * 11) & 15);
+          rgb[o] = v;
+          rgb[o + 1] = Math.max(0, v - 12);
+          rgb[o + 2] = Math.max(0, v - 22);
+        }
+      }
+      const albedoPath = path.join(tmpDir, 'tiles.png');
+      await sharp(rgb, { raw: { width: size, height: size, channels: 3 } }).png().toFile(albedoPath);
+
+      const { stdout } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-pbr',
+        '--albedo',
+        albedoPath,
+        '--estimate-normals',
+        '--size',
+        String(size),
+        '--name',
+        'estimated_tiles',
+        '--out',
+        path.join(tmpDir, 'assets'),
+        '--json',
+      ]);
+      const res = JSON.parse(stdout) as PackPbrResult;
+      assert.equal(res.status, 'OK');
+      assert.equal(res.normalsEstimated, true);
+      assert.equal(res.inferenceSource, 'local-fallback');
+      assert.equal(res.size, size);
+      assert.ok(Math.abs(res.normalMeanRGB[0] - 128) <= 2);
+      assert.ok(Math.abs(res.normalMeanRGB[1] - 128) <= 2);
+      assert.ok(res.normalMeanRGB[2] > 210);
+
+      for (const rel of [
+        res.manifest.files.diffuse!,
+        res.manifest.files.normal!,
+        res.manifest.files.arm!,
+      ]) {
+        const meta = await sharp(path.join(res.outputDir, rel)).metadata();
+        assert.equal(meta.format, 'webp');
+        assert.equal(meta.width, size);
+        assert.equal(meta.height, size);
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('pack-pbr --decal generates non-tiling RGBA decals with edge bleed, neutral border normals, and supports --chroma-key and --alpha', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-pack-decal-'));
+    try {
+      const size = 128;
+
+      // 1) RGBA PNG with white transparent outer region
+      const rgba = Buffer.alloc(size * size * 4);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const idx = (y * size + x) * 4;
+          const dist = Math.hypot(x - size / 2, y - size / 2);
+          if (dist <= 34) {
+            rgba[idx] = 175;
+            rgba[idx + 1] = 62;
+            rgba[idx + 2] = 44;
+            rgba[idx + 3] = 255;
+          } else {
+            rgba[idx] = 255;
+            rgba[idx + 1] = 255;
+            rgba[idx + 2] = 255;
+            rgba[idx + 3] = 0;
+          }
+        }
+      }
+      const rgbaPath = path.join(tmpDir, 'crest_rgba.png');
+      await sharp(rgba, { raw: { width: size, height: size, channels: 4 } }).png().toFile(rgbaPath);
+
+      const { stdout: rgbaOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-pbr',
+        '--albedo',
+        rgbaPath,
+        '--decal',
+        '--size',
+        String(size),
+        '--name',
+        'wall_crest',
+        '--out',
+        path.join(tmpDir, 'assets'),
+        '--json',
+      ]);
+      const rgbaRes = JSON.parse(rgbaOut) as PackPbrResult;
+      assert.equal(rgbaRes.status, 'OK');
+      assert.equal(rgbaRes.tiled, false);
+      assert.equal(rgbaRes.seamMode, 'none');
+      assert.equal(rgbaRes.decal?.enabled, true);
+      assert.equal(rgbaRes.decal?.nonTiling, true);
+      assert.equal(rgbaRes.decal?.wrapMode, 'clamp');
+      assert.equal(rgbaRes.decal?.hasAlpha, true);
+      assert.equal(rgbaRes.decal?.alphaTest, 0.05);
+      assert.ok((rgbaRes.decal?.coveragePct ?? 0) > 15 && (rgbaRes.decal?.coveragePct ?? 100) < 40);
+      assert.deepEqual(rgbaRes.manifest.decal, rgbaRes.decal);
+
+      const diffPath = path.join(rgbaRes.outputDir, rgbaRes.manifest.files.diffuse!);
+      const diffMeta = await sharp(diffPath).metadata();
+      assert.equal(diffMeta.hasAlpha, true);
+      assert.equal(diffMeta.width, size);
+
+      const { data: diffPx } = await sharp(diffPath).raw().toBuffer({ resolveWithObject: true });
+      const norPath = path.join(rgbaRes.outputDir, rgbaRes.manifest.files.normal!);
+      const { data: norPx } = await sharp(norPath).raw().toBuffer({ resolveWithObject: true });
+
+      let transparentNearEdgeWhiteCount = 0;
+      let nonNeutralTransparentNormals = 0;
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const i = y * size + x;
+          const a = diffPx[i * 4 + 3];
+          if (a < 16) {
+            const nr = norPx[i * 3];
+            const ng = norPx[i * 3 + 1];
+            const nb = norPx[i * 3 + 2];
+            if (Math.abs(nr - 128) > 4 || Math.abs(ng - 128) > 4 || nb < 250) {
+              nonNeutralTransparentNormals++;
+            }
+          }
+          // Immediately outside the opaque radius (34..37px), dilated bleed should replace pure white
+          const dist = Math.hypot(x - size / 2, y - size / 2);
+          if (a === 0 && dist > 34.5 && dist < 37.5) {
+            if (diffPx[i * 4] > 235 && diffPx[i * 4 + 1] > 235 && diffPx[i * 4 + 2] > 235) {
+              transparentNearEdgeWhiteCount++;
+            }
+          }
+        }
+      }
+      assert.equal(transparentNearEdgeWhiteCount, 0, 'Expected dilated decal border RGB without white bleed');
+      assert.equal(nonNeutralTransparentNormals, 0, 'Expected neutral (128,128,255) normals where alpha < 16');
+
+      // 2) --decal + --chroma-key #ff00ff
+      const chromaRgb = Buffer.alloc(size * size * 3);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const o = (y * size + x) * 3;
+          if (Math.abs(x - size / 2) <= 28 && Math.abs(y - size / 2) <= 28) {
+            chromaRgb[o] = 64;
+            chromaRgb[o + 1] = 132;
+            chromaRgb[o + 2] = 74;
+          } else {
+            chromaRgb[o] = 255;
+            chromaRgb[o + 1] = 0;
+            chromaRgb[o + 2] = 255;
+          }
+        }
+      }
+      const chromaPath = path.join(tmpDir, 'emblem_magenta.png');
+      await sharp(chromaRgb, { raw: { width: size, height: size, channels: 3 } }).png().toFile(chromaPath);
+
+      const { stdout: chromaOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-pbr',
+        '--albedo',
+        chromaPath,
+        '--decal',
+        '--chroma-key',
+        '#ff00ff',
+        '--alpha-test',
+        '0.2',
+        '--size',
+        String(size),
+        '--name',
+        'moss_patch',
+        '--out',
+        path.join(tmpDir, 'assets'),
+        '--json',
+      ]);
+      const chromaRes = JSON.parse(chromaOut) as PackPbrResult;
+      assert.equal(chromaRes.decal?.hasAlpha, true);
+      assert.equal(chromaRes.decal?.alphaTest, 0.2);
+      assert.equal(chromaRes.decal?.wrapMode, 'clamp');
+
+      // 3) --decal + explicit --alpha mask
+      const rgbPlain = Buffer.alloc(size * size * 3, 150);
+      const maskGray = Buffer.alloc(size * size, 0);
+      for (let y = 32; y < 96; y++) {
+        for (let x = 32; x < 96; x++) {
+          maskGray[y * size + x] = 255;
+        }
+      }
+      const plainPath = path.join(tmpDir, 'plain.png');
+      const alphaPath = path.join(tmpDir, 'mask.png');
+      await Promise.all([
+        sharp(rgbPlain, { raw: { width: size, height: size, channels: 3 } }).png().toFile(plainPath),
+        sharp(maskGray, { raw: { width: size, height: size, channels: 1 } }).png().toFile(alphaPath),
+      ]);
+
+      const { stdout: alphaOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-pbr',
+        '--albedo',
+        plainPath,
+        '--decal',
+        '--alpha',
+        alphaPath,
+        '--size',
+        String(size),
+        '--name',
+        'masked_decal',
+        '--out',
+        path.join(tmpDir, 'assets'),
+        '--json',
+      ]);
+      const alphaRes = JSON.parse(alphaOut) as PackPbrResult;
+      assert.equal(alphaRes.decal?.hasAlpha, true);
+      assert.ok((alphaRes.decal?.coveragePct ?? 0) > 20 && (alphaRes.decal?.coveragePct ?? 100) < 30);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('pack-pbr supports mocked remote inference URL/env, remote fast-fail, and auto fallback', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-pack-remote-'));
+    const size = 64;
+    const seenPaths: string[] = [];
+    const seenAuths: Array<string | undefined> = [];
+    let failServer = false;
+
+    const delitPng = await sharp(
+      Buffer.alloc(size * size * 3, 140),
+      { raw: { width: size, height: size, channels: 3 } },
+    ).png().toBuffer();
+
+    const normalRaw = Buffer.alloc(size * size * 3);
+    for (let i = 0; i < size * size; i++) {
+      normalRaw[i * 3] = 128;
+      normalRaw[i * 3 + 1] = 128;
+      normalRaw[i * 3 + 2] = 255;
+    }
+    const normalPng = await sharp(normalRaw, { raw: { width: size, height: size, channels: 3 } }).png().toBuffer();
+    const heightPng = await sharp(
+      Buffer.alloc(size * size, 160),
+      { raw: { width: size, height: size, channels: 1 } },
+    ).png().toBuffer();
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        seenPaths.push(req.url ?? '');
+        seenAuths.push(req.headers.authorization);
+        if (failServer) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'GPU worker down' }));
+          return;
+        }
+        if (req.url === '/delight') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ imageBase64: delitPng.toString('base64') }));
+          return;
+        }
+        if (req.url === '/estimate-normals') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              normalBase64: normalPng.toString('base64'),
+              heightBase64: heightPng.toString('base64'),
+            }),
+          );
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const serverUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const albedoPath = path.join(tmpDir, 'input.png');
+      await sharp(
+        Buffer.alloc(size * size * 3, 120),
+        { raw: { width: size, height: size, channels: 3 } },
+      ).png().toFile(albedoPath);
+
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete cleanEnv.STAGEBLOCK_PBR_INFERENCE_URL;
+      delete cleanEnv.STAGEBLOCK_PBR_INFERENCE_TOKEN;
+
+      // 1) --inference-mode remote without URL fails fast naming STAGEBLOCK_PBR_INFERENCE_URL
+      await assert.rejects(
+        execFileAsync(
+          process.execPath,
+          [
+            CLI_ENTRY,
+            'pack-pbr',
+            '--albedo',
+            albedoPath,
+            '--estimate-normals',
+            '--inference-mode',
+            'remote',
+            '--json',
+          ],
+          { env: cleanEnv },
+        ),
+        (err: { code?: number; stdout?: string }) => {
+          assert.equal(err.code, 1);
+          const parsed = JSON.parse(err.stdout ?? '{}') as { status?: string; error?: string };
+          assert.equal(parsed.status, 'ERROR');
+          assert.ok(parsed.error?.includes('STAGEBLOCK_PBR_INFERENCE_URL'));
+          return true;
+        },
+      );
+
+      // 2) --inference-url with --inference-mode remote
+      const { stdout: flagOut } = await execFileAsync(
+        process.execPath,
+        [
+          CLI_ENTRY,
+          'pack-pbr',
+          '--albedo',
+          albedoPath,
+          '--delight',
+          '--estimate-normals',
+          '--seam-mode',
+          'none',
+          '--inference-url',
+          serverUrl,
+          '--inference-mode',
+          'remote',
+          '--size',
+          String(size),
+          '--name',
+          'remote_flag',
+          '--out',
+          path.join(tmpDir, 'out1'),
+          '--json',
+        ],
+        { env: { ...cleanEnv, STAGEBLOCK_PBR_INFERENCE_TOKEN: 'pbr-tok' } },
+      );
+      const flagRes = JSON.parse(flagOut) as PackPbrResult;
+      assert.equal(flagRes.status, 'OK');
+      assert.equal(flagRes.inferenceSource, 'remote');
+      assert.deepEqual(seenPaths, ['/delight', '/estimate-normals']);
+      assert.deepEqual(seenAuths, ['Bearer pbr-tok', 'Bearer pbr-tok']);
+
+      // 3) STAGEBLOCK_PBR_INFERENCE_URL env var in auto mode
+      seenPaths.length = 0;
+      const { stdout: envOut } = await execFileAsync(
+        process.execPath,
+        [
+          CLI_ENTRY,
+          'pack-pbr',
+          '--albedo',
+          albedoPath,
+          '--estimate-normals',
+          '--seam-mode',
+          'none',
+          '--size',
+          String(size),
+          '--name',
+          'remote_env',
+          '--out',
+          path.join(tmpDir, 'out2'),
+          '--json',
+        ],
+        { env: { ...cleanEnv, STAGEBLOCK_PBR_INFERENCE_URL: serverUrl } },
+      );
+      const envRes = JSON.parse(envOut) as PackPbrResult;
+      assert.equal(envRes.inferenceSource, 'remote');
+      assert.deepEqual(seenPaths, ['/estimate-normals']);
+
+      // 4) --inference-mode auto falls back gracefully with warning when endpoint fails
+      failServer = true;
+      const { stdout: fallbackOut } = await execFileAsync(
+        process.execPath,
+        [
+          CLI_ENTRY,
+          'pack-pbr',
+          '--albedo',
+          albedoPath,
+          '--delight',
+          '--estimate-normals',
+          '--inference-url',
+          serverUrl,
+          '--inference-mode',
+          'auto',
+          '--size',
+          String(size),
+          '--name',
+          'auto_fallback',
+          '--out',
+          path.join(tmpDir, 'out3'),
+          '--json',
+        ],
+        { env: cleanEnv },
+      );
+      const fallbackRes = JSON.parse(fallbackOut) as PackPbrResult;
+      assert.equal(fallbackRes.status, 'OK');
+      assert.equal(fallbackRes.inferenceSource, 'local-fallback');
+      assert.ok(
+        (fallbackRes.warnings ?? []).some((w) => w.toLowerCase().includes('fell back to local')),
+        `Expected fallback warning, got ${JSON.stringify(fallbackRes.warnings)}`,
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('regression: pack-pbr --decal + --seam-mode toroidal keeps opaque RGB colors pixel-locked with alphaMask', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-decal-toroidal-'));
+    try {
+      const size = 128;
+      const rgb = Buffer.alloc(size * size * 3);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const o = (y * size + x) * 3;
+          // Top-left patch = opaque GREEN, top-right patch = opaque BLUE, bottom half = magenta background
+          if (y >= 16 && y < 48 && x >= 16 && x < 48) {
+            rgb[o] = 40;
+            rgb[o + 1] = 200;
+            rgb[o + 2] = 60;
+          } else if (y >= 16 && y < 48 && x >= 80 && x < 112) {
+            rgb[o] = 40;
+            rgb[o + 1] = 70;
+            rgb[o + 2] = 210;
+          } else {
+            rgb[o] = 255;
+            rgb[o + 1] = 0;
+            rgb[o + 2] = 255;
+          }
+        }
+      }
+
+      const albedoPath = path.join(tmpDir, 'two_quad_decal.png');
+      await sharp(rgb, { raw: { width: size, height: size, channels: 3 } }).png().toFile(albedoPath);
+
+      const { stdout } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'pack-pbr',
+        '--albedo',
+        albedoPath,
+        '--decal',
+        '--chroma-key',
+        '#ff00ff',
+        '--seam-mode',
+        'toroidal',
+        '--size',
+        String(size),
+        '--name',
+        'decal_toroidal',
+        '--out',
+        path.join(tmpDir, 'assets'),
+        '--json',
+      ]);
+      const res = JSON.parse(stdout) as PackPbrResult;
+      assert.equal(res.status, 'OK');
+      assert.equal(res.seamMode, 'toroidal');
+      assert.equal(res.decal?.hasAlpha, true);
+
+      const diffPath = path.join(res.outputDir, res.manifest.files.diffuse!);
+      const { data: diffPx } = await sharp(diffPath).raw().toBuffer({ resolveWithObject: true });
+
+      let topOpaqueCount = 0;
+      let bottomRightGreenCount = 0;
+      let bottomLeftBlueCount = 0;
+      let misalignedColorCount = 0;
+
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const i = y * size + x;
+          const r = diffPx[i * 4];
+          const g = diffPx[i * 4 + 1];
+          const b = diffPx[i * 4 + 2];
+          const a = diffPx[i * 4 + 3];
+          if (a < 200) continue;
+
+          if (y < 64) {
+            topOpaqueCount++;
+          } else if (x >= 64) {
+            // Rolled from top-left GREEN
+            if (g > r + 50 && g > b + 50) bottomRightGreenCount++;
+            else misalignedColorCount++;
+          } else {
+            // Rolled from top-right BLUE
+            if (b > r + 50 && b > g + 50) bottomLeftBlueCount++;
+            else misalignedColorCount++;
+          }
+        }
+      }
+
+      assert.equal(topOpaqueCount, 0, `Expected opaque patches rolled to y>=64, found ${topOpaqueCount} at y<64`);
+      assert.ok(bottomRightGreenCount > 400, `Expected green pixels at rolled bottom-right, got ${bottomRightGreenCount}`);
+      assert.ok(bottomLeftBlueCount > 400, `Expected blue pixels at rolled bottom-left, got ${bottomLeftBlueCount}`);
+      assert.equal(misalignedColorCount, 0, `Expected zero misaligned opaque pixels, got ${misalignedColorCount}`);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

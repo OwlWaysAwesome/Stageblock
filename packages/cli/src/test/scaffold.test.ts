@@ -79,12 +79,13 @@ describe('stageblock init & add', () => {
       const copiedSkill = await fs.readFile(initRes.installedSkillPath, 'utf8');
       assert.equal(copiedSkill, skillContent);
 
-      // Verify stageblock.json bumped to 0.6.0, package.json gets semver range ^0.6.0, and vite.config.ts auto-emitted
-      const cfg = JSON.parse(await fs.readFile(initRes.configPath, 'utf8')) as { version: string };
-      assert.equal(cfg.version, '0.6.0');
+      // Verify stageblock.json bumped to 1.0.0, package.json gets semver range ^1.0.0, and vite.config.ts auto-emitted
+      const cfg = JSON.parse(await fs.readFile(initRes.configPath, 'utf8')) as { version: string; profile?: string };
+      assert.equal(cfg.version, '1.0.0');
+      assert.equal(cfg.profile, 'web');
       const projectPkgRaw = await fs.readFile(path.join(projectDir, 'package.json'), 'utf8');
       const projectPkg = JSON.parse(projectPkgRaw) as { dependencies?: Record<string, string> };
-      assert.equal(projectPkg.dependencies?.['@stageblock/layout'], '^0.6.0');
+      assert.equal(projectPkg.dependencies?.['@stageblock/layout'], '^1.0.0');
       assert.ok(!projectPkgRaw.includes('file:'), 'stageblock init must never write a file: path for @stageblock/layout');
       assert.equal(initRes.viteConfigPath, path.join(projectDir, 'vite.config.ts'));
       assert.equal(initRes.warnings, undefined);
@@ -250,17 +251,160 @@ describe('stageblock init & add', () => {
     }
   });
 
-  it('prefers bundled package-local registry/blocks (including assets.ts, foliage.ts, sky.ts, portal.ts, splats.ts) and SKILL.md when no override is given', async () => {
+  it('prefers bundled package-local registry/blocks (including v0.8/v0.9 blocks) and SKILL.md when no override is given', async () => {
     const cliRoot = path.resolve(__dirname, '../..');
     const registryDir = await resolveRegistryDir();
     assert.equal(registryDir, path.join(cliRoot, 'registry', 'blocks'));
     await fs.access(path.join(registryDir, 'assets.ts'));
+    await fs.access(path.join(registryDir, 'csm.ts'));
     await fs.access(path.join(registryDir, 'foliage.ts'));
-    await fs.access(path.join(registryDir, 'sky.ts'));
+    await fs.access(path.join(registryDir, 'fx.ts'));
+    await fs.access(path.join(registryDir, 'geo.ts'));
+    await fs.access(path.join(registryDir, 'materials.ts'));
     await fs.access(path.join(registryDir, 'portal.ts'));
+    await fs.access(path.join(registryDir, 'probes.ts'));
+    await fs.access(path.join(registryDir, 'sky.ts'));
     await fs.access(path.join(registryDir, 'splats.ts'));
+    await fs.access(path.join(registryDir, 'terrain.ts'));
+    await fs.access(path.join(registryDir, 'tiles.ts'));
+    await fs.access(path.join(registryDir, 'webgpu.ts'));
 
     const skillPath = await resolveSkillPath(registryDir);
     assert.equal(skillPath, path.join(cliRoot, 'skills', 'stageblock', 'SKILL.md'));
+  });
+
+  it('stageblock create scaffolds a full standalone project with all 19 blocks, profile, Basis transcoder, SKILL.md, and guards overwrite without --force', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-create-'));
+    try {
+      const targetDir = path.join(tmpRoot, 'candy-world');
+      const { stdout } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'create',
+        targetDir,
+        '--template',
+        'stylized',
+        '--profile',
+        'showcase',
+        '--json',
+      ]);
+      const res = JSON.parse(stdout) as {
+        status: string;
+        template: string;
+        profile: string;
+        addedBlocks: string[];
+        installedSkillPath?: string;
+      };
+      assert.equal(res.status, 'OK');
+      assert.equal(res.template, 'stylized');
+      assert.equal(res.profile, 'showcase');
+      assert.equal(res.addedBlocks.length, 19);
+      assert.ok(res.addedBlocks.includes('materials'));
+      assert.ok(res.addedBlocks.includes('geo'));
+      assert.ok(res.addedBlocks.includes('csm'));
+      assert.ok(res.addedBlocks.includes('probes'));
+      assert.ok(res.addedBlocks.includes('terrain'));
+      assert.ok(res.addedBlocks.includes('fx'));
+      assert.ok(res.addedBlocks.includes('tiles'));
+      assert.ok(res.addedBlocks.includes('webgpu'));
+      assert.ok(res.installedSkillPath);
+      await fs.access(path.join(targetDir, 'index.html'));
+      await fs.access(path.join(targetDir, 'tsconfig.json'));
+      await fs.access(path.join(targetDir, 'vite.config.ts'));
+      await fs.access(path.join(targetDir, 'src', 'stageblock', 'materials.ts'));
+      await fs.access(path.join(targetDir, 'src', 'stageblock', 'geo.ts'));
+      await fs.access(path.join(targetDir, 'src', 'stageblock', 'csm.ts'));
+      await fs.access(path.join(targetDir, 'src', 'stageblock', 'probes.ts'));
+      await fs.access(path.join(targetDir, 'src', 'stageblock', 'terrain.ts'));
+      await fs.access(path.join(targetDir, 'src', 'stageblock', 'fx.ts'));
+      await fs.access(path.join(targetDir, 'src', 'stageblock', 'tiles.ts'));
+      await fs.access(path.join(targetDir, 'src', 'stageblock', 'webgpu.ts'));
+      await fs.access(path.join(targetDir, 'public', 'basis', 'basis_transcoder.js'));
+      await fs.access(path.join(targetDir, 'public', 'basis', 'basis_transcoder.wasm'));
+      const mainTs = await fs.readFile(path.join(targetDir, 'src', 'main.ts'), 'utf8');
+      assert.ok(mainTs.includes('stylized-daylight'));
+      assert.ok(mainTs.includes('createMaterialRecipe'));
+      const sbCfg = JSON.parse(await fs.readFile(path.join(targetDir, 'stageblock.json'), 'utf8')) as {
+        version: string;
+        profile: string;
+      };
+      assert.equal(sbCfg.version, '1.0.0');
+      assert.equal(sbCfg.profile, 'showcase');
+
+      // Refuses overwrite without --force
+      await assert.rejects(
+        execFileAsync(process.execPath, [CLI_ENTRY, 'create', targetDir, '--json']),
+        (err: { code?: number; stdout?: string }) => {
+          assert.equal(err.code, 1);
+          const parsed = JSON.parse(err.stdout ?? '{}') as { status?: string; error?: string };
+          assert.equal(parsed.status, 'ERROR');
+          assert.ok(parsed.error?.includes('--force'));
+          return true;
+        },
+      );
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves csm/probes -> stage dependency, adds terrain/fx, and copies Basis transcoder during init', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-v09-deps-'));
+    try {
+      const projectDir = path.join(tmpRoot, 'v09-scene');
+      await fs.mkdir(projectDir, { recursive: true });
+      await fs.writeFile(
+        path.join(projectDir, 'package.json'),
+        JSON.stringify({ name: 'v09-scene', dependencies: { three: '0.174.0' } }, null, 2),
+        'utf8',
+      );
+
+      await execFileAsync(process.execPath, [CLI_ENTRY, 'init', '--dir', projectDir, '--json']);
+      await fs.access(path.join(projectDir, 'public', 'basis', 'basis_transcoder.js'));
+      await fs.access(path.join(projectDir, 'public', 'basis', 'basis_transcoder.wasm'));
+
+      const { stdout: addOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'add',
+        'csm',
+        'probes',
+        'terrain',
+        'fx',
+        '--dir',
+        projectDir,
+        '--json',
+      ]);
+      const addRes = JSON.parse(addOut) as AddResult;
+      assert.equal(addRes.status, 'OK');
+      assert.deepEqual(
+        addRes.added.map((a) => a.name),
+        ['stage', 'csm', 'probes', 'terrain', 'fx'],
+      );
+
+      // Verify webgpu -> stage dependency resolution & tiles block install
+      const projectDir2 = path.join(tmpRoot, 'v10-scene');
+      await fs.mkdir(projectDir2, { recursive: true });
+      await fs.writeFile(
+        path.join(projectDir2, 'package.json'),
+        JSON.stringify({ name: 'v10-scene', dependencies: { three: '0.174.0' } }, null, 2),
+        'utf8',
+      );
+      await execFileAsync(process.execPath, [CLI_ENTRY, 'init', '--dir', projectDir2, '--json']);
+      const { stdout: addV10Out } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'add',
+        'webgpu',
+        'tiles',
+        '--dir',
+        projectDir2,
+        '--json',
+      ]);
+      const addV10Res = JSON.parse(addV10Out) as AddResult;
+      assert.equal(addV10Res.status, 'OK');
+      assert.deepEqual(
+        addV10Res.added.map((a) => a.name),
+        ['stage', 'webgpu', 'tiles'],
+      );
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

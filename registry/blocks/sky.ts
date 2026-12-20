@@ -1,6 +1,37 @@
 import * as THREE from 'three';
 import type { StageHandle } from './stage';
 
+export type SkyCloudStyle = 'volumetric' | 'stylized';
+
+export interface SkyCloudsOptions {
+  /** Enable/disable procedural sky clouds (default `true` when options object is passed). */
+  enabled?: boolean;
+  /** Cloud rendering style: `'volumetric'` (FBM + cellular + Beer-Lambert) or `'stylized'` (cumulus puffs). */
+  style?: SkyCloudStyle;
+  /** Sky coverage fraction in `[0..1]` (default `0.48`). */
+  coverage?: number;
+  /** Optical density multiplier in `[0.1..3.0]` (default `1.15`). */
+  density?: number;
+  /** Edge softness in `[0.05..1.0]` (default `0.35`). */
+  softness?: number;
+  /** Spatial pattern scale (default `1.0`). */
+  scale?: number;
+  /** Normalized shell height above horizon (default `0.28`). */
+  altitude?: number;
+  /** Normalized shell thickness for directional light marching (default `0.14`). */
+  thickness?: number;
+  /** World UV drift speed (default `0.018`). */
+  windSpeed?: number;
+  /** Normalized XZ drift direction (default `[0.85, 0.52]`). */
+  windDirection?: [number, number];
+  /** Henyey-Greenstein forward-scattering silver-lining boost (default `0.65`). */
+  silverLining?: number;
+  /** Cloud sunlit tint color (default `'#ffffff'`). */
+  tint?: THREE.ColorRepresentation;
+  /** Optional override for shaded cloud belly color (defaults to time-of-day zenith/horizon fill). */
+  shadowColor?: THREE.ColorRepresentation;
+}
+
 export interface PhysicalSkyOptions {
   /** Initial normalized time of day in `[0..1]`: `0.0` Dawn -> `0.35` Midday -> `0.72` Golden Dusk -> `1.0` Moonlight (default `0.72`). */
   time?: number;
@@ -28,6 +59,8 @@ export interface PhysicalSkyOptions {
   mistBaseY?: number;
   /** Mie scattering turbidity multiplier (default `1.0`). */
   turbidity?: number;
+  /** Optional volumetric/stylized procedural clouds rendered inside the sky dome shader (default `false`). */
+  clouds?: boolean | SkyCloudsOptions;
 }
 
 export interface SetTimeOptions {
@@ -44,6 +77,8 @@ export interface PhysicalSkyHandle {
   readonly skyMesh: THREE.Mesh;
   /** Live uniforms for spatially bounded aerial mist (pass directly to `createWater({ fogUniforms: sky.mistUniforms, ... })`). */
   readonly mistUniforms: Record<string, THREE.IUniform<unknown>>;
+  /** Live uniforms controlling volumetric/stylized clouds inside `StageblockPhysicalSky`. */
+  readonly cloudUniforms: Record<string, THREE.IUniform<unknown>>;
   /** Fragment header declarations for `createWater({ fogParsFragment: sky.mistParsFragment })`. */
   readonly mistParsFragment: string;
   /** Fragment fog replacement chunk for `createWater({ fogFragment: sky.mistFragment })`. */
@@ -52,6 +87,10 @@ export interface PhysicalSkyHandle {
   getTime(): number;
   /** Update sun arc, Rayleigh/Mie/Ozone sky, directional & hemisphere lights, aerial mist, and optionally PMREM IBL. */
   setTime(t: number, opts?: SetTimeOptions): void;
+  /** Advance wind-driven cloud drift deterministically (pass `elapsed` for frame-exact capture). */
+  update(dt: number, elapsed?: number): void;
+  /** Enable/disable or reconfigure procedural clouds at runtime. */
+  setClouds(opts: boolean | Partial<SkyCloudsOptions>): void;
   /** Force a synchronous PMREM IBL bake right now without modifying `scene.environmentIntensity`. */
   bakeIbl(): void;
   /** Inject spatially bounded height/distance aerial mist onto any `MeshStandardMaterial` or `MeshPhysicalMaterial`. */
@@ -204,6 +243,19 @@ function createPhysicalSkyMaterial(uniforms: {
   uSunDiscStrength: { value: number };
   uTurbidity: { value: number };
   uMoonFactor: { value: number };
+  uCloudEnabled: { value: number };
+  uCloudStyle: { value: number };
+  uCloudCoverage: { value: number };
+  uCloudDensity: { value: number };
+  uCloudSoftness: { value: number };
+  uCloudScale: { value: number };
+  uCloudAltitude: { value: number };
+  uCloudThickness: { value: number };
+  uCloudWindOffset: { value: THREE.Vector2 };
+  uCloudSilverLining: { value: number };
+  uCloudTint: { value: THREE.Color };
+  uCloudShadowColor: { value: THREE.Color };
+  uCloudCustomShadow: { value: number };
 }): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     name: 'StageblockPhysicalSky',
@@ -231,7 +283,103 @@ function createPhysicalSkyMaterial(uniforms: {
       uniform float uTurbidity;
       uniform float uMoonFactor;
 
+      uniform float uCloudEnabled;
+      uniform float uCloudStyle;
+      uniform float uCloudCoverage;
+      uniform float uCloudDensity;
+      uniform float uCloudSoftness;
+      uniform float uCloudScale;
+      uniform float uCloudAltitude;
+      uniform float uCloudThickness;
+      uniform vec2 uCloudWindOffset;
+      uniform float uCloudSilverLining;
+      uniform vec3 uCloudTint;
+      uniform vec3 uCloudShadowColor;
+      uniform float uCloudCustomShadow;
+
       varying vec3 vDir;
+
+      float sbCloudHash(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
+
+      vec2 sbCloudHash2(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.xx + p3.yz) * p3.zy);
+      }
+
+      float sbCloudNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        float a = sbCloudHash(i);
+        float b = sbCloudHash(i + vec2(1.0, 0.0));
+        float c = sbCloudHash(i + vec2(0.0, 1.0));
+        float d = sbCloudHash(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+      }
+
+      // 4-octave FBM with domain rotation
+      float sbCloudFbm(vec2 p) {
+        float sum = 0.0;
+        float amp = 0.5;
+        mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+        for (int i = 0; i < 4; i++) {
+          sum += amp * sbCloudNoise(p);
+          p = rot * p * 2.03 + vec2(13.7, 7.3);
+          amp *= 0.5;
+        }
+        return sum;
+      }
+
+      // Worley-like cellular billow field for puffy cumulus domes
+      float sbCloudBillow(vec2 p) {
+        vec2 n = floor(p);
+        vec2 f = fract(p);
+        float minDist = 1.6;
+        for (int y = -1; y <= 1; y++) {
+          for (int x = -1; x <= 1; x++) {
+            vec2 g = vec2(float(x), float(y));
+            vec2 o = sbCloudHash2(n + g);
+            vec2 r = g + o - f;
+            minDist = min(minDist, dot(r, r));
+          }
+        }
+        float cell1 = 1.0 - smoothstep(0.0, 0.95, sqrt(minDist));
+
+        vec2 p2 = p * 2.07 + vec2(5.2, 9.1);
+        vec2 n2 = floor(p2);
+        vec2 f2 = fract(p2);
+        float minDist2 = 1.6;
+        for (int y = -1; y <= 1; y++) {
+          for (int x = -1; x <= 1; x++) {
+            vec2 g = vec2(float(x), float(y));
+            vec2 o = sbCloudHash2(n2 + g);
+            vec2 r = g + o - f2;
+            minDist2 = min(minDist2, dot(r, r));
+          }
+        }
+        float cell2 = 1.0 - smoothstep(0.0, 0.95, sqrt(minDist2));
+        return clamp(cell1 * 0.68 + cell2 * 0.32, 0.0, 1.0);
+      }
+
+      float sbSampleVolumetricDensity(vec2 uv, float covThresh, float soft) {
+        float fbm = sbCloudFbm(uv);
+        float billow = sbCloudBillow(uv * 1.12);
+        float shape = mix(fbm, billow, 0.44);
+        float erode = sbCloudFbm(uv * 2.95 - uCloudWindOffset * 1.25);
+        float field = shape - (1.0 - erode) * 0.14;
+        return smoothstep(covThresh - soft, covThresh + soft, field);
+      }
+
+      float sbSampleStylizedField(vec2 uv) {
+        float billow = sbCloudBillow(uv * 0.92);
+        float fbm = sbCloudFbm(uv * 1.38 + vec2(4.1, 2.7));
+        return mix(billow, fbm, 0.36);
+      }
 
       // Single-scattering Rayleigh + Mie + Ozone Chappuis absorption approximation
       void main() {
@@ -282,6 +430,75 @@ function createPhysicalSkyMaterial(uniforms: {
 
         vec3 skyWithSun = upperSky + uSunColor * ( mieHalo + disc );
 
+        // Volumetric / Stylized Cloud Layer
+        if ( uCloudEnabled > 0.5 && dir.y > 0.005 ) {
+          float horizonFade = smoothstep( 0.01, 0.16, dir.y );
+          float shellH = max( uCloudAltitude, 0.05 );
+          float sinY = max( dir.y, 0.015 );
+          float rayDist = shellH / ( sinY + 0.14 * ( 1.0 - sinY ) );
+          float cloudScale = max( uCloudScale, 0.1 ) * 1.35;
+          vec2 cloudUv = dir.xz * rayDist * cloudScale + uCloudWindOffset;
+
+          float covThresh = mix( 0.78, 0.20, clamp( uCloudCoverage, 0.0, 1.0 ) );
+          float soft = clamp( uCloudSoftness, 0.05, 1.0 ) * 0.30;
+          vec2 sunStep = ( sunDir.xz / max( abs( sunDir.y ) + 0.35, 0.35 ) ) * max( uCloudThickness, 0.02 ) * 0.55 * cloudScale;
+
+          vec3 defaultShade = mix( uZenithColor * 0.75 + uHorizonColor * 0.32, uHorizonColor * 0.55, 0.25 );
+          vec3 cloudShadowCol = mix( defaultShade, uCloudShadowColor, uCloudCustomShadow ) * ( 0.52 + 0.48 * ( 1.0 - uMoonFactor * 0.55 ) );
+
+          if ( uCloudStyle < 0.5 ) {
+            // Volumetric mode: 4-octave FBM + cellular billow, 3-step Beer-Lambert directional march, HG silver lining
+            float rawDensity = sbSampleVolumetricDensity( cloudUv, covThresh, soft );
+            float cloudDensity = clamp( rawDensity * uCloudDensity * horizonFade, 0.0, 1.0 );
+
+            if ( cloudDensity > 0.001 ) {
+              float opticalDepth = 0.0;
+              for ( int i = 1; i <= 3; i++ ) {
+                float stepFrac = float( i ) * 0.35;
+                opticalDepth += sbSampleVolumetricDensity( cloudUv + sunStep * stepFrac, covThresh, soft );
+              }
+              opticalDepth /= 3.0;
+
+              float beer = exp( -opticalDepth * uCloudDensity * 2.1 );
+              float powder = 1.0 - exp( -rawDensity * 2.4 );
+              float directLit = clamp( mix( beer, beer * ( 0.45 + 0.55 * powder ), 0.5 ), 0.14, 1.0 );
+
+              // Henyey-Greenstein forward scattering silver lining
+              float hgG = 0.68;
+              float hg = ( 1.0 - hgG * hgG ) / ( 4.0 * 3.14159265 * pow( max( 1.0 + hgG * hgG - 2.0 * hgG * cosTheta, 0.02 ), 1.5 ) );
+              float silver = min( hg * 0.22, 1.5 ) * uCloudSilverLining * ( 1.0 - cloudDensity * 0.45 );
+
+              vec3 sunLit = uSunColor * ( 1.08 + silver ) * uCloudTint;
+              vec3 skyAmbient = ( uZenithColor * 0.35 + uHorizonColor * 0.45 ) * uCloudTint;
+              vec3 cloudCol = mix( cloudShadowCol, sunLit, directLit ) + skyAmbient * ( 0.22 * ( 1.0 - directLit ) );
+              cloudCol = mix( cloudCol, uHorizonColor * 1.02, pow( 1.0 - elev, 4.0 ) * 0.42 );
+
+              float alpha = clamp( ( 1.0 - exp( -cloudDensity * 1.9 ) ) * horizonFade, 0.0, 0.96 );
+              skyWithSun = mix( skyWithSun, cloudCol, alpha );
+            }
+          } else {
+            // Stylized cumulus mode: sculpted soft-stepped puffs with warm tops & cool shaded bellies
+            float fieldHere = sbSampleStylizedField( cloudUv );
+            float stySoft = max( soft * 0.55, 0.02 );
+            float mask = smoothstep( covThresh - stySoft, covThresh + stySoft, fieldHere ) * horizonFade;
+
+            if ( mask > 0.001 ) {
+              float fieldSun = sbSampleStylizedField( cloudUv + sunStep * 0.55 );
+              float directional = clamp( ( fieldHere - fieldSun ) * 2.6 + 0.52 + 0.28 * sunDir.y, 0.0, 1.0 );
+              float litBand = smoothstep( 0.16, 0.84, directional );
+
+              float rim = pow( clamp( cosTheta, 0.0, 1.0 ), 4.0 ) * uCloudSilverLining * ( 1.0 - mask * 0.35 );
+              vec3 topCol = uSunColor * ( 1.05 + rim * 0.65 ) * uCloudTint;
+              vec3 bellyCol = mix( mix( uZenithColor * 0.85, uHorizonColor * 0.65, 0.38 ), uCloudShadowColor, uCloudCustomShadow );
+              vec3 styCol = mix( bellyCol, topCol, litBand );
+              styCol = mix( styCol, uHorizonColor * 1.02, pow( 1.0 - elev, 4.0 ) * 0.36 );
+
+              float alpha = clamp( mask * clamp( uCloudDensity * 0.85, 0.1, 1.0 ), 0.0, 0.96 );
+              skyWithSun = mix( skyWithSun, styCol, alpha );
+            }
+          }
+        }
+
         // Ground hemisphere bounce below horizon
         float groundT = smoothstep( -0.22, 0.015, h );
         vec3 finalCol = mix( uGroundColor, skyWithSun, groundT );
@@ -328,7 +545,103 @@ export function createPhysicalSky(
     uSunDiscStrength: { value: 6.2 },
     uTurbidity: { value: turbidity },
     uMoonFactor: { value: 0.0 },
+    uCloudEnabled: { value: 0.0 },
+    uCloudStyle: { value: 0.0 },
+    uCloudCoverage: { value: 0.48 },
+    uCloudDensity: { value: 1.15 },
+    uCloudSoftness: { value: 0.35 },
+    uCloudScale: { value: 1.0 },
+    uCloudAltitude: { value: 0.28 },
+    uCloudThickness: { value: 0.14 },
+    uCloudWindOffset: { value: new THREE.Vector2(0, 0) },
+    uCloudSilverLining: { value: 0.65 },
+    uCloudTint: { value: new THREE.Color('#ffffff') },
+    uCloudShadowColor: { value: new THREE.Color('#3d4e70') },
+    uCloudCustomShadow: { value: 0.0 },
   };
+
+  const cloudUniforms: Record<string, THREE.IUniform<unknown>> = {
+    uCloudEnabled: skyUniforms.uCloudEnabled,
+    uCloudStyle: skyUniforms.uCloudStyle,
+    uCloudCoverage: skyUniforms.uCloudCoverage,
+    uCloudDensity: skyUniforms.uCloudDensity,
+    uCloudSoftness: skyUniforms.uCloudSoftness,
+    uCloudScale: skyUniforms.uCloudScale,
+    uCloudAltitude: skyUniforms.uCloudAltitude,
+    uCloudThickness: skyUniforms.uCloudThickness,
+    uCloudWindOffset: skyUniforms.uCloudWindOffset,
+    uCloudSilverLining: skyUniforms.uCloudSilverLining,
+    uCloudTint: skyUniforms.uCloudTint,
+    uCloudShadowColor: skyUniforms.uCloudShadowColor,
+    uCloudCustomShadow: skyUniforms.uCloudCustomShadow,
+  };
+
+  let cloudWindSpeed = 0.018;
+  const cloudWindDir = new THREE.Vector2(0.85, 0.52).normalize();
+  let cloudElapsed = 0;
+
+  function applyCloudOptions(cloudOpts: boolean | Partial<SkyCloudsOptions>): void {
+    if (typeof cloudOpts === 'boolean') {
+      skyUniforms.uCloudEnabled.value = cloudOpts ? 1.0 : 0.0;
+      return;
+    }
+    if (!cloudOpts) return;
+
+    const enabled = cloudOpts.enabled ?? true;
+    skyUniforms.uCloudEnabled.value = enabled ? 1.0 : 0.0;
+
+    if (cloudOpts.style !== undefined) {
+      skyUniforms.uCloudStyle.value = cloudOpts.style === 'stylized' ? 1.0 : 0.0;
+    }
+    if (cloudOpts.coverage !== undefined) {
+      skyUniforms.uCloudCoverage.value = THREE.MathUtils.clamp(cloudOpts.coverage, 0, 1);
+    }
+    if (cloudOpts.density !== undefined) {
+      skyUniforms.uCloudDensity.value = THREE.MathUtils.clamp(cloudOpts.density, 0.1, 3.0);
+    }
+    if (cloudOpts.softness !== undefined) {
+      skyUniforms.uCloudSoftness.value = THREE.MathUtils.clamp(cloudOpts.softness, 0.05, 1.0);
+    }
+    if (cloudOpts.scale !== undefined) {
+      skyUniforms.uCloudScale.value = Math.max(0.1, cloudOpts.scale);
+    }
+    if (cloudOpts.altitude !== undefined) {
+      skyUniforms.uCloudAltitude.value = THREE.MathUtils.clamp(cloudOpts.altitude, 0.05, 2.0);
+    }
+    if (cloudOpts.thickness !== undefined) {
+      skyUniforms.uCloudThickness.value = THREE.MathUtils.clamp(cloudOpts.thickness, 0.02, 1.0);
+    }
+    if (cloudOpts.windSpeed !== undefined) {
+      cloudWindSpeed = cloudOpts.windSpeed;
+    }
+    if (cloudOpts.windDirection !== undefined) {
+      cloudWindDir.set(cloudOpts.windDirection[0], cloudOpts.windDirection[1]);
+      if (cloudWindDir.lengthSq() > 1e-8) {
+        cloudWindDir.normalize();
+      } else {
+        cloudWindDir.set(0.85, 0.52).normalize();
+      }
+    }
+    if (cloudOpts.silverLining !== undefined) {
+      skyUniforms.uCloudSilverLining.value = Math.max(0, cloudOpts.silverLining);
+    }
+    if (cloudOpts.tint !== undefined) {
+      skyUniforms.uCloudTint.value.set(cloudOpts.tint);
+    }
+    if (cloudOpts.shadowColor !== undefined) {
+      skyUniforms.uCloudShadowColor.value.set(cloudOpts.shadowColor);
+      skyUniforms.uCloudCustomShadow.value = 1.0;
+    }
+
+    skyUniforms.uCloudWindOffset.value.set(
+      cloudWindDir.x * cloudWindSpeed * cloudElapsed,
+      cloudWindDir.y * cloudWindSpeed * cloudElapsed,
+    );
+  }
+
+  if (opts.clouds !== undefined) {
+    applyCloudOptions(opts.clouds);
+  }
 
   const mistUniforms: Record<string, THREE.IUniform<unknown>> = {
     uSbMistColor: { value: new THREE.Color('#dba680') },
@@ -348,6 +661,10 @@ export function createPhysicalSky(
   skyMesh.frustumCulled = false;
   skyMesh.castShadow = false;
   skyMesh.receiveShadow = false;
+  skyMesh.onBeforeRender = (_renderer, _scene, cam) => {
+    cam.getWorldPosition(skyMesh.position);
+    skyMesh.updateMatrixWorld();
+  };
   skyMesh.userData.stageblock = {
     role: 'atmosphere',
     allowFloat: true,
@@ -546,6 +863,26 @@ export function createPhysicalSky(
     return material;
   }
 
+  function setClouds(cloudOpts: boolean | Partial<SkyCloudsOptions>): void {
+    if (disposed) return;
+    applyCloudOptions(cloudOpts);
+  }
+
+  function update(dt: number, elapsed?: number): void {
+    if (disposed) return;
+    skyMesh.position.copy(stage.camera.position);
+    skyMesh.updateMatrixWorld();
+    if (elapsed !== undefined && Number.isFinite(elapsed)) {
+      cloudElapsed = elapsed;
+    } else {
+      cloudElapsed += Math.max(0, dt);
+    }
+    skyUniforms.uCloudWindOffset.value.set(
+      cloudWindDir.x * cloudWindSpeed * cloudElapsed,
+      cloudWindDir.y * cloudWindSpeed * cloudElapsed,
+    );
+  }
+
   // Initial synchronous evaluation + IBL bake
   evaluateTime(currentTime);
   bakeIbl();
@@ -582,10 +919,13 @@ export function createPhysicalSky(
     hemiLight,
     skyMesh,
     mistUniforms,
+    cloudUniforms,
     mistParsFragment: MIST_PARS_FRAGMENT,
     mistFragment: MIST_WATER_FRAGMENT,
     getTime: () => currentTime,
     setTime,
+    update,
+    setClouds,
     bakeIbl,
     applyAerialMist,
     dispose,

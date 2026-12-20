@@ -24,12 +24,23 @@ import {
 } from '@gltf-transform/functions';
 import { MeshoptDecoder, MeshoptEncoder, MeshoptSimplifier } from 'meshoptimizer';
 import sharp from 'sharp';
-import type {
-  AssetLicense,
-  AssetManifest,
-  AssetSource,
-  IngestResult,
-  MoodPreset,
+import {
+  MAX_KTX2_DIMENSION,
+  QUALITY_PROFILE_CONFIG,
+  encodeGlbTexturesToKtx2,
+  maybeEnsureBasisTranscoderForOutDir,
+} from './ktx2.js';
+import {
+  ASSET_SOURCES,
+  type AssetKtx2Info,
+  type AssetLicense,
+  type AssetManifest,
+  type AssetSource,
+  type AssetTextureFormat,
+  type IngestResult,
+  type Ktx2Codec,
+  type MoodPreset,
+  type QualityProfile,
 } from './types.js';
 
 export interface IngestOptions {
@@ -47,6 +58,10 @@ export interface IngestOptions {
   source?: AssetSource;
   license?: AssetLicense;
   resolution?: string;
+  profile?: QualityProfile;
+  format?: AssetTextureFormat;
+  ktx2?: boolean;
+  codec?: Ktx2Codec;
 }
 
 interface MoodTuning {
@@ -87,6 +102,18 @@ const MOOD_TUNINGS: Record<MoodPreset, MoodTuning> = {
     minLum: 0.05,
     maxLum: 0.88,
     minRoughness: 0.25,
+  },
+  'stylized-daylight': {
+    tint: [1.02, 1.0, 1.0],
+    minLum: 0.04,
+    maxLum: 0.94,
+    minRoughness: 0.06,
+  },
+  'studio-showcase': {
+    tint: [1.0, 1.0, 1.0],
+    minLum: 0.04,
+    maxLum: 0.92,
+    minRoughness: 0.08,
   },
 };
 
@@ -549,8 +576,16 @@ async function readExistingManifest(paths: string[]): Promise<Partial<AssetManif
 export async function ingestAsset(options: IngestOptions): Promise<IngestResult> {
   const inputPath = path.resolve(options.inputPath);
   const outDir = path.resolve(options.outDir);
-  const maxTris = options.maxTris ?? 12000;
-  const maxTex = options.maxTex ?? 1024;
+  const textureFormat: AssetTextureFormat =
+    options.ktx2 || options.format === 'ktx2' ? 'ktx2' : 'webp';
+  const profileCfg = options.profile ? QUALITY_PROFILE_CONFIG[options.profile] : undefined;
+  const maxTris = options.maxTris ?? profileCfg?.maxTris ?? 12000;
+  const rawMaxTex =
+    options.maxTex ??
+    (textureFormat === 'ktx2' ? profileCfg?.maxKtx2Tex : profileCfg?.maxTex) ??
+    1024;
+  const maxTex =
+    textureFormat === 'ktx2' ? Math.min(rawMaxTex, MAX_KTX2_DIMENSION) : rawMaxTex;
   const id = sanitizeId(
     options.name ?? path.basename(inputPath, path.extname(inputPath)),
   );
@@ -559,73 +594,6 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
 
   const beforeBytes = await computeInputBytes(inputPath);
   const io = await createConfiguredIO();
-  const doc = await io.read(inputPath);
-  doc.setLogger(new Logger(Logger.Verbosity.SILENT));
-
-  const beforeTriangles = countDocumentTriangles(doc);
-  const beforeTextures = doc.getRoot().listTextures().length;
-
-  // 0) Optional node/mesh extraction BEFORE decimation, texture compression & normalization
-  const activeScene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
-  let extracted = false;
-  if (activeScene && options.nodeName) {
-    const targetNode = findNodeByName(activeScene, options.nodeName);
-    extractNodeSubtree(doc, activeScene, targetNode, true);
-    extracted = true;
-  }
-  if (activeScene && options.largestMesh) {
-    const largest = findLargestMeshNode(activeScene);
-    if (largest) {
-      extractNodeSubtree(doc, activeScene, largest, false);
-      extracted = true;
-    }
-  }
-  if (extracted) {
-    await doc.transform(prune());
-  }
-
-  // 1) Quantize + weld + decimate if triangles > maxTris (lockBorder: true by default unless --unlock-border is passed)
-  const unlockBorder = Boolean(options.unlockBorder);
-  const preSimplifyTriangles = countDocumentTriangles(doc);
-  if (preSimplifyTriangles > maxTris && maxTris > 0) {
-    const ratio = Math.max(0.01, Math.min(1, maxTris / preSimplifyTriangles));
-    await doc.transform(
-      quantize(),
-      weld(),
-      simplify({
-        simplifier: MeshoptSimplifier,
-        ratio,
-        error: unlockBorder ? 0.05 : 0.01,
-        lockBorder: !unlockBorder,
-      }),
-    );
-  }
-
-  // 2) Compress textures to WebP capped at maxTex
-  if (doc.getRoot().listTextures().length > 0) {
-    await doc.transform(
-      textureCompress({
-        encoder: sharp,
-        targetFormat: 'webp',
-        resize: [maxTex, maxTex],
-        quality: 82,
-      }),
-    );
-  }
-
-  // 3) Clamp PBR luminance [0.04, 0.92], roughness floor >= 0.08, and apply optional mood
-  clampLuminanceAndRoughness(doc, options.mood);
-
-  // 4) Dedup, prune, and Meshopt compress
-  await doc.transform(
-    dedup(),
-    prune(),
-    meshopt({ encoder: MeshoptEncoder, level: 'medium' }),
-  );
-
-  // 5) Normalize world bounds AFTER meshopt quantization so min.y === 0 and height === targetHeight exactly
-  const scene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
-  const spatial = scene ? normalizeSceneBounds(doc, scene, options.height) : null;
 
   const glbFilename = `${id}.glb`;
   const manifestFilename = `${id}.manifest.json`;
@@ -637,12 +605,187 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
   );
   const existing = await readExistingManifest([manifestPath, siblingInputManifestPath]);
 
-  await io.write(outputPath, doc);
+  const unlockBorder = Boolean(options.unlockBorder);
+  const requestedCodec: Ktx2Codec = options.codec ?? profileCfg?.ktx2Codec ?? 'uastc';
+  const requestedQuality = profileCfg?.ktx2Quality ?? 128;
+  const requestedRdo = profileCfg?.rdoQualityLevel ?? 1.0;
 
-  const outStat = await fs.stat(outputPath);
-  const afterTriangles = countDocumentTriangles(doc);
-  const afterTextures = doc.getRoot().listTextures().length;
-  const meshNodeCount = scene ? countMeshNodes(scene) : doc.getRoot().listMeshes().length;
+  interface IngestAttempt {
+    texSize: number;
+    codec: Ktx2Codec;
+    qualityLevel: number;
+    rdoQualityLevel: number;
+  }
+
+  const attempts: IngestAttempt[] = [
+    {
+      texSize: maxTex,
+      codec: requestedCodec,
+      qualityLevel: requestedQuality,
+      rdoQualityLevel: requestedRdo,
+    },
+  ];
+
+  if (profileCfg) {
+    const tex1024 = Math.min(maxTex, 1024);
+    const tex512 = Math.min(maxTex, 512);
+    if (textureFormat === 'ktx2') {
+      if (requestedCodec === 'uastc') {
+        attempts.push({
+          texSize: maxTex,
+          codec: 'uastc',
+          qualityLevel: requestedQuality,
+          rdoQualityLevel: Math.max(2.5, requestedRdo * 2.0),
+        });
+      }
+      attempts.push({
+        texSize: tex1024,
+        codec: 'etc1s',
+        qualityLevel: 128,
+        rdoQualityLevel: requestedRdo,
+      });
+      attempts.push({
+        texSize: tex512,
+        codec: 'etc1s',
+        qualityLevel: 80,
+        rdoQualityLevel: requestedRdo,
+      });
+    } else {
+      if (tex1024 < maxTex) {
+        attempts.push({
+          texSize: tex1024,
+          codec: requestedCodec,
+          qualityLevel: requestedQuality,
+          rdoQualityLevel: requestedRdo,
+        });
+      }
+      if (tex512 < tex1024 || tex512 < maxTex) {
+        attempts.push({
+          texSize: tex512,
+          codec: requestedCodec,
+          qualityLevel: requestedQuality,
+          rdoQualityLevel: requestedRdo,
+        });
+      }
+    }
+  }
+
+  let beforeTriangles = 0;
+  let beforeTextures = 0;
+  let afterTriangles = 0;
+  let afterTextures = 0;
+  let meshNodeCount = 0;
+  let outSize = 0;
+  let spatial: {
+    bounds: NonNullable<AssetManifest['bounds']>;
+    anchors: NonNullable<AssetManifest['anchors']>;
+  } | null = null;
+  let finalKtx2Meta: AssetKtx2Info | undefined;
+
+  for (let aIdx = 0; aIdx < attempts.length; aIdx++) {
+    const attempt = attempts[aIdx];
+    const doc = await io.read(inputPath);
+    doc.setLogger(new Logger(Logger.Verbosity.SILENT));
+
+    if (aIdx === 0) {
+      beforeTriangles = countDocumentTriangles(doc);
+      beforeTextures = doc.getRoot().listTextures().length;
+    }
+
+    // 0) Optional node/mesh extraction BEFORE decimation, texture compression & normalization
+    const activeScene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
+    let extracted = false;
+    if (activeScene && options.nodeName) {
+      const targetNode = findNodeByName(activeScene, options.nodeName);
+      extractNodeSubtree(doc, activeScene, targetNode, true);
+      extracted = true;
+    }
+    if (activeScene && options.largestMesh) {
+      const largest = findLargestMeshNode(activeScene);
+      if (largest) {
+        extractNodeSubtree(doc, activeScene, largest, false);
+        extracted = true;
+      }
+    }
+    if (extracted) {
+      await doc.transform(prune());
+    }
+
+    // 1) Quantize + weld + decimate if triangles > maxTris (lockBorder: true by default unless --unlock-border is passed)
+    const preSimplifyTriangles = countDocumentTriangles(doc);
+    if (preSimplifyTriangles > maxTris && maxTris > 0) {
+      const ratio = Math.max(0.01, Math.min(1, maxTris / preSimplifyTriangles));
+      await doc.transform(
+        quantize(),
+        weld(),
+        simplify({
+          simplifier: MeshoptSimplifier,
+          ratio,
+          error: unlockBorder ? 0.05 : 0.01,
+          lockBorder: !unlockBorder,
+        }),
+      );
+    }
+
+    // 2) Compress textures to WebP or KTX2 capped at attempt.texSize
+    if (doc.getRoot().listTextures().length > 0) {
+      if (textureFormat === 'ktx2') {
+        const ktxRes = await encodeGlbTexturesToKtx2(doc, {
+          codec: attempt.codec,
+          qualityLevel: attempt.qualityLevel,
+          rdoQualityLevel: attempt.rdoQualityLevel,
+          mipmaps: true,
+          maxTex: attempt.texSize,
+        });
+        finalKtx2Meta = {
+          codec: ktxRes.codec,
+          supercompression: ktxRes.supercompression,
+          mipmaps: ktxRes.mipmaps,
+        };
+      } else {
+        await doc.transform(
+          textureCompress({
+            encoder: sharp,
+            targetFormat: 'webp',
+            resize: [attempt.texSize, attempt.texSize],
+            quality: 82,
+          }),
+        );
+      }
+    } else if (textureFormat === 'ktx2') {
+      finalKtx2Meta = {
+        codec: attempt.codec,
+        supercompression: attempt.codec === 'uastc' ? 'zstd' : 'basislz',
+        mipmaps: true,
+      };
+    }
+
+    // 3) Clamp PBR luminance [0.04, 0.92], roughness floor >= 0.08, and apply optional mood
+    clampLuminanceAndRoughness(doc, options.mood);
+
+    // 4) Dedup, prune, and Meshopt compress
+    await doc.transform(
+      dedup(),
+      prune(),
+      meshopt({ encoder: MeshoptEncoder, level: 'medium' }),
+    );
+
+    // 5) Normalize world bounds AFTER meshopt quantization so min.y === 0 and height === targetHeight exactly
+    const scene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
+    spatial = scene ? normalizeSceneBounds(doc, scene, options.height) : null;
+
+    const bin = await io.writeBinary(doc);
+    outSize = bin.byteLength;
+    afterTriangles = countDocumentTriangles(doc);
+    afterTextures = doc.getRoot().listTextures().length;
+    meshNodeCount = scene ? countMeshNodes(scene) : doc.getRoot().listMeshes().length;
+
+    const withinBudget = !profileCfg || outSize <= profileCfg.budgetBytes;
+    if (withinBudget || aIdx === attempts.length - 1 || afterTextures === 0) {
+      await fs.writeFile(outputPath, bin);
+      break;
+    }
+  }
 
   const warnings: string[] = [];
   if (maxTris > 0 && afterTriangles > maxTris * 1.25) {
@@ -660,10 +803,16 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
       );
     }
   }
+  if (profileCfg && outSize > profileCfg.budgetBytes) {
+    warnings.push(
+      `Ingested GLB (${(outSize / (1024 * 1024)).toFixed(2)} MB) exceeded ${profileCfg.profile} profile budget (${profileCfg.budgetMB} MB) at minimum texture tier.`,
+    );
+  }
 
   const preservedSource =
-    existing?.source === 'polyhaven' || existing?.source === 'local'
-      ? existing.source
+    typeof existing?.source === 'string' &&
+    (ASSET_SOURCES as readonly string[]).includes(existing.source)
+      ? (existing.source as AssetSource)
       : undefined;
   const preservedLicense =
     existing?.license === 'CC0' || existing?.license === 'custom'
@@ -680,11 +829,14 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
     source: options.source ?? preservedSource ?? 'local',
     type: 'model',
     license: options.license ?? preservedLicense ?? 'custom',
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(textureFormat === 'ktx2' ? { textureFormat: 'ktx2' as const } : {}),
+    ...(textureFormat === 'ktx2' && finalKtx2Meta ? { ktx2: finalKtx2Meta } : {}),
     files: {
       glb: glbFilename,
     },
     metrics: {
-      totalBytes: outStat.size,
+      totalBytes: outSize,
       triangles: afterTriangles,
       textures: afterTextures,
       ...(resolution ? { resolution } : {}),
@@ -694,6 +846,9 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
   };
 
   await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  if (textureFormat === 'ktx2') {
+    await maybeEnsureBasisTranscoderForOutDir(outDir);
+  }
 
   return {
     status: 'OK',
@@ -701,13 +856,15 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
     outputPath,
     manifestPath,
     manifest,
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(textureFormat === 'ktx2' ? { textureFormat: 'ktx2' as const } : {}),
     before: {
       totalBytes: beforeBytes,
       triangles: beforeTriangles,
       textures: beforeTextures,
     },
     after: {
-      totalBytes: outStat.size,
+      totalBytes: outSize,
       triangles: afterTriangles,
       textures: afterTextures,
     },

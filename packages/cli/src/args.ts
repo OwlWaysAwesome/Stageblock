@@ -6,6 +6,7 @@ export interface ParsedArgs {
 const BOOLEAN_FLAGS = new Set([
   'json',
   'all',
+  'fetch',
   'install-skill',
   'largest-mesh',
   'unlock-border',
@@ -13,11 +14,30 @@ const BOOLEAN_FLAGS = new Set([
   'auto-height',
   'preserve-origin',
   'flip-y',
+  'force',
+  'no-skill',
+  'keep-raw',
+  'search-only',
+  'delight',
+  'estimate-normals',
+  'decal',
+  'ktx2',
+  'no-mipmaps',
+  'normal',
+  'linear',
   'help',
   'h',
   'version',
   'v',
 ]);
+
+const NEGATIVE_NUMBER_LITERAL_RE = /^(?:-(?:\d+(?:\.\d+)?|\.\d+))$/;
+
+function isMissingFlagValue(next: string | undefined): boolean {
+  if (next === undefined) return true;
+  if (!next.startsWith('-')) return false;
+  return !NEGATIVE_NUMBER_LITERAL_RE.test(next);
+}
 
 export function parseArgv(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
@@ -42,10 +62,10 @@ export function parseArgv(argv: string[]): ParsedArgs {
           flags[key] = true;
         } else {
           const next = argv[i + 1];
-          if (next === undefined || next.startsWith('-')) {
+          if (isMissingFlagValue(next)) {
             throw new Error(`Flag --${key} requires a value`);
           }
-          flags[key] = next;
+          flags[key] = next!;
           i++;
         }
       }
@@ -55,10 +75,10 @@ export function parseArgv(argv: string[]): ParsedArgs {
         flags[key] = true;
       } else {
         const next = argv[i + 1];
-        if (next === undefined || next.startsWith('-')) {
+        if (isMissingFlagValue(next)) {
           throw new Error(`Flag -${key} requires a value`);
         }
-        flags[key] = next;
+        flags[key] = next!;
         i++;
       }
     } else {
@@ -107,6 +127,27 @@ export function getNonNegativeNumberFlag(
   const num = Number(raw);
   if (!Number.isFinite(num) || num < 0) {
     throw new Error(`Invalid numeric value for --${name}: "${raw}" (must be >= 0)`);
+  }
+  return num;
+}
+
+export function getSignedNumberFlag(
+  flagsOrParsed: Record<string, string | boolean> | ParsedArgs,
+  name: string,
+  defaultValue?: number,
+): number | undefined {
+  const flags =
+    'flags' in flagsOrParsed &&
+    typeof flagsOrParsed.flags === 'object' &&
+    flagsOrParsed.flags !== null &&
+    Array.isArray((flagsOrParsed as ParsedArgs).positionals)
+      ? (flagsOrParsed as ParsedArgs).flags
+      : (flagsOrParsed as Record<string, string | boolean>);
+  const raw = getStringFlag(flags, name);
+  if (raw === undefined) return defaultValue;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || raw.trim() === '') {
+    throw new Error(`Invalid numeric value for --${name}: "${raw}"`);
   }
   return num;
 }

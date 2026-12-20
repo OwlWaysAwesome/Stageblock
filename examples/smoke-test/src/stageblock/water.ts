@@ -417,9 +417,9 @@ function createReflectivePool(
 
         gl_FragColor = vec4( max( col, vec3( 0.0 ) ), uOpacity );
 
+        ${fogFragReplacement}
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
-        ${fogFragReplacement}
       }
     `,
   };

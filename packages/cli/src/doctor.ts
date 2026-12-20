@@ -1,11 +1,15 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { validateKtx2File } from './ktx2.js';
 import { discoverBlocks, resolveRegistryDir, VITE_CONFIG_CANDIDATES } from './scaffold.js';
-import type {
-  AssetManifest,
-  DoctorAssetEntry,
-  DoctorCheck,
-  DoctorResult,
+import {
+  PROFILE_BUDGET_MB,
+  QUALITY_PROFILES,
+  type AssetManifest,
+  type DoctorAssetEntry,
+  type DoctorCheck,
+  type DoctorResult,
+  type QualityProfile,
 } from './types.js';
 import { CLI_VERSION } from './version.js';
 
@@ -13,10 +17,9 @@ export interface DoctorOptions {
   dir?: string;
   assetsDir?: string;
   maxAssetsMb?: number;
+  profile?: QualityProfile;
   registryDir?: string;
 }
-
-const DEFAULT_MAX_ASSETS_MB = 4.0;
 
 async function exists(p: string): Promise<boolean> {
   try {
@@ -27,8 +30,12 @@ async function exists(p: string): Promise<boolean> {
   }
 }
 
-async function findManifestFiles(rootDir: string): Promise<string[]> {
-  const results: string[] = [];
+async function findAssetFiles(rootDir: string): Promise<{
+  manifestFiles: string[];
+  ktx2Files: string[];
+}> {
+  const manifestFiles: string[] = [];
+  const ktx2Files: string[] = [];
 
   async function walk(dir: string): Promise<void> {
     const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -36,15 +43,20 @@ async function findManifestFiles(rootDir: string): Promise<string[]> {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(full);
-      } else if (entry.isFile() && entry.name.endsWith('.manifest.json')) {
-        results.push(full);
+      } else if (entry.isFile()) {
+        if (entry.name.endsWith('.manifest.json')) {
+          manifestFiles.push(full);
+        } else if (entry.name.toLowerCase().endsWith('.ktx2')) {
+          ktx2Files.push(full);
+        }
       }
     }
   }
 
   await walk(rootDir);
-  results.sort();
-  return results;
+  manifestFiles.sort();
+  ktx2Files.sort();
+  return { manifestFiles, ktx2Files };
 }
 
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResult> {
@@ -52,14 +64,14 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
   const assetsDir = options.assetsDir
     ? path.resolve(projectDir, options.assetsDir)
     : path.join(projectDir, 'public', 'assets');
-  const budgetMB = options.maxAssetsMb ?? DEFAULT_MAX_ASSETS_MB;
   const registryDir = await resolveRegistryDir(options.registryDir);
 
   const checks: DoctorCheck[] = [];
 
-  // 1) stageblock.json presence & version check
+  // 1) stageblock.json presence, version, & quality profile check
   const configPath = path.join(projectDir, 'stageblock.json');
   let configuredBlocksDir = path.join(projectDir, 'src', 'stageblock');
+  let configuredProfile: QualityProfile | undefined;
   if (!(await exists(configPath))) {
     checks.push({
       id: 'stageblock-config',
@@ -71,9 +83,13 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
       const cfg = JSON.parse(await fs.readFile(configPath, 'utf8')) as {
         version?: string;
         blocksDir?: string;
+        profile?: string;
       };
       if (cfg.blocksDir) {
         configuredBlocksDir = path.resolve(projectDir, cfg.blocksDir);
+      }
+      if (cfg.profile && (QUALITY_PROFILES as readonly string[]).includes(cfg.profile)) {
+        configuredProfile = cfg.profile as QualityProfile;
       }
       if (cfg.version && cfg.version !== CLI_VERSION) {
         checks.push({
@@ -85,7 +101,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
         checks.push({
           id: 'stageblock-config',
           status: 'pass',
-          message: `stageblock.json is present (v${cfg.version ?? CLI_VERSION}).`,
+          message: `stageblock.json is present (v${cfg.version ?? CLI_VERSION}, profile=${configuredProfile ?? 'web'}).`,
         });
       }
     } catch {
@@ -96,6 +112,9 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
       });
     }
   }
+
+  const profile: QualityProfile = options.profile ?? configuredProfile ?? 'web';
+  const budgetMB = options.maxAssetsMb ?? PROFILE_BUDGET_MB[profile];
 
   // 2) package.json dependencies (`three` & `@stageblock/layout`)
   const pkgPath = path.join(projectDir, 'package.json');
@@ -235,9 +254,12 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
       message: `No assets directory at ${path.relative(projectDir, assetsDir) || assetsDir} yet (0 manifests, 0.00 / ${budgetMB.toFixed(1)} MB budget).`,
     });
   } else {
-    const manifestFiles = await findManifestFiles(assetsDir);
+    const { manifestFiles, ktx2Files } = await findAssetFiles(assetsDir);
     let parseErrors = 0;
     let manifestWarningCount = 0;
+    let usesKtx2 = ktx2Files.length > 0;
+    const validatedKtx2Paths = new Set<string>();
+    const invalidKtx2Errors: string[] = [];
 
     for (const mPath of manifestFiles) {
       try {
@@ -246,14 +268,42 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
         const bytes = typeof parsed.metrics?.totalBytes === 'number' ? parsed.metrics.totalBytes : 0;
         totalBytes += bytes;
 
-        const missingForManifest: string[] = [];
+        if (parsed.textureFormat === 'ktx2') {
+          usesKtx2 = true;
+        }
+
+        const relFilesToCheck: string[] = [];
         for (const rel of Object.values(parsed.files ?? {})) {
-          if (!rel) continue;
+          if (rel) relFilesToCheck.push(rel);
+        }
+        if (parsed.profiles) {
+          for (const variant of Object.values(parsed.profiles)) {
+            if (!variant) continue;
+            if (variant.textureFormat === 'ktx2') usesKtx2 = true;
+            for (const rel of Object.values(variant.files ?? {})) {
+              if (rel) relFilesToCheck.push(rel);
+            }
+          }
+        }
+
+        const missingForManifest: string[] = [];
+        for (const rel of relFilesToCheck) {
           const fullFile = path.resolve(mDir, rel);
           if (!(await exists(fullFile))) {
             const relFromProject = path.relative(projectDir, fullFile);
             missingForManifest.push(relFromProject);
             allMissingFiles.push(relFromProject);
+          } else if (rel.toLowerCase().endsWith('.ktx2')) {
+            usesKtx2 = true;
+            if (!validatedKtx2Paths.has(fullFile)) {
+              validatedKtx2Paths.add(fullFile);
+              const ktxCheck = await validateKtx2File(fullFile);
+              if (!ktxCheck.valid) {
+                invalidKtx2Errors.push(
+                  `${path.relative(projectDir, fullFile)}: ${ktxCheck.error ?? 'invalid KTX2'}`,
+                );
+              }
+            }
           }
         }
 
@@ -270,6 +320,18 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
         });
       } catch {
         parseErrors++;
+      }
+    }
+
+    for (const ktxPath of ktx2Files) {
+      const resolved = path.resolve(ktxPath);
+      if (validatedKtx2Paths.has(resolved)) continue;
+      validatedKtx2Paths.add(resolved);
+      const ktxCheck = await validateKtx2File(resolved);
+      if (!ktxCheck.valid) {
+        invalidKtx2Errors.push(
+          `${path.relative(projectDir, resolved)}: ${ktxCheck.error ?? 'invalid KTX2'}`,
+        );
       }
     }
 
@@ -301,6 +363,40 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
       });
     }
 
+    if (invalidKtx2Errors.length > 0) {
+      checks.push({
+        id: 'ktx2-validation',
+        status: 'fail',
+        message: `${invalidKtx2Errors.length} KTX2 file(s) failed header/mip validation: ${invalidKtx2Errors.join('; ')}.`,
+      });
+    } else if (validatedKtx2Paths.size > 0) {
+      checks.push({
+        id: 'ktx2-validation',
+        status: 'pass',
+        message: `${validatedKtx2Paths.size} KTX2 file(s) validated via ktx-parse.`,
+      });
+    }
+
+    if (usesKtx2) {
+      const basisDir = path.join(projectDir, 'public', 'basis');
+      const hasJs = await exists(path.join(basisDir, 'basis_transcoder.js'));
+      const hasWasm = await exists(path.join(basisDir, 'basis_transcoder.wasm'));
+      if (hasJs && hasWasm) {
+        checks.push({
+          id: 'basis-transcoder',
+          status: 'pass',
+          message: 'public/basis/basis_transcoder.{js,wasm} present for KTX2 transcoding.',
+        });
+      } else {
+        checks.push({
+          id: 'basis-transcoder',
+          status: 'warn',
+          message:
+            'KTX2 assets detected but public/basis/basis_transcoder.{js,wasm} is missing. Run "stageblock init" to install Basis transcoder files.',
+        });
+      }
+    }
+
     if (totalMB > budgetMB) {
       checks.push({
         id: 'asset-budget',
@@ -326,6 +422,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     cliVersion: CLI_VERSION,
     projectDir,
     assetsDir,
+    profile,
     checks,
     assets: {
       exists: assetsExist,

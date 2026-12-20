@@ -120,4 +120,90 @@ describe('stageblock doctor', () => {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('respects showcase (20 MB) and cinema (60 MB) quality profile asset budgets', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-doctor-profile-'));
+    try {
+      const projectDir = path.join(tmpRoot, 'profile-scene');
+      const assetsDir = path.join(projectDir, 'public', 'assets', 'hero');
+      await fs.mkdir(assetsDir, { recursive: true });
+      await fs.writeFile(
+        path.join(projectDir, 'package.json'),
+        JSON.stringify({ name: 'profile-scene', dependencies: { three: '0.174.0' } }, null, 2),
+        'utf8',
+      );
+      await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'init',
+        '--dir',
+        projectDir,
+        '--profile',
+        'showcase',
+        '--json',
+      ]);
+      await execFileAsync(process.execPath, [CLI_ENTRY, 'add', '--all', '--dir', projectDir, '--json']);
+
+      await fs.writeFile(path.join(assetsDir, 'hero.glb'), 'stub', 'utf8');
+      await fs.writeFile(
+        path.join(assetsDir, 'hero.manifest.json'),
+        JSON.stringify(
+          {
+            id: 'hero',
+            source: 'local',
+            type: 'model',
+            license: 'custom',
+            files: { glb: 'hero.glb' },
+            metrics: { totalBytes: 12 * 1024 * 1024 },
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+
+      // 12 MB passes under persisted showcase (20 MB) profile
+      const { stdout: showcaseOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'doctor',
+        '--dir',
+        projectDir,
+        '--json',
+      ]);
+      const showcaseRes = JSON.parse(showcaseOut) as DoctorResult;
+      assert.equal(showcaseRes.status, 'OK');
+      assert.equal(showcaseRes.profile, 'showcase');
+      assert.equal(showcaseRes.assets.budgetMB, 20);
+
+      // Overriding to cinema sets 60 MB budget
+      const { stdout: cinemaOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'doctor',
+        '--dir',
+        projectDir,
+        '--profile',
+        'cinema',
+        '--json',
+      ]);
+      const cinemaRes = JSON.parse(cinemaOut) as DoctorResult;
+      assert.equal(cinemaRes.status, 'OK');
+      assert.equal(cinemaRes.profile, 'cinema');
+      assert.equal(cinemaRes.assets.budgetMB, 60);
+
+      // Overriding to web warns at 12 MB > 4 MB
+      const { stdout: webOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'doctor',
+        '--dir',
+        projectDir,
+        '--profile',
+        'web',
+        '--json',
+      ]);
+      const webRes = JSON.parse(webOut) as DoctorResult;
+      assert.equal(webRes.status, 'WARN');
+      assert.equal(webRes.assets.budgetMB, 4);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

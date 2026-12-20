@@ -1,7 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ensureBasisTranscoder } from './ktx2.js';
 import { CLI_VERSION, LAYOUT_SEMVER_RANGE } from './version.js';
+import type {
+  CreateProjectResult,
+  CreateTemplate,
+  QualityProfile,
+} from './types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,6 +22,9 @@ export const VITE_CONFIG_CANDIDATES = [
 
 export const BLOCK_DEPENDENCIES: Record<string, readonly string[]> = {
   assets: ['weathering', 'foliage'],
+  csm: ['stage'],
+  probes: ['stage'],
+  webgpu: ['stage'],
 };
 
 export interface BlockEntry {
@@ -29,6 +38,7 @@ export interface InitOptions {
   installSkill?: boolean;
   registryDir?: string;
   skillPath?: string;
+  profile?: QualityProfile;
 }
 
 export interface InitResult {
@@ -37,10 +47,21 @@ export interface InitResult {
   blocksDir: string;
   configPath: string;
   registryDir: string;
+  profile: QualityProfile;
   availableBlocks: string[];
   installedSkillPath?: string;
   viteConfigPath?: string;
   warnings?: string[];
+}
+
+export interface CreateProjectOptions {
+  dir: string;
+  template?: CreateTemplate;
+  profile?: QualityProfile;
+  installSkill?: boolean;
+  force?: boolean;
+  registryDir?: string;
+  skillPath?: string;
 }
 
 const DEFAULT_VITE_CONFIG = `import { defineConfig } from 'vite';
@@ -71,6 +92,7 @@ export interface AddResult {
 interface StageblockConfig {
   version: string;
   blocksDir: string;
+  profile?: QualityProfile;
   installedBlocks: string[];
 }
 
@@ -160,20 +182,26 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
 
   const available = await discoverBlocks(registryDir);
   let existingBlocks: string[] = [];
+  let existingProfile: QualityProfile | undefined;
   if (await exists(configPath)) {
     try {
       const parsed = JSON.parse(await fs.readFile(configPath, 'utf8')) as Partial<StageblockConfig>;
       if (Array.isArray(parsed.installedBlocks)) {
         existingBlocks = parsed.installedBlocks;
       }
+      if (parsed.profile) {
+        existingProfile = parsed.profile;
+      }
     } catch {
       // overwrite malformed config
     }
   }
 
+  const profile: QualityProfile = options.profile ?? existingProfile ?? 'web';
   const config: StageblockConfig = {
     version: CLI_VERSION,
     blocksDir: 'src/stageblock',
+    profile,
     installedBlocks: existingBlocks,
   };
   await fs.writeFile(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
@@ -245,12 +273,15 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
     installedSkillPath = skillDest;
   }
 
+  await ensureBasisTranscoder(path.join(projectDir, 'public', 'basis'), projectDir);
+
   return {
     status: 'OK',
     projectDir,
     blocksDir,
     configPath,
     registryDir,
+    profile,
     availableBlocks: available.map((b) => b.name),
     ...(installedSkillPath ? { installedSkillPath } : {}),
     ...(viteConfigPath ? { viteConfigPath } : {}),
@@ -334,6 +365,7 @@ export async function addBlocks(options: AddOptions): Promise<AddResult> {
       const updated: StageblockConfig = {
         version: parsed.version ?? CLI_VERSION,
         blocksDir: parsed.blocksDir ?? 'src/stageblock',
+        ...(parsed.profile ? { profile: parsed.profile } : {}),
         installedBlocks: Array.from(merged),
       };
       await fs.writeFile(configPath, JSON.stringify(updated, null, 2) + '\n', 'utf8');
@@ -349,5 +381,379 @@ export async function addBlocks(options: AddOptions): Promise<AddResult> {
     registryDir,
     added,
     availableBlocks: available.map((b) => b.name),
+  };
+}
+
+const STARTER_INDEX_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23111'/%3E%3Cpath d='M8 22L16 8l8 14H8z' fill='%23f59e0b'/%3E%3C/svg%3E"
+    />
+    <title>Stageblock Scene</title>
+    <style>
+      html,
+      body,
+      #app {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #000;
+      }
+
+      canvas {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
+`;
+
+const STARTER_TSCONFIG = `{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "module": "ESNext",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": ["src"]
+}
+`;
+
+function buildStarterMainTs(template: CreateTemplate): string {
+  if (template === 'stylized') {
+    return `import * as THREE from 'three';
+import {
+  createStage,
+  createCoupledRig,
+  createMaterialRecipe,
+  attachDirectorLens,
+} from './stageblock/index';
+import {
+  place,
+  fitShadowFrustum,
+  createObstacleSafeOrbit,
+  setStageblockMeta,
+} from '@stageblock/layout';
+
+const container = document.getElementById('app') ?? document.body;
+
+const stage = createStage({
+  container,
+  fov: 38,
+  exposure: 1.0,
+  msaaSamples: 4,
+  gtao: true,
+  gtaoScale: 0.5,
+  bloom: true,
+  bloomThreshold: 1.15,
+  bloomStrength: 0.24,
+  optical: { grain: 0.014, vignette: 0.16, chroma: 0.001, saturation: 1.1, contrast: 1.04, warmth: 0.025 },
+  shadows: true,
+});
+
+const rig = createCoupledRig(stage, { preset: 'stylized-daylight' });
+
+const ground = new THREE.Mesh(
+  new THREE.CylinderGeometry(18, 18, 0.5, 48),
+  createMaterialRecipe('frosting', { color: '#fff2f7' }),
+);
+ground.name = 'stage_ground';
+ground.position.y = -0.25;
+ground.receiveShadow = true;
+setStageblockMeta(ground, { role: 'terrain' });
+stage.scene.add(ground);
+
+const heroRoot = new THREE.Group();
+heroRoot.name = 'hero_sculpture';
+stage.scene.add(heroRoot);
+
+const plinth = new THREE.Mesh(
+  new THREE.CylinderGeometry(2.1, 2.35, 0.5, 40),
+  createMaterialRecipe('glazed-candy', { color: '#ff8ab4' }),
+);
+plinth.name = 'hero_plinth';
+plinth.castShadow = true;
+plinth.receiveShadow = true;
+heroRoot.add(plinth);
+place(plinth).on(ground, { x: 0, z: 0, role: 'support', boundsShape: 'cylinder' });
+
+const orb = new THREE.Mesh(
+  new THREE.SphereGeometry(0.95, 48, 32),
+  createMaterialRecipe('gummy', { color: '#ff5d73', attenuationColor: '#ff2b55' }),
+);
+orb.name = 'hero_gem';
+orb.castShadow = true;
+orb.receiveShadow = true;
+heroRoot.add(orb);
+place(orb).on(plinth, { x: 0, z: 0, role: 'hero', boundsShape: 'cylinder' });
+
+stage.camera.position.set(5.4, 2.6, 6.2);
+const orbit = createObstacleSafeOrbit(stage.camera, stage.renderer.domElement, {
+  target: { x: 0, y: 1.2, z: 0 },
+  fov: 38,
+  minFloorY: 0.5,
+  minDistance: 2.5,
+  maxDistance: 24,
+});
+stage.onTick(() => orbit.update());
+
+fitShadowFrustum(rig.sunLight, [heroRoot, ground], { padding: 2.0, texelSnap: true });
+attachDirectorLens(stage, { heroRoot });
+stage.start();
+`;
+  }
+
+  if (template === 'architectural') {
+    return `import * as THREE from 'three';
+import {
+  createStage,
+  createPhysicalSky,
+  createMaterialRecipe,
+  attachDirectorLens,
+} from './stageblock/index';
+import {
+  place,
+  fitShadowFrustum,
+  createObstacleSafeOrbit,
+  setStageblockMeta,
+} from '@stageblock/layout';
+
+const container = document.getElementById('app') ?? document.body;
+
+const stage = createStage({
+  container,
+  fov: 38,
+  exposure: 1.0,
+  msaaSamples: 4,
+  gtao: true,
+  gtaoScale: 0.5,
+  bloom: true,
+  bloomThreshold: 1.15,
+  bloomStrength: 0.2,
+  optical: { grain: 0.02, vignette: 0.2, chroma: 0.0012 },
+  shadows: true,
+});
+
+const sky = createPhysicalSky(stage, { time: 0.72, envIntensity: 0.95 });
+
+const terrace = new THREE.Mesh(
+  new THREE.BoxGeometry(28, 0.4, 28),
+  createMaterialRecipe('polished-marble-sss', { color: '#dcd5c9', roughness: 0.55 }),
+);
+terrace.name = 'main_terrace';
+terrace.position.y = -0.2;
+terrace.receiveShadow = true;
+setStageblockMeta(terrace, { role: 'terrain' });
+stage.scene.add(terrace);
+
+const heroRoot = new THREE.Group();
+heroRoot.name = 'monument_hero';
+stage.scene.add(heroRoot);
+
+const plinth = new THREE.Mesh(
+  new THREE.BoxGeometry(7.2, 0.65, 7.2),
+  createMaterialRecipe('polished-marble-sss', { color: '#efe9df', roughness: 0.34 }),
+);
+plinth.name = 'monument_plinth';
+plinth.castShadow = true;
+plinth.receiveShadow = true;
+heroRoot.add(plinth);
+place(plinth).on(terrace, { x: 0, z: 0, role: 'support' });
+
+const body = new THREE.Mesh(
+  new THREE.BoxGeometry(4.4, 4.2, 4.4),
+  createMaterialRecipe('polished-marble-sss', { color: '#f3eee5', roughness: 0.28 }),
+);
+body.name = 'monument_core';
+body.castShadow = true;
+body.receiveShadow = true;
+heroRoot.add(body);
+place(body).on(plinth, { x: 0, z: 0, role: 'hero' });
+
+stage.camera.position.set(11.5, 4.2, 13.0);
+const orbit = createObstacleSafeOrbit(stage.camera, stage.renderer.domElement, {
+  target: { x: 0, y: 2.5, z: 0 },
+  fov: 38,
+  minFloorY: 0.6,
+  minDistance: 4.5,
+  maxDistance: 42,
+});
+stage.onTick(() => orbit.update());
+
+fitShadowFrustum(sky.sunLight, [heroRoot], { padding: 3.0, texelSnap: true });
+attachDirectorLens(stage, { heroRoot });
+stage.start();
+`;
+  }
+
+  return `import * as THREE from 'three';
+import {
+  createStage,
+  createCoupledRig,
+  attachDirectorLens,
+} from './stageblock/index';
+import {
+  place,
+  fitShadowFrustum,
+  createObstacleSafeOrbit,
+  setStageblockMeta,
+} from '@stageblock/layout';
+
+const container = document.getElementById('app') ?? document.body;
+
+const stage = createStage({
+  container,
+  fov: 38,
+  exposure: 1.0,
+  msaaSamples: 4,
+  gtao: true,
+  gtaoScale: 0.5,
+  bloom: true,
+  bloomThreshold: 1.15,
+  bloomStrength: 0.22,
+  shadows: true,
+});
+
+const rig = createCoupledRig(stage, { preset: 'studio-showcase' });
+
+const floor = new THREE.Mesh(
+  new THREE.PlaneGeometry(36, 36),
+  new THREE.MeshStandardMaterial({ color: '#cfd4dc', roughness: 0.78, metalness: 0.0 }),
+);
+floor.name = 'stage_floor';
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+setStageblockMeta(floor, { role: 'terrain' });
+stage.scene.add(floor);
+
+const heroRoot = new THREE.Group();
+heroRoot.name = 'hero_root';
+stage.scene.add(heroRoot);
+
+const cube = new THREE.Mesh(
+  new THREE.BoxGeometry(1.6, 1.6, 1.6),
+  new THREE.MeshStandardMaterial({ color: '#4f8df5', roughness: 0.35, metalness: 0.1 }),
+);
+cube.name = 'hero_block';
+cube.castShadow = true;
+cube.receiveShadow = true;
+heroRoot.add(cube);
+place(cube).on(floor, { x: 0, z: 0, role: 'hero' });
+
+stage.camera.position.set(5.2, 2.8, 6.4);
+const orbit = createObstacleSafeOrbit(stage.camera, stage.renderer.domElement, {
+  target: { x: 0, y: 0.85, z: 0 },
+  fov: 38,
+  minFloorY: 0.4,
+  minDistance: 2.0,
+  maxDistance: 28,
+});
+stage.onTick(() => orbit.update());
+
+fitShadowFrustum(rig.sunLight, [heroRoot], { padding: 2.0, texelSnap: true });
+attachDirectorLens(stage, { heroRoot });
+stage.start();
+`;
+}
+
+export async function createProject(options: CreateProjectOptions): Promise<CreateProjectResult> {
+  const projectDir = path.resolve(options.dir);
+  const template: CreateTemplate = options.template ?? 'minimal';
+  const profile: QualityProfile = options.profile ?? 'web';
+  const installSkill = options.installSkill !== false;
+  const force = Boolean(options.force);
+
+  const pkgPath = path.join(projectDir, 'package.json');
+  if (!force && (await exists(pkgPath))) {
+    throw new Error(
+      `Target directory "${projectDir}" already contains a package.json. Pass --force to overwrite or use "stageblock init --dir ." instead.`,
+    );
+  }
+
+  await fs.mkdir(path.join(projectDir, 'src'), { recursive: true });
+  await fs.mkdir(path.join(projectDir, 'public', 'assets'), { recursive: true });
+
+  const pkgName =
+    path
+      .basename(projectDir)
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'stageblock-scene';
+
+  const pkgJson = {
+    name: pkgName,
+    version: '0.1.0',
+    private: true,
+    type: 'module',
+    scripts: {
+      dev: 'vite',
+      build: 'tsc --noEmit && vite build',
+      preview: 'vite preview',
+    },
+    dependencies: {
+      three: '^0.174.0',
+      '@stageblock/layout': LAYOUT_SEMVER_RANGE,
+    },
+    devDependencies: {
+      '@types/three': '^0.174.0',
+      typescript: '^5.8.2',
+      vite: '^6.2.2',
+    },
+  };
+
+  await Promise.all([
+    fs.writeFile(pkgPath, JSON.stringify(pkgJson, null, 2) + '\n', 'utf8'),
+    fs.writeFile(path.join(projectDir, 'tsconfig.json'), STARTER_TSCONFIG, 'utf8'),
+    fs.writeFile(path.join(projectDir, 'index.html'), STARTER_INDEX_HTML, 'utf8'),
+    fs.writeFile(path.join(projectDir, 'src', 'main.ts'), buildStarterMainTs(template), 'utf8'),
+    fs.writeFile(path.join(projectDir, 'vite.config.ts'), DEFAULT_VITE_CONFIG, 'utf8'),
+  ]);
+
+  const initRes = await initProject({
+    dir: projectDir,
+    installSkill,
+    profile,
+    registryDir: options.registryDir,
+    skillPath: options.skillPath,
+  });
+
+  const addRes = await addBlocks({
+    blocks: [],
+    all: true,
+    dir: projectDir,
+    registryDir: options.registryDir,
+  });
+
+  return {
+    status: 'OK',
+    projectDir,
+    template,
+    profile,
+    blocksDir: addRes.blocksDir,
+    configPath: initRes.configPath,
+    viteConfigPath: initRes.viteConfigPath ?? path.join(projectDir, 'vite.config.ts'),
+    ...(initRes.installedSkillPath ? { installedSkillPath: initRes.installedSkillPath } : {}),
+    addedBlocks: addRes.added.map((b) => b.name),
   };
 }

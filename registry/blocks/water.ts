@@ -1,7 +1,64 @@
 import * as THREE from 'three';
 import { Reflector } from 'three/addons/objects/Reflector.js';
 
-export type WaterMode = 'reflective-pool' | 'open-sea';
+export type WaterMode = 'reflective-pool' | 'open-sea' | 'spline-river' | 'waterfall';
+
+export interface SplineRiverOptions {
+  points: Array<THREE.Vector3 | [number, number, number]>;
+  width?: number | ((t: number) => number); // default 4.0 m
+  segments?: number; // default 128
+  crossSegments?: number; // default 8
+  flowSpeed?: number; // default 1.4
+  waveScale?: number; // default 1.0
+  roughness?: number; // default 0.12
+  deepColor?: THREE.ColorRepresentation;
+  shallowColor?: THREE.ColorRepresentation;
+  foamColor?: THREE.ColorRepresentation;
+  bankFoam?: number; // [0..1], default 0.65
+  slopeFoam?: number; // [0..1], default 0.85
+  caustics?: boolean; // default true
+  opacity?: number; // default 0.94
+  sunDirection?: THREE.Vector3;
+  sunColor?: THREE.ColorRepresentation;
+  skyHorizonColor?: THREE.ColorRepresentation;
+  skyTopColor?: THREE.ColorRepresentation;
+  fogUniforms?: Record<string, THREE.IUniform<unknown>>;
+  fogParsFragment?: string;
+  fogFragment?: string;
+  yOffset?: number; // default 0.05
+  name?: string;
+}
+
+export interface SplineRiverHandle extends WaterHandle {
+  readonly curve: THREE.CatmullRomCurve3;
+  samplePoint(t: number, out?: THREE.Vector3): THREE.Vector3;
+}
+
+export interface WaterfallOptions {
+  top?: THREE.Vector3 | [number, number, number];
+  bottom?: THREE.Vector3 | [number, number, number];
+  points?: Array<THREE.Vector3 | [number, number, number]>;
+  width?: number; // default 3.0 m
+  widthBottom?: number; // default width * 1.25
+  curveOut?: number; // ballistic forward lip overhang in meters, default 0.9
+  segmentsU?: number; // default 16
+  segmentsV?: number; // default 36
+  flowSpeed?: number; // default 2.6
+  waterColor?: THREE.ColorRepresentation;
+  foamColor?: THREE.ColorRepresentation;
+  opacity?: number; // default 0.86
+  plungePool?: boolean | { radius?: number; foamIntensity?: number }; // default true
+  sunDirection?: THREE.Vector3;
+  sunColor?: THREE.ColorRepresentation;
+  fogUniforms?: Record<string, THREE.IUniform<unknown>>;
+  fogParsFragment?: string;
+  fogFragment?: string;
+  name?: string;
+}
+
+export interface WaterfallHandle extends WaterHandle {
+  readonly plungePoolMesh: THREE.Mesh | null;
+}
 
 export interface WaterOptions {
   mode?: WaterMode;
@@ -58,6 +115,10 @@ export interface WaterOptions {
   skyTopColor?: THREE.ColorRepresentation;
   /** Surface opacity (default 0.96). */
   opacity?: number;
+  /** Options when `mode === 'spline-river'`. */
+  splineRiver?: SplineRiverOptions;
+  /** Options when `mode === 'waterfall'`. */
+  waterfall?: WaterfallOptions;
 }
 
 export interface WaterHandle {
@@ -417,9 +478,9 @@ function createReflectivePool(
 
         gl_FragColor = vec4( max( col, vec3( 0.0 ) ), uOpacity );
 
+        ${fogFragReplacement}
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
-        ${fogFragReplacement}
       }
     `,
   };
@@ -524,6 +585,7 @@ function createReflectivePool(
     role: 'water',
     allowFloat: true,
     allowOverlap: true,
+    excludeFromGtao: true,
   };
 
   let simTime = 0;
@@ -905,6 +967,7 @@ function createOpenSea(
     role: 'water',
     allowFloat: true,
     allowOverlap: true,
+    excludeFromGtao: true,
   };
 
   let simTime = 0;
@@ -924,8 +987,752 @@ function createOpenSea(
   };
 }
 
+function toWaterVec3(
+  p: THREE.Vector3 | [number, number, number] | undefined,
+  fallback: [number, number, number],
+): THREE.Vector3 {
+  if (!p) return new THREE.Vector3(fallback[0], fallback[1], fallback[2]);
+  return Array.isArray(p) ? new THREE.Vector3(p[0], p[1], p[2]) : p.clone();
+}
+
+/**
+ * Creates a flowing spline river ribbon following a `CatmullRomCurve3` with
+ * slope-driven whitewater rapids, lacy bank foam, scrolling caustics, and aerial mist support.
+ */
+export function createSplineRiver(opts: SplineRiverOptions): SplineRiverHandle {
+  if (!opts || !Array.isArray(opts.points) || opts.points.length < 2) {
+    throw new Error('[stageblock/water] createSplineRiver requires at least 2 points.');
+  }
+
+  const pts = opts.points.map((p) => toWaterVec3(p, [0, 0, 0]));
+  const curve = new THREE.CatmullRomCurve3(pts, false, 'catmullrom', 0.5);
+  const totalLen = Math.max(0.1, curve.getLength());
+
+  const segments = Math.max(8, Math.round(opts.segments ?? 128));
+  const crossSegments = Math.max(2, Math.round(opts.crossSegments ?? 8));
+  const flowSpeed = opts.flowSpeed ?? 1.4;
+  const waveScale = opts.waveScale ?? 1.0;
+  const roughness = THREE.MathUtils.clamp(opts.roughness ?? 0.12, 0.02, 0.85);
+  const deepColor = new THREE.Color(opts.deepColor ?? '#0d3647');
+  const shallowColor = new THREE.Color(opts.shallowColor ?? '#1e6e73');
+  const foamColor = new THREE.Color(opts.foamColor ?? '#e6f2f7');
+  const bankFoam = THREE.MathUtils.clamp(opts.bankFoam ?? 0.65, 0, 1);
+  const slopeFoam = THREE.MathUtils.clamp(opts.slopeFoam ?? 0.85, 0, 1);
+  const caustics = opts.caustics ?? true;
+  const opacity = THREE.MathUtils.clamp(opts.opacity ?? 0.94, 0.05, 1.0);
+  const yOffset = opts.yOffset ?? 0.05;
+  const sunDir = (opts.sunDirection ?? new THREE.Vector3(0.5, 0.45, 0.7)).clone().normalize();
+  const sunColor = new THREE.Color(opts.sunColor ?? '#fff4e0');
+  const skyHorizonColor = new THREE.Color(opts.skyHorizonColor ?? '#b7cde0');
+  const skyTopColor = new THREE.Color(opts.skyTopColor ?? '#2f5b8c');
+
+  const fogParsFrag = opts.fogParsFragment ?? '';
+  const fogFragReplacement = opts.fogFragment ?? '#include <fog_fragment>';
+
+  const rowVerts = crossSegments + 1;
+  const vertCount = (segments + 1) * rowVerts;
+  const positions = new Float32Array(vertCount * 3);
+  const normals = new Float32Array(vertCount * 3);
+  const uvs = new Float32Array(vertCount * 2);
+  const flowDirs = new Float32Array(vertCount * 2);
+  const slopes = new Float32Array(vertCount);
+  const bankDists = new Float32Array(vertCount);
+  const indices: number[] = [];
+
+  const pt = new THREE.Vector3();
+  const tan = new THREE.Vector3();
+  const side = new THREE.Vector3();
+  const surfNorm = new THREE.Vector3();
+
+  let vPtr = 0;
+  let uvPtr = 0;
+  let fPtr = 0;
+  let sPtr = 0;
+
+  for (let i = 0; i <= segments; i++) {
+    const t = i / segments;
+    curve.getPointAt(t, pt);
+    curve.getTangentAt(t, tan).normalize();
+
+    side.set(-tan.z, 0, tan.x);
+    if (side.lengthSq() < 1e-6) {
+      side.set(1, 0, 0);
+    } else {
+      side.normalize();
+    }
+
+    surfNorm.crossVectors(side, tan);
+    if (surfNorm.lengthSq() < 1e-6) {
+      surfNorm.set(0, 1, 0);
+    } else {
+      surfNorm.normalize();
+      if (surfNorm.y < 0) surfNorm.negate();
+    }
+
+    const w = Math.max(
+      0.2,
+      typeof opts.width === 'function' ? opts.width(t) : (opts.width ?? 4.0),
+    );
+    const slope = THREE.MathUtils.clamp(-tan.y, 0, 1);
+
+    let flowX = tan.x;
+    let flowZ = tan.z;
+    const fLen = Math.hypot(flowX, flowZ);
+    if (fLen > 1e-5) {
+      flowX /= fLen;
+      flowZ /= fLen;
+    } else {
+      flowX = 0;
+      flowZ = 1;
+    }
+
+    for (let j = 0; j <= crossSegments; j++) {
+      const u = j / crossSegments;
+      const offset = (u - 0.5) * w;
+
+      positions[vPtr] = pt.x + side.x * offset;
+      positions[vPtr + 1] = pt.y + yOffset;
+      positions[vPtr + 2] = pt.z + side.z * offset;
+
+      normals[vPtr] = surfNorm.x;
+      normals[vPtr + 1] = surfNorm.y;
+      normals[vPtr + 2] = surfNorm.z;
+      vPtr += 3;
+
+      uvs[uvPtr] = u;
+      uvs[uvPtr + 1] = t * totalLen;
+      uvPtr += 2;
+
+      flowDirs[fPtr] = flowX;
+      flowDirs[fPtr + 1] = flowZ;
+      fPtr += 2;
+
+      slopes[sPtr] = slope;
+      bankDists[sPtr] = Math.min(u, 1 - u) * 2.0; // 0 at banks, 1 at center
+      sPtr++;
+    }
+  }
+
+  for (let i = 0; i < segments; i++) {
+    for (let j = 0; j < crossSegments; j++) {
+      const a = i * rowVerts + j;
+      const b = a + 1;
+      const c = a + rowVerts;
+      const d = c + 1;
+      indices.push(a, b, c);
+      indices.push(b, d, c);
+    }
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geometry.setAttribute('aFlowDir', new THREE.BufferAttribute(flowDirs, 2));
+  geometry.setAttribute('aSlope', new THREE.BufferAttribute(slopes, 1));
+  geometry.setAttribute('aBankDist', new THREE.BufferAttribute(bankDists, 1));
+  geometry.setIndex(indices);
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+
+  const uniforms: Record<string, THREE.IUniform<unknown>> = THREE.UniformsUtils.merge([
+    THREE.UniformsLib.fog,
+    {
+      uTime: { value: 0 },
+      uFlowSpeed: { value: flowSpeed },
+      uWaveScale: { value: waveScale },
+      uRoughness: { value: roughness },
+      uDeepColor: { value: deepColor },
+      uShallowColor: { value: shallowColor },
+      uFoamColor: { value: foamColor },
+      uBankFoam: { value: bankFoam },
+      uSlopeFoam: { value: slopeFoam },
+      uCaustics: { value: caustics ? 1.0 : 0.0 },
+      uOpacity: { value: opacity },
+      uSunDir: { value: sunDir },
+      uSunColor: { value: sunColor },
+      uSkyHorizonColor: { value: skyHorizonColor },
+      uSkyTopColor: { value: skyTopColor },
+    },
+  ]);
+  if (opts.fogUniforms) {
+    for (const [k, u] of Object.entries(opts.fogUniforms)) {
+      uniforms[k] = u;
+    }
+  }
+
+  const material = new THREE.ShaderMaterial({
+    name: `${opts.name ?? 'stageblock_spline_river'}_material`,
+    uniforms,
+    fog: true,
+    toneMapped: false,
+    transparent: true,
+    depthWrite: true,
+    vertexShader: /* glsl */ `
+      attribute vec2 aFlowDir;
+      attribute float aSlope;
+      attribute float aBankDist;
+
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+      varying vec2 vUv;
+      varying vec2 vFlowDir;
+      varying float vSlope;
+      varying float vBankDist;
+
+      #include <common>
+      #include <fog_pars_vertex>
+      #include <logdepthbuf_pars_vertex>
+
+      void main() {
+        vUv = uv;
+        vFlowDir = aFlowDir;
+        vSlope = aSlope;
+        vBankDist = aBankDist;
+
+        vec4 worldPos = modelMatrix * vec4( position, 1.0 );
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize( mat3( modelMatrix ) * normal );
+
+        vec4 mvPosition = viewMatrix * worldPos;
+        gl_Position = projectionMatrix * mvPosition;
+
+        #include <logdepthbuf_vertex>
+        #include <fog_vertex>
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uFlowSpeed;
+      uniform float uWaveScale;
+      uniform float uRoughness;
+      uniform vec3 uDeepColor;
+      uniform vec3 uShallowColor;
+      uniform vec3 uFoamColor;
+      uniform float uBankFoam;
+      uniform float uSlopeFoam;
+      uniform float uCaustics;
+      uniform float uOpacity;
+      uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
+      uniform vec3 uSkyHorizonColor;
+      uniform vec3 uSkyTopColor;
+
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+      varying vec2 vUv;
+      varying vec2 vFlowDir;
+      varying float vSlope;
+      varying float vBankDist;
+
+      #include <common>
+      #include <fog_pars_fragment>
+      #include <logdepthbuf_pars_fragment>
+      ${fogParsFrag}
+
+      ${SHARED_WATER_HELPERS}
+
+      void main() {
+        #include <logdepthbuf_fragment>
+
+        float speedBoost = 1.0 + vSlope * 1.4;
+        float t = uTime * uFlowSpeed * speedBoost;
+        vec2 flowCoord = vec2( vUv.x * 3.5, vUv.y * 0.85 - uTime * uFlowSpeed );
+
+        vec2 grad = scRippleGrad( flowCoord, t * 0.65, uWaveScale * 1.1 );
+        vec3 baseN = normalize( vWorldNormal );
+        vec2 worldGrad = vFlowDir * grad.y + vec2( -vFlowDir.y, vFlowDir.x ) * grad.x;
+        float rippleAmp = 1.35 + vSlope * 1.6;
+        vec3 N = normalize( vec3( baseN.x - worldGrad.x * rippleAmp, max( baseN.y, 0.2 ), baseN.z - worldGrad.y * rippleAmp ) );
+
+        vec3 toCam = cameraPosition - vWorldPos;
+        float camDist = max( length( toCam ), 0.0001 );
+        vec3 V = toCam / camDist;
+        vec3 L = normalize( uSunDir );
+
+        vec3 R = reflect( -V, N );
+        float skyT = pow( clamp( max( R.y, 0.0 ), 0.0001, 1.0 ), 0.55 );
+        vec3 skyRefl = mix( uSkyHorizonColor, uSkyTopColor, skyT );
+        float reflSun = pow( clamp( max( dot( R, L ), 0.0 ), 0.0001, 1.0 ), 28.0 );
+        skyRefl += uSunColor * reflSun * 0.4;
+
+        float shallowMix = 1.0 - smoothstep( 0.0, 0.65, vBankDist );
+        vec3 waterBody = mix( uDeepColor, uShallowColor, shallowMix * 0.72 + vSlope * 0.22 );
+
+        if ( uCaustics > 0.5 ) {
+          float cPat = scWaterCausticPattern( flowCoord * uWaveScale * 0.7, t * 0.5 );
+          waterBody += uShallowColor * cPat * ( 0.16 + 0.24 * shallowMix );
+        }
+
+        float ndotv = clamp( dot( N, V ), 0.0001, 1.0 );
+        float fresnel = mix( 0.04, 0.9, pow( clamp( 1.0 - ndotv, 0.0001, 1.0 ), 5.0 ) );
+        fresnel *= ( 1.0 - uRoughness * 0.45 );
+
+        vec3 col = mix( waterBody, skyRefl, fresnel );
+
+        vec3 H = normalize( L + V );
+        float ndoth = clamp( dot( N, H ), 0.0001, 1.0 );
+        float specExp = mix( 240.0, 26.0, uRoughness );
+        float specStrength = mix( 2.0, 0.3, uRoughness );
+        float sunSpec = pow( ndoth, specExp ) * specStrength * step( 0.0, L.y );
+        col += uSunColor * sunSpec;
+
+        // Bank & slope rapids foam
+        float lace = scLacyFoam( flowCoord * ( 1.2 * max( uWaveScale, 0.25 ) ), t * 0.8 );
+        float bankBand = ( 1.0 - smoothstep( 0.02, 0.36, vBankDist ) ) * uBankFoam;
+        float bankFoamMask = bankBand * ( 0.45 + 0.55 * lace );
+
+        float rapidsBand = smoothstep( 0.08, 0.38, vSlope ) * uSlopeFoam;
+        float streaks = scWaterFbm2( vec2( flowCoord.x * 3.8, flowCoord.y * 1.4 ) );
+        float rapidsMask = rapidsBand * smoothstep( 0.32, 0.72, streaks * 0.65 + lace * 0.45 );
+
+        float totalFoam = clamp( max( bankFoamMask, rapidsMask ), 0.0, 0.94 );
+        col = mix( col, uFoamColor, totalFoam );
+
+        float edgeAlpha = smoothstep( 0.0, 0.06, vBankDist );
+        float finalAlpha = clamp( mix( uOpacity * edgeAlpha, 0.98, totalFoam * 0.5 ), 0.0, 1.0 );
+
+        gl_FragColor = vec4( max( col, vec3( 0.0 ) ), finalAlpha );
+
+        ${fogFragReplacement}
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.name = opts.name ?? 'stageblock_spline_river';
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.userData.stageblock = {
+    role: 'water',
+    allowFloat: true,
+    allowOverlap: true,
+    excludeFromGtao: true,
+  };
+
+  let simTime = 0;
+
+  return {
+    mesh,
+    curve,
+    samplePoint(t: number, out = new THREE.Vector3()): THREE.Vector3 {
+      return curve.getPointAt(THREE.MathUtils.clamp(t, 0, 1), out);
+    },
+    update(dt: number, elapsed: number) {
+      simTime = elapsed > 0 ? elapsed : simTime + dt;
+      material.uniforms.uTime.value = simTime;
+    },
+    dispose() {
+      geometry.dispose();
+      material.dispose();
+    },
+  };
+}
+
+/**
+ * Creates a ballistic waterfall cascade with forward lip overhang, animated flow streaks,
+ * and an optional churning plunge pool disc.
+ */
+export function createWaterfall(opts: WaterfallOptions = {}): WaterfallHandle {
+  let curve: THREE.CatmullRomCurve3;
+  let bottomPos: THREE.Vector3;
+
+  if (opts.points !== undefined) {
+    if (!Array.isArray(opts.points) || opts.points.length < 2) {
+      throw new Error('[stageblock/water] createWaterfall requires at least 2 points when points are provided.');
+    }
+    const pts = opts.points.map((p) => toWaterVec3(p, [0, 0, 0]));
+    curve = new THREE.CatmullRomCurve3(pts, false, 'catmullrom', 0.5);
+    bottomPos = pts[pts.length - 1].clone();
+  } else {
+    const top = toWaterVec3(opts.top, [0, 6, 0]);
+    const bottom = toWaterVec3(opts.bottom, [0, 0, 2.5]);
+    bottomPos = bottom.clone();
+    const curveOut = opts.curveOut ?? 0.9;
+
+    const fwd = new THREE.Vector3(bottom.x - top.x, 0, bottom.z - top.z);
+    if (fwd.lengthSq() < 1e-6) {
+      fwd.set(0, 0, 1);
+    } else {
+      fwd.normalize();
+    }
+
+    const p0 = top.clone();
+    const p1 = new THREE.Vector3()
+      .lerpVectors(top, bottom, 0.22)
+      .addScaledVector(fwd, curveOut * 0.72);
+    p1.y = THREE.MathUtils.lerp(top.y, bottom.y, 0.08);
+
+    const p2 = new THREE.Vector3()
+      .lerpVectors(top, bottom, 0.52)
+      .addScaledVector(fwd, curveOut * 0.95);
+    p2.y = THREE.MathUtils.lerp(top.y, bottom.y, 0.4);
+
+    const p3 = new THREE.Vector3()
+      .lerpVectors(top, bottom, 0.8)
+      .addScaledVector(fwd, curveOut * 0.35);
+    p3.y = THREE.MathUtils.lerp(top.y, bottom.y, 0.76);
+
+    const p4 = bottom.clone();
+    curve = new THREE.CatmullRomCurve3([p0, p1, p2, p3, p4], false, 'catmullrom', 0.5);
+  }
+
+  const widthTop = Math.max(0.2, opts.width ?? 3.0);
+  const widthBottom = Math.max(0.2, opts.widthBottom ?? widthTop * 1.25);
+  const segU = Math.max(4, Math.round(opts.segmentsU ?? 16));
+  const segV = Math.max(8, Math.round(opts.segmentsV ?? 36));
+  const flowSpeed = opts.flowSpeed ?? 2.6;
+  const waterColor = new THREE.Color(opts.waterColor ?? '#3b8ca6');
+  const foamColor = new THREE.Color(opts.foamColor ?? '#eef8fc');
+  const opacity = THREE.MathUtils.clamp(opts.opacity ?? 0.86, 0.05, 1.0);
+  const sunDir = (opts.sunDirection ?? new THREE.Vector3(0.5, 0.45, 0.7)).clone().normalize();
+  const sunColor = new THREE.Color(opts.sunColor ?? '#fff4e0');
+
+  const fogParsFrag = opts.fogParsFragment ?? '';
+  const fogFragReplacement = opts.fogFragment ?? '#include <fog_fragment>';
+
+  const rowVerts = segU + 1;
+  const vertCount = (segV + 1) * rowVerts;
+  const positions = new Float32Array(vertCount * 3);
+  const normals = new Float32Array(vertCount * 3);
+  const uvs = new Float32Array(vertCount * 2);
+  const indices: number[] = [];
+
+  const pt = new THREE.Vector3();
+  const tan = new THREE.Vector3();
+  const side = new THREE.Vector3();
+  const outNorm = new THREE.Vector3();
+  const fallbackForward = new THREE.Vector3(0, 0, 1);
+
+  let vPtr = 0;
+  let uvPtr = 0;
+
+  for (let iv = 0; iv <= segV; iv++) {
+    const v = iv / segV;
+    curve.getPointAt(v, pt);
+    curve.getTangentAt(v, tan).normalize();
+
+    side.set(-tan.z, 0, tan.x);
+    if (side.lengthSq() < 1e-6) {
+      side.set(1, 0, 0);
+    } else {
+      side.normalize();
+    }
+
+    outNorm.crossVectors(side, tan);
+    if (outNorm.lengthSq() < 1e-6) {
+      outNorm.copy(fallbackForward);
+    } else {
+      outNorm.normalize();
+    }
+
+    const w = THREE.MathUtils.lerp(widthTop, widthBottom, v);
+
+    for (let iu = 0; iu <= segU; iu++) {
+      const u = iu / segU;
+      const offset = (u - 0.5) * w;
+
+      positions[vPtr] = pt.x + side.x * offset;
+      positions[vPtr + 1] = pt.y;
+      positions[vPtr + 2] = pt.z + side.z * offset;
+
+      normals[vPtr] = outNorm.x;
+      normals[vPtr + 1] = outNorm.y;
+      normals[vPtr + 2] = outNorm.z;
+      vPtr += 3;
+
+      uvs[uvPtr] = u;
+      uvs[uvPtr + 1] = v;
+      uvPtr += 2;
+    }
+  }
+
+  for (let iv = 0; iv < segV; iv++) {
+    for (let iu = 0; iu < segU; iu++) {
+      const a = iv * rowVerts + iu;
+      const b = a + 1;
+      const c = a + rowVerts;
+      const d = c + 1;
+      indices.push(a, b, c);
+      indices.push(b, d, c);
+    }
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geometry.setIndex(indices);
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+
+  const uniforms: Record<string, THREE.IUniform<unknown>> = THREE.UniformsUtils.merge([
+    THREE.UniformsLib.fog,
+    {
+      uTime: { value: 0 },
+      uFlowSpeed: { value: flowSpeed },
+      uWaterColor: { value: waterColor },
+      uFoamColor: { value: foamColor },
+      uOpacity: { value: opacity },
+      uSunDir: { value: sunDir },
+      uSunColor: { value: sunColor },
+    },
+  ]);
+  if (opts.fogUniforms) {
+    for (const [k, u] of Object.entries(opts.fogUniforms)) {
+      uniforms[k] = u;
+    }
+  }
+
+  const material = new THREE.ShaderMaterial({
+    name: `${opts.name ?? 'stageblock_waterfall'}_material`,
+    uniforms,
+    fog: true,
+    toneMapped: false,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    vertexShader: /* glsl */ `
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+      varying vec2 vUv;
+
+      #include <common>
+      #include <fog_pars_vertex>
+      #include <logdepthbuf_pars_vertex>
+
+      void main() {
+        vUv = uv;
+        vec4 worldPos = modelMatrix * vec4( position, 1.0 );
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize( mat3( modelMatrix ) * normal );
+
+        vec4 mvPosition = viewMatrix * worldPos;
+        gl_Position = projectionMatrix * mvPosition;
+
+        #include <logdepthbuf_vertex>
+        #include <fog_vertex>
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uFlowSpeed;
+      uniform vec3 uWaterColor;
+      uniform vec3 uFoamColor;
+      uniform float uOpacity;
+      uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
+
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+      varying vec2 vUv;
+
+      #include <common>
+      #include <fog_pars_fragment>
+      #include <logdepthbuf_pars_fragment>
+      ${fogParsFrag}
+
+      ${SHARED_WATER_HELPERS}
+
+      void main() {
+        #include <logdepthbuf_fragment>
+
+        float t = uTime * uFlowSpeed;
+        float accelV = vUv.y * ( 0.75 + 0.5 * vUv.y );
+        vec2 streakUv1 = vec2( vUv.x * 10.0, accelV * 3.5 - t );
+        vec2 streakUv2 = vec2( vUv.x * 18.0 + 3.1, accelV * 5.2 - t * 1.35 );
+
+        float s1 = scWaterFbm2( streakUv1 );
+        float s2 = scWaterFbm2( streakUv2 );
+        float streaks = clamp( s1 * 0.62 + s2 * 0.48, 0.0, 1.0 );
+
+        float lipFoam = ( 1.0 - smoothstep( 0.0, 0.16, vUv.y ) ) * 0.75;
+        float baseMist = smoothstep( 0.72, 1.0, vUv.y ) * 0.85;
+        float foamMask = clamp( max( smoothstep( 0.46, 0.78, streaks ), max( lipFoam, baseMist * ( 0.4 + 0.6 * streaks ) ) ), 0.0, 1.0 );
+
+        vec3 N = normalize( vWorldNormal );
+        vec3 V = normalize( cameraPosition - vWorldPos );
+        vec3 L = normalize( uSunDir );
+        float ndotl = clamp( dot( N, L ) * 0.5 + 0.5, 0.25, 1.0 );
+        float fresnel = pow( clamp( 1.0 - abs( dot( N, V ) ), 0.0, 1.0 ), 3.0 );
+
+        vec3 litWater = uWaterColor * ( 0.65 + 0.55 * ndotl ) + uSunColor * fresnel * 0.28;
+        vec3 litFoam = uFoamColor * ( 0.78 + 0.32 * ndotl );
+        vec3 col = mix( litWater, litFoam, foamMask );
+
+        float sideFeather = smoothstep( 0.0, 0.14, vUv.x ) * smoothstep( 1.0, 0.86, vUv.x );
+        float bottomFeather = 1.0 - smoothstep( 0.92, 1.0, vUv.y ) * 0.35;
+        float alpha = clamp( uOpacity * sideFeather * bottomFeather * ( 0.62 + 0.38 * foamMask ), 0.0, 1.0 );
+
+        gl_FragColor = vec4( max( col, vec3( 0.0 ) ), alpha );
+
+        ${fogFragReplacement}
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.name = opts.name ?? 'stageblock_waterfall';
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.userData.stageblock = {
+    role: 'water',
+    allowFloat: true,
+    allowOverlap: true,
+    excludeFromGtao: true,
+  };
+
+  let plungePoolMesh: THREE.Mesh | null = null;
+  let plungePoolGeo: THREE.BufferGeometry | null = null;
+  let plungePoolMat: THREE.ShaderMaterial | null = null;
+
+  const plungeOpt = opts.plungePool ?? true;
+  if (plungeOpt !== false) {
+    const poolRadius =
+      typeof plungeOpt === 'object' && plungeOpt.radius !== undefined
+        ? Math.max(0.4, plungeOpt.radius)
+        : Math.max(1.8, widthBottom * 0.85);
+    const foamIntensity =
+      typeof plungeOpt === 'object' && plungeOpt.foamIntensity !== undefined
+        ? THREE.MathUtils.clamp(plungeOpt.foamIntensity, 0, 2)
+        : 1.0;
+
+    plungePoolGeo = createSubdividedDiscGeometry(poolRadius, 18, 48);
+    const poolUniforms: Record<string, THREE.IUniform<unknown>> = THREE.UniformsUtils.merge([
+      THREE.UniformsLib.fog,
+      {
+        uTime: { value: 0 },
+        uFlowSpeed: { value: flowSpeed },
+        uWaterColor: { value: waterColor },
+        uFoamColor: { value: foamColor },
+        uFoamIntensity: { value: foamIntensity },
+        uOpacity: { value: opacity },
+      },
+    ]);
+    if (opts.fogUniforms) {
+      for (const [k, u] of Object.entries(opts.fogUniforms)) {
+        poolUniforms[k] = u;
+      }
+    }
+
+    plungePoolMat = new THREE.ShaderMaterial({
+      name: `${opts.name ?? 'stageblock_waterfall'}_plunge_pool_material`,
+      uniforms: poolUniforms,
+      fog: true,
+      toneMapped: false,
+      transparent: true,
+      depthWrite: false,
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldPos;
+        varying vec2 vUv;
+
+        #include <common>
+        #include <fog_pars_vertex>
+        #include <logdepthbuf_pars_vertex>
+
+        void main() {
+          vUv = uv;
+          vec4 worldPos = modelMatrix * vec4( position, 1.0 );
+          vWorldPos = worldPos.xyz;
+          vec4 mvPosition = viewMatrix * worldPos;
+          gl_Position = projectionMatrix * mvPosition;
+
+          #include <logdepthbuf_vertex>
+          #include <fog_vertex>
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uFlowSpeed;
+        uniform vec3 uWaterColor;
+        uniform vec3 uFoamColor;
+        uniform float uFoamIntensity;
+        uniform float uOpacity;
+
+        varying vec3 vWorldPos;
+        varying vec2 vUv;
+
+        #include <common>
+        #include <fog_pars_fragment>
+        #include <logdepthbuf_pars_fragment>
+        ${fogParsFrag}
+
+        ${SHARED_WATER_HELPERS}
+
+        void main() {
+          #include <logdepthbuf_fragment>
+
+          vec2 centered = ( vUv - 0.5 ) * 2.0;
+          float r = length( centered );
+          float radialFade = 1.0 - smoothstep( 0.55, 1.0, r );
+          if ( radialFade < 0.005 ) discard;
+
+          float t = uTime * uFlowSpeed * 0.65;
+          float ring = 0.5 + 0.5 * sin( r * 18.0 - t * 3.5 );
+          float churn = scLacyFoam( centered * 3.2, t );
+          float centerBoil = 1.0 - smoothstep( 0.05, 0.58, r );
+          float foamMask = clamp( ( centerBoil * 0.72 + ring * 0.35 * radialFade ) * ( 0.45 + 0.55 * churn ) * uFoamIntensity, 0.0, 1.0 );
+
+          vec3 col = mix( uWaterColor, uFoamColor, foamMask );
+          float alpha = clamp( radialFade * uOpacity * ( 0.45 + 0.55 * foamMask ), 0.0, 1.0 );
+
+          gl_FragColor = vec4( max( col, vec3( 0.0 ) ), alpha );
+
+          ${fogFragReplacement}
+        }
+      `,
+    });
+
+    plungePoolMesh = new THREE.Mesh(plungePoolGeo, plungePoolMat);
+    plungePoolMesh.name = `${opts.name ?? 'stageblock_waterfall'}_plunge_pool`;
+    plungePoolMesh.rotation.x = -Math.PI / 2;
+    plungePoolMesh.position.set(bottomPos.x, bottomPos.y + 0.04, bottomPos.z);
+    plungePoolMesh.castShadow = false;
+    plungePoolMesh.receiveShadow = false;
+    plungePoolMesh.userData.stageblock = {
+      role: 'water',
+      allowFloat: true,
+      allowOverlap: true,
+      excludeFromGtao: true,
+    };
+    mesh.add(plungePoolMesh);
+  }
+
+  let simTime = 0;
+
+  return {
+    mesh,
+    plungePoolMesh,
+    update(dt: number, elapsed: number) {
+      simTime = elapsed > 0 ? elapsed : simTime + dt;
+      material.uniforms.uTime.value = simTime;
+      if (plungePoolMat) {
+        plungePoolMat.uniforms.uTime.value = simTime;
+      }
+    },
+    dispose() {
+      geometry.dispose();
+      material.dispose();
+      if (plungePoolGeo) plungePoolGeo.dispose();
+      if (plungePoolMat) plungePoolMat.dispose();
+    },
+  };
+}
+
 export function createWater(opts: WaterOptions = {}): WaterHandle {
   const mode: WaterMode = opts.mode ?? 'reflective-pool';
+  if (mode === 'spline-river') {
+    if (!opts.splineRiver) {
+      throw new Error('[stageblock/water] createWater with mode "spline-river" requires opts.splineRiver.');
+    }
+    return createSplineRiver(opts.splineRiver);
+  }
+  if (mode === 'waterfall') {
+    if (!opts.waterfall) {
+      throw new Error('[stageblock/water] createWater with mode "waterfall" requires opts.waterfall.');
+    }
+    return createWaterfall(opts.waterfall);
+  }
   const defaultSize: [number, number] = mode === 'reflective-pool' ? [20, 20] : [220, 220];
   const sizeSpec = opts.size ?? defaultSize;
 

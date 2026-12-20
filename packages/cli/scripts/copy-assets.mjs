@@ -67,6 +67,66 @@ async function copyLicense() {
   console.log('[stageblock/prepack] Copied LICENSE -> packages/cli/LICENSE');
 }
 
+async function copyBasisTranscoder() {
+  const searchDirs = [
+    path.join(CLI_PKG_ROOT, 'node_modules', 'three', 'examples', 'jsm', 'libs', 'basis'),
+    path.join(MONOREPO_ROOT, 'node_modules', 'three', 'examples', 'jsm', 'libs', 'basis'),
+    path.join(
+      MONOREPO_ROOT,
+      'packages',
+      'layout',
+      'node_modules',
+      'three',
+      'examples',
+      'jsm',
+      'libs',
+      'basis',
+    ),
+    path.join(
+      MONOREPO_ROOT,
+      'starter',
+      'node_modules',
+      'three',
+      'examples',
+      'jsm',
+      'libs',
+      'basis',
+    ),
+  ];
+  const destDir = path.join(CLI_PKG_ROOT, 'vendor', 'basis');
+  const requiredFiles = ['basis_transcoder.js', 'basis_transcoder.wasm'];
+
+  let srcDir = null;
+  for (const candidate of searchDirs) {
+    const hasAll = (
+      await Promise.all(requiredFiles.map((f) => exists(path.join(candidate, f))))
+    ).every(Boolean);
+    if (hasAll) {
+      srcDir = candidate;
+      break;
+    }
+  }
+
+  if (!srcDir) {
+    const hasExisting = (
+      await Promise.all(requiredFiles.map((f) => exists(path.join(destDir, f))))
+    ).every(Boolean);
+    if (hasExisting) {
+      return;
+    }
+    console.warn(
+      '[stageblock/prepack] Warning: Three.js Basis transcoder files (basis_transcoder.js, basis_transcoder.wasm) not found; skipping vendor/basis/ copy.',
+    );
+    return;
+  }
+
+  await fs.mkdir(destDir, { recursive: true });
+  for (const file of requiredFiles) {
+    await fs.copyFile(path.join(srcDir, file), path.join(destDir, file));
+  }
+  console.log('[stageblock/prepack] Copied Basis transcoder -> vendor/basis/');
+}
+
 async function ensureCliExecutable() {
   const binPath = path.join(CLI_PKG_ROOT, 'dist', 'index.js');
   if (!(await exists(binPath))) {
@@ -83,6 +143,7 @@ async function main() {
   await copyBlocks();
   await copySkill();
   await copyLicense();
+  await copyBasisTranscoder();
   await ensureCliExecutable();
 }
 

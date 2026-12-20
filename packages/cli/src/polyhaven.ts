@@ -2,23 +2,42 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
-import { ingestAsset } from './ingest.js';
+import { ingestAsset, sanitizeId } from './ingest.js';
+import {
+  MAX_KTX2_DIMENSION,
+  QUALITY_PROFILE_CONFIG,
+  convertToKtx2File,
+  maybeEnsureBasisTranscoderForOutDir,
+  packArmToKtx2File,
+} from './ktx2.js';
 import { CLI_VERSION } from './version.js';
 import type {
+  AssetFetcherAdapter,
+  FetcherCandidate,
+  FetcherSearchOptions,
+  FetcherSearchResult,
+} from './fetchers/types.js';
+import type {
+  AssetKtx2Info,
   AssetManifest,
+  AssetTextureFormat,
   AssetType,
   FetchAlternative,
   FetchResult,
   FetchTooLargeResult,
+  Ktx2Codec,
   MoodPreset,
+  QualityProfile,
   ScoredCandidate,
 } from './types.js';
 
+export { sanitizeId };
+
 const POLYHAVEN_API = 'https://api.polyhaven.com';
-const USER_AGENT = `Stageblock-CLI/${CLI_VERSION}`;
+export const USER_AGENT = `Stageblock-CLI/${CLI_VERSION}`;
 const CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_MAX_DOWNLOAD_MB = 40;
-const DEFAULT_TIMEOUT_MS = 30000;
+export const DEFAULT_MAX_DOWNLOAD_MB = 40;
+export const DEFAULT_TIMEOUT_MS = 30000;
 
 export interface FetchOptions {
   query: string;
@@ -34,6 +53,11 @@ export interface FetchOptions {
   largestMesh?: boolean;
   unlockBorder?: boolean;
   cacheDir?: string;
+  fetchImpl?: typeof fetch;
+  profile?: QualityProfile;
+  format?: AssetTextureFormat;
+  ktx2?: boolean;
+  codec?: Ktx2Codec;
 }
 
 export interface PolyHavenCatalogEntry {
@@ -594,7 +618,11 @@ export function rankCatalog(
   return { matched: true, best: topCandidates[0], topCandidates, allScored };
 }
 
-async function resolveCacheDir(override?: string): Promise<string> {
+export async function ensureDir(dirPath: string): Promise<void> {
+  await fs.mkdir(dirPath, { recursive: true });
+}
+
+export async function resolveCacheDir(override?: string): Promise<string> {
   if (override) {
     await fs.mkdir(override, { recursive: true });
     return override;
@@ -621,45 +649,162 @@ async function readCachedJson<T>(filePath: string, ttlMs: number): Promise<T | n
   }
 }
 
-async function fetchJson<T>(url: string, timeoutMs: number): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+export class HttpStatusError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly url: string,
+    message: string,
+    public readonly responseBody?: string,
+  ) {
+    super(message);
+    this.name = 'HttpStatusError';
+  }
+}
+
+export class DownloadTooLargeError extends Error {
+  constructor(
+    public readonly actualBytes: number,
+    public readonly maxBytes: number,
+    public readonly url: string,
+  ) {
+    super(
+      `Download size (${(actualBytes / (1024 * 1024)).toFixed(2)} MB) exceeds cap (${(maxBytes / (1024 * 1024)).toFixed(2)} MB) for ${url}`,
+    );
+    this.name = 'DownloadTooLargeError';
+  }
+}
+
+export interface HttpRequestOptions {
+  fetchImpl?: typeof fetch;
+  headers?: Record<string, string>;
+  sourceLabel?: string;
+}
+
+export async function fetchJson<T>(
+  url: string,
+  timeoutMs: number,
+  options?: HttpRequestOptions,
+): Promise<T> {
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const headers: Record<string, string> = {
+    'User-Agent': USER_AGENT,
+    Accept: 'application/json',
+    ...options?.headers,
+  };
+  const res = await fetchFn(url, {
+    headers,
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
-    throw new Error(`Poly Haven API error (${res.status}) for ${url}`);
+    let body: string | undefined;
+    try {
+      body = await res.text();
+    } catch {
+      // ignore body read errors
+    }
+    const label = options?.sourceLabel ?? 'Poly Haven';
+    throw new HttpStatusError(
+      res.status,
+      url,
+      `${label} API error (${res.status}) for ${url}`,
+      body,
+    );
   }
   return (await res.json()) as T;
 }
 
-async function downloadToCache(
-  url: string,
-  cacheFilePath: string,
-  timeoutMs: number,
-): Promise<string> {
-  try {
-    const stat = await fs.stat(cacheFilePath);
-    if (stat.size > 0) return cacheFilePath;
-  } catch {
-    // cache miss
-  }
+export interface DownloadOptions {
+  fetchImpl?: typeof fetch;
+  headers?: Record<string, string>;
+  maxBytes?: number;
+}
 
-  await fs.mkdir(path.dirname(cacheFilePath), { recursive: true });
-  const res = await fetch(url, {
-    headers: { 'User-Agent': USER_AGENT },
+export async function downloadBuffer(
+  url: string,
+  timeoutMs: number,
+  options?: DownloadOptions,
+): Promise<Buffer> {
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const headers: Record<string, string> = {
+    'User-Agent': USER_AGENT,
+    ...options?.headers,
+  };
+  const res = await fetchFn(url, {
+    headers,
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
-    throw new Error(`Failed to download ${url} (${res.status})`);
+    let body: string | undefined;
+    try {
+      body = await res.text();
+    } catch {
+      // ignore
+    }
+    throw new HttpStatusError(
+      res.status,
+      url,
+      `Failed to download ${url} (${res.status})`,
+      body,
+    );
   }
+
+  const maxBytes = options?.maxBytes;
+  if (maxBytes !== undefined && maxBytes > 0) {
+    const contentLenHeader = res.headers.get('content-length');
+    if (contentLenHeader !== null) {
+      const contentLen = Number(contentLenHeader);
+      if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+        throw new DownloadTooLargeError(contentLen, maxBytes, url);
+      }
+    }
+  }
+
   const arrBuf = await res.arrayBuffer();
-  const tmpPath = `${cacheFilePath}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmpPath, Buffer.from(arrBuf));
-  await fs.rename(tmpPath, cacheFilePath);
+  const buf = Buffer.from(arrBuf);
+  if (maxBytes !== undefined && maxBytes > 0 && buf.length > maxBytes) {
+    throw new DownloadTooLargeError(buf.length, maxBytes, url);
+  }
+  return buf;
+}
+
+export async function downloadToFile(
+  url: string,
+  destPath: string,
+  timeoutMs: number,
+  options?: DownloadOptions,
+): Promise<number> {
+  await fs.mkdir(path.dirname(destPath), { recursive: true });
+  const buf = await downloadBuffer(url, timeoutMs, options);
+  const tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}`;
+  await fs.writeFile(tmpPath, buf);
+  await fs.rename(tmpPath, destPath);
+  return buf.length;
+}
+
+export async function downloadToCache(
+  url: string,
+  cacheFilePath: string,
+  timeoutMs: number,
+  options?: DownloadOptions,
+): Promise<string> {
+  try {
+    const stat = await fs.stat(cacheFilePath);
+    if (stat.size > 0) {
+      if (options?.maxBytes !== undefined && options.maxBytes > 0 && stat.size > options.maxBytes) {
+        throw new DownloadTooLargeError(stat.size, options.maxBytes, url);
+      }
+      return cacheFilePath;
+    }
+  } catch (err) {
+    if (err instanceof DownloadTooLargeError) throw err;
+    // cache miss
+  }
+
+  await downloadToFile(url, cacheFilePath, timeoutMs, options);
   return cacheFilePath;
 }
 
-function logProgress(msg: string): void {
+export function logProgress(msg: string): void {
   process.stderr.write(`[stageblock] ${msg}\n`);
 }
 
@@ -730,6 +875,7 @@ function makeTooLargeResult(
   logProgress(`aborted "${id}": ${totalMB} MB > ${maxDownloadMb} MB cap`);
   return {
     status: 'TOO_LARGE',
+    source: 'polyhaven',
     query: options.query,
     type: options.type,
     id,
@@ -755,6 +901,7 @@ async function getCatalog(
   type: AssetType,
   cacheDir: string,
   timeoutMs: number,
+  fetchImpl?: typeof fetch,
 ): Promise<PolyHavenCatalog> {
   const t = apiTypeParam(type);
   const cacheFile = path.join(cacheDir, `catalog-${t}.json`);
@@ -762,7 +909,9 @@ async function getCatalog(
   if (cached) return cached;
 
   logProgress(`fetching Poly Haven ${t} catalog...`);
-  const data = await fetchJson<PolyHavenCatalog>(`${POLYHAVEN_API}/assets?t=${t}`, timeoutMs);
+  const data = await fetchJson<PolyHavenCatalog>(`${POLYHAVEN_API}/assets?t=${t}`, timeoutMs, {
+    fetchImpl,
+  });
   await fs.writeFile(cacheFile, JSON.stringify(data), 'utf8');
   return data;
 }
@@ -771,6 +920,7 @@ async function getAssetFiles(
   id: string,
   cacheDir: string,
   timeoutMs: number,
+  fetchImpl?: typeof fetch,
 ): Promise<PolyHavenFilesResponse> {
   const cacheFile = path.join(cacheDir, `files-${id}.json`);
   const cached = await readCachedJson<PolyHavenFilesResponse>(cacheFile, CATALOG_TTL_MS);
@@ -779,6 +929,7 @@ async function getAssetFiles(
   const data = await fetchJson<PolyHavenFilesResponse>(
     `${POLYHAVEN_API}/files/${id}`,
     timeoutMs,
+    { fetchImpl },
   );
   await fs.writeFile(cacheFile, JSON.stringify(data), 'utf8');
   return data;
@@ -826,18 +977,18 @@ function findMapByKeys(
   return null;
 }
 
-function resToMaxPx(res: string): number {
+export function resToMaxPx(res: string): number {
   if (res === '2k') return 2048;
   if (res === '4k') return 4096;
   return 1024;
 }
 
-async function convertToWebp(
-  inputPath: string,
+export async function convertToWebp(
+  input: string | Buffer,
   outputPath: string,
   maxPx: number,
 ): Promise<number> {
-  await sharp(inputPath)
+  await sharp(input)
     .resize(maxPx, maxPx, { fit: 'inside', withoutEnlargement: true })
     .webp({ quality: 82, lossless: false })
     .toFile(outputPath);
@@ -845,17 +996,17 @@ async function convertToWebp(
   return stat.size;
 }
 
-async function packArmToWebp(
-  aoPath: string | null,
-  roughPath: string | null,
-  metalPath: string | null,
+export async function packArmToWebp(
+  aoInput: string | Buffer | null,
+  roughInput: string | Buffer | null,
+  metalInput: string | Buffer | null,
   outputPath: string,
   maxPx: number,
 ): Promise<number> {
-  const refPath = roughPath ?? aoPath ?? metalPath;
-  if (!refPath) throw new Error('No ARM fallback source textures available');
+  const refInput = roughInput ?? aoInput ?? metalInput;
+  if (!refInput) throw new Error('No ARM fallback source textures available');
 
-  const meta = await sharp(refPath).metadata();
+  const meta = await sharp(refInput).metadata();
   const srcW = meta.width ?? maxPx;
   const srcH = meta.height ?? maxPx;
   const scale = Math.min(1, maxPx / Math.max(srcW, srcH));
@@ -864,13 +1015,13 @@ async function packArmToWebp(
   const pixelCount = width * height;
 
   const extractGray = async (
-    filePath: string | null,
+    input: string | Buffer | null,
     defaultVal: number,
   ): Promise<Uint8Array> => {
-    if (!filePath) {
+    if (!input) {
       return new Uint8Array(pixelCount).fill(defaultVal);
     }
-    const buf = await sharp(filePath)
+    const buf = await sharp(input)
       .resize(width, height, { fit: 'fill' })
       .grayscale()
       .raw()
@@ -879,9 +1030,9 @@ async function packArmToWebp(
   };
 
   const [ao, rough, metal] = await Promise.all([
-    extractGray(aoPath, 255),
-    extractGray(roughPath, 200),
-    extractGray(metalPath, 0),
+    extractGray(aoInput, 255),
+    extractGray(roughInput, 200),
+    extractGray(metalInput, 0),
   ]);
 
   const rgb = Buffer.allocUnsafe(pixelCount * 3);
@@ -899,6 +1050,43 @@ async function packArmToWebp(
   return stat.size;
 }
 
+export async function searchPolyhaven(
+  options: FetcherSearchOptions,
+): Promise<FetcherSearchResult> {
+  const cacheDir = await resolveCacheDir(options.cacheDir);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 10)));
+
+  const catalog = await getCatalog(options.type, cacheDir, timeoutMs, options.fetchImpl);
+  const ranking = rankCatalog(catalog, options.query, options.type);
+
+  const pool =
+    ranking.allScored && ranking.allScored.length > 0
+      ? ranking.allScored
+      : ranking.matched && ranking.best
+        ? [ranking.best]
+        : [];
+
+  const candidates: FetcherCandidate[] = pool.slice(0, limit).map((c) => ({
+    id: c.id,
+    name: c.name,
+    source: 'polyhaven',
+    type: options.type,
+    license: 'CC0',
+    score: c.score,
+    categories: c.categories,
+    tags: c.tags,
+  }));
+
+  return {
+    status: 'OK',
+    source: 'polyhaven',
+    query: options.query,
+    type: options.type,
+    candidates,
+  };
+}
+
 export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
   const res = options.res ?? '1k';
   const outDir = path.resolve(options.outDir);
@@ -906,13 +1094,15 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
   const maxDownloadMb = options.maxDownloadMb ?? DEFAULT_MAX_DOWNLOAD_MB;
   const maxDownloadBytes = maxDownloadMb * 1024 * 1024;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const fetchImpl = options.fetchImpl;
 
-  const catalog = await getCatalog(options.type, cacheDir, timeoutMs);
+  const catalog = await getCatalog(options.type, cacheDir, timeoutMs, fetchImpl);
   const ranking = rankCatalog(catalog, options.query, options.type);
 
   if (!ranking.matched || !ranking.best) {
     return {
       status: 'NO_MATCH',
+      source: 'polyhaven',
       query: options.query,
       type: options.type,
       topCandidates: ranking.topCandidates,
@@ -920,7 +1110,7 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
   }
 
   const id = ranking.best.id;
-  const files = await getAssetFiles(id, cacheDir, timeoutMs);
+  const files = await getAssetFiles(id, cacheDir, timeoutMs, fetchImpl);
 
   if (options.type === 'hdri') {
     const pickedRes = pickResolution(files.hdri, res);
@@ -944,6 +1134,7 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
       ref.url,
       path.join(cacheDir, 'downloads', id, `${id}_${pickedRes.res}.${fmt}`),
       timeoutMs,
+      { fetchImpl },
     );
 
     await fs.mkdir(outDir, { recursive: true });
@@ -970,6 +1161,7 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
 
     return {
       status: 'OK',
+      source: 'polyhaven',
       query: options.query,
       matchedId: id,
       manifestPath,
@@ -980,7 +1172,14 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
   }
 
   if (options.type === 'texture') {
-    const maxPx = resToMaxPx(res);
+    const textureFormat: AssetTextureFormat =
+      options.ktx2 || options.format === 'ktx2' ? 'ktx2' : 'webp';
+    const profileCfg = options.profile ? QUALITY_PROFILE_CONFIG[options.profile] : undefined;
+    const baseMaxPx = resToMaxPx(res);
+    const maxPx =
+      textureFormat === 'ktx2'
+        ? Math.min(baseMaxPx, profileCfg?.maxKtx2Tex ?? MAX_KTX2_DIMENSION)
+        : Math.min(baseMaxPx, profileCfg?.maxTex ?? 4096);
 
     const diffMap = findMapByKeys(files, ['Diffuse', 'diff', 'col', 'albedo'], res);
     const norMap = findMapByKeys(files, ['nor_gl', 'Nor_GL', 'Normal'], res);
@@ -1014,94 +1213,216 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
     await fs.mkdir(texOutDir, { recursive: true });
 
     const actualRes = diffMap?.res ?? norMap?.res ?? armMap?.res ?? res;
-    let totalBytes = 0;
     let rawBytes = 0;
-    let textureCount = 0;
-    const manifestFiles: AssetManifest['files'] = {};
 
-    if (diffMap) {
-      const cached = await downloadToCache(
-        diffMap.ref.url,
-        path.join(cacheDir, 'downloads', id, `${id}_diff_${diffMap.res}.${diffMap.ext}`),
-        timeoutMs,
-      );
-      rawBytes += diffMap.ref.size ?? 0;
-      const filename = `${id}_diff.webp`;
-      totalBytes += await convertToWebp(cached, path.join(texOutDir, filename), maxPx);
-      manifestFiles.diffuse = filename;
-      textureCount++;
-    }
+    const cachedDiff = diffMap
+      ? await downloadToCache(
+          diffMap.ref.url,
+          path.join(cacheDir, 'downloads', id, `${id}_diff_${diffMap.res}.${diffMap.ext}`),
+          timeoutMs,
+          { fetchImpl },
+        )
+      : null;
+    if (diffMap) rawBytes += diffMap.ref.size ?? 0;
 
-    if (norMap) {
-      const cached = await downloadToCache(
-        norMap.ref.url,
-        path.join(cacheDir, 'downloads', id, `${id}_nor_gl_${norMap.res}.${norMap.ext}`),
-        timeoutMs,
-      );
-      rawBytes += norMap.ref.size ?? 0;
-      const filename = `${id}_nor_gl.webp`;
-      totalBytes += await convertToWebp(cached, path.join(texOutDir, filename), maxPx);
-      manifestFiles.normal = filename;
-      textureCount++;
-    }
+    const cachedNor = norMap
+      ? await downloadToCache(
+          norMap.ref.url,
+          path.join(cacheDir, 'downloads', id, `${id}_nor_gl_${norMap.res}.${norMap.ext}`),
+          timeoutMs,
+          { fetchImpl },
+        )
+      : null;
+    if (norMap) rawBytes += norMap.ref.size ?? 0;
+
+    let cachedArm: string | null = null;
+    let cachedAo: string | null = null;
+    let cachedRough: string | null = null;
+    let cachedMetal: string | null = null;
 
     if (armMap) {
-      const cached = await downloadToCache(
+      cachedArm = await downloadToCache(
         armMap.ref.url,
         path.join(cacheDir, 'downloads', id, `${id}_arm_${armMap.res}.${armMap.ext}`),
         timeoutMs,
+        { fetchImpl },
       );
       rawBytes += armMap.ref.size ?? 0;
-      const filename = `${id}_arm.webp`;
-      totalBytes += await convertToWebp(cached, path.join(texOutDir, filename), maxPx);
-      manifestFiles.arm = filename;
-      textureCount++;
     } else if (aoMap || roughMap || metalMap) {
-      const aoPath = aoMap
+      cachedAo = aoMap
         ? await downloadToCache(
             aoMap.ref.url,
             path.join(cacheDir, 'downloads', id, `${id}_ao_${aoMap.res}.${aoMap.ext}`),
             timeoutMs,
+            { fetchImpl },
           )
         : null;
-      const roughPath = roughMap
+      cachedRough = roughMap
         ? await downloadToCache(
             roughMap.ref.url,
-            path.join(
-              cacheDir,
-              'downloads',
-              id,
-              `${id}_rough_${roughMap.res}.${roughMap.ext}`,
-            ),
+            path.join(cacheDir, 'downloads', id, `${id}_rough_${roughMap.res}.${roughMap.ext}`),
             timeoutMs,
+            { fetchImpl },
           )
         : null;
-      const metalPath = metalMap
+      cachedMetal = metalMap
         ? await downloadToCache(
             metalMap.ref.url,
-            path.join(
-              cacheDir,
-              'downloads',
-              id,
-              `${id}_metal_${metalMap.res}.${metalMap.ext}`,
-            ),
+            path.join(cacheDir, 'downloads', id, `${id}_metal_${metalMap.res}.${metalMap.ext}`),
             timeoutMs,
+            { fetchImpl },
           )
         : null;
       rawBytes +=
         (aoMap?.ref.size ?? 0) +
         (roughMap?.ref.size ?? 0) +
         (metalMap?.ref.size ?? 0);
-      const filename = `${id}_arm.webp`;
-      totalBytes += await packArmToWebp(
-        aoPath,
-        roughPath,
-        metalPath,
-        path.join(texOutDir, filename),
-        maxPx,
-      );
-      manifestFiles.arm = filename;
-      textureCount++;
+    }
+
+    let totalBytes = 0;
+    let textureCount = 0;
+    const manifestFiles: AssetManifest['files'] = {};
+    const warnings: string[] = [];
+    let ktx2Meta: AssetKtx2Info | undefined;
+
+    if (textureFormat === 'ktx2') {
+      const requestedCodec: Ktx2Codec = options.codec ?? profileCfg?.ktx2Codec ?? 'uastc';
+      const ktxTiers: Array<{ px: number; codec: Ktx2Codec; q: number; rdo: number }> = [
+        {
+          px: maxPx,
+          codec: requestedCodec,
+          q: profileCfg?.ktx2Quality ?? 128,
+          rdo: profileCfg?.rdoQualityLevel ?? 1.0,
+        },
+      ];
+      if (profileCfg) {
+        if (requestedCodec === 'uastc') {
+          ktxTiers.push({
+            px: maxPx,
+            codec: 'uastc',
+            q: profileCfg.ktx2Quality,
+            rdo: Math.max(2.5, profileCfg.rdoQualityLevel * 2.0),
+          });
+        }
+        ktxTiers.push({
+          px: Math.min(maxPx, 1024),
+          codec: 'etc1s',
+          q: 128,
+          rdo: profileCfg.rdoQualityLevel,
+        });
+        ktxTiers.push({
+          px: Math.min(maxPx, 512),
+          codec: 'etc1s',
+          q: 80,
+          rdo: profileCfg.rdoQualityLevel,
+        });
+      }
+
+      for (let tIdx = 0; tIdx < ktxTiers.length; tIdx++) {
+        const tier = ktxTiers[tIdx];
+        totalBytes = 0;
+        textureCount = 0;
+        const ktxOpts = {
+          codec: tier.codec,
+          qualityLevel: tier.q,
+          rdoQualityLevel: tier.rdo,
+          mipmaps: true,
+          isYFlip: true,
+        };
+        if (cachedDiff) {
+          const filename = `${id}_diff.ktx2`;
+          totalBytes += await convertToKtx2File(cachedDiff, path.join(texOutDir, filename), tier.px, {
+            ...ktxOpts,
+            isSrgb: true,
+            isNormalMap: false,
+          });
+          manifestFiles.diffuse = filename;
+          textureCount++;
+        }
+        if (cachedNor) {
+          const filename = `${id}_nor_gl.ktx2`;
+          totalBytes += await convertToKtx2File(cachedNor, path.join(texOutDir, filename), tier.px, {
+            ...ktxOpts,
+            isSrgb: false,
+            isNormalMap: true,
+          });
+          manifestFiles.normal = filename;
+          textureCount++;
+        }
+        if (cachedArm) {
+          const filename = `${id}_arm.ktx2`;
+          totalBytes += await convertToKtx2File(cachedArm, path.join(texOutDir, filename), tier.px, {
+            ...ktxOpts,
+            isSrgb: false,
+            isNormalMap: false,
+          });
+          manifestFiles.arm = filename;
+          textureCount++;
+        } else if (cachedAo || cachedRough || cachedMetal) {
+          const filename = `${id}_arm.ktx2`;
+          totalBytes += await packArmToKtx2File(
+            cachedAo,
+            cachedRough,
+            cachedMetal,
+            path.join(texOutDir, filename),
+            tier.px,
+            ktxOpts,
+          );
+          manifestFiles.arm = filename;
+          textureCount++;
+        }
+        ktx2Meta = {
+          codec: tier.codec,
+          supercompression: tier.codec === 'uastc' ? 'zstd' : 'basislz',
+          mipmaps: true,
+        };
+        if (!profileCfg || totalBytes <= profileCfg.budgetBytes || tIdx === ktxTiers.length - 1) {
+          break;
+        }
+      }
+      if (profileCfg && totalBytes > profileCfg.budgetBytes) {
+        warnings.push(
+          `Fetched KTX2 texture set (${(totalBytes / (1024 * 1024)).toFixed(2)} MB) exceeded ${profileCfg.profile} profile budget (${profileCfg.budgetMB} MB).`,
+        );
+      }
+      await maybeEnsureBasisTranscoderForOutDir(texOutDir);
+    } else {
+      if (cachedDiff) {
+        const filename = `${id}_diff.webp`;
+        totalBytes += await convertToWebp(cachedDiff, path.join(texOutDir, filename), maxPx);
+        manifestFiles.diffuse = filename;
+        textureCount++;
+      }
+
+      if (cachedNor) {
+        const filename = `${id}_nor_gl.webp`;
+        totalBytes += await convertToWebp(cachedNor, path.join(texOutDir, filename), maxPx);
+        manifestFiles.normal = filename;
+        textureCount++;
+      }
+
+      if (cachedArm) {
+        const filename = `${id}_arm.webp`;
+        totalBytes += await convertToWebp(cachedArm, path.join(texOutDir, filename), maxPx);
+        manifestFiles.arm = filename;
+        textureCount++;
+      } else if (cachedAo || cachedRough || cachedMetal) {
+        const filename = `${id}_arm.webp`;
+        totalBytes += await packArmToWebp(
+          cachedAo,
+          cachedRough,
+          cachedMetal,
+          path.join(texOutDir, filename),
+          maxPx,
+        );
+        manifestFiles.arm = filename;
+        textureCount++;
+      }
+      if (profileCfg && totalBytes > profileCfg.budgetBytes) {
+        warnings.push(
+          `Fetched texture set (${(totalBytes / (1024 * 1024)).toFixed(2)} MB) exceeded ${profileCfg.profile} profile budget (${profileCfg.budgetMB} MB).`,
+        );
+      }
     }
 
     const manifest: AssetManifest = {
@@ -1109,24 +1430,30 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
       source: 'polyhaven',
       type: 'texture',
       license: 'CC0',
+      ...(options.profile ? { profile: options.profile } : {}),
+      ...(textureFormat === 'ktx2' ? { textureFormat: 'ktx2' as const } : {}),
+      ...(textureFormat === 'ktx2' && ktx2Meta ? { ktx2: ktx2Meta } : {}),
       files: manifestFiles,
       metrics: {
         totalBytes,
         textures: textureCount,
         resolution: actualRes,
       },
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
     const manifestPath = path.join(texOutDir, `${id}.manifest.json`);
     await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
 
     return {
       status: 'OK',
+      source: 'polyhaven',
       query: options.query,
       matchedId: id,
       manifestPath,
       outputDir: texOutDir,
       manifest,
       rawBytes,
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
 
@@ -1153,22 +1480,35 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
     gltfRef.url,
     path.join(modelCacheDir, gltfBasename),
     timeoutMs,
+    { fetchImpl },
   );
 
   await Promise.all(
     includeEntries.map(async ([relPath, incRef]) => {
       const safeRel = relPath.replace(/^\/+/, '');
-      await downloadToCache(incRef.url, path.join(modelCacheDir, safeRel), timeoutMs);
+      await downloadToCache(incRef.url, path.join(modelCacheDir, safeRel), timeoutMs, {
+        fetchImpl,
+      });
     }),
   );
+
+  const profileCfg = options.profile ? QUALITY_PROFILE_CONFIG[options.profile] : undefined;
+  const textureFormat: AssetTextureFormat =
+    options.ktx2 || options.format === 'ktx2' ? 'ktx2' : 'webp';
+  const maxTexForModel = profileCfg
+    ? Math.min(
+        resToMaxPx(pickedRes.res),
+        textureFormat === 'ktx2' ? profileCfg.maxKtx2Tex : profileCfg.maxTex,
+      )
+    : resToMaxPx(pickedRes.res);
 
   const ingestRes = await ingestAsset({
     inputPath: cachedGltfPath,
     outDir,
     name: id,
     height: options.height,
-    maxTris: options.maxTris ?? 8000,
-    maxTex: resToMaxPx(pickedRes.res),
+    maxTris: options.maxTris ?? profileCfg?.maxTris ?? 8000,
+    maxTex: maxTexForModel,
     mood: options.mood,
     nodeName: options.nodeName,
     largestMesh: options.largestMesh,
@@ -1176,10 +1516,15 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
     source: 'polyhaven',
     license: 'CC0',
     resolution: pickedRes.res,
+    profile: options.profile,
+    format: options.format,
+    ktx2: options.ktx2,
+    codec: options.codec,
   });
 
   return {
     status: 'OK',
+    source: 'polyhaven',
     query: options.query,
     matchedId: id,
     manifestPath: ingestRes.manifestPath,
@@ -1190,3 +1535,11 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
     ...(ingestRes.warnings ? { warnings: ingestRes.warnings } : {}),
   };
 }
+
+export const polyhavenAdapter: AssetFetcherAdapter = {
+  source: 'polyhaven',
+  supportedTypes: ['hdri', 'texture', 'model'],
+  requiredEnvVars: [],
+  search: searchPolyhaven,
+  fetch: (options) => fetchAsset(options),
+};

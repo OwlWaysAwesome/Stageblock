@@ -1,17 +1,40 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
+import {
+  MAX_KTX2_DIMENSION,
+  QUALITY_PROFILE_CONFIG,
+  encodeRawToKtx2,
+  maybeEnsureBasisTranscoderForOutDir,
+} from './ktx2.js';
+import {
+  applyChromaKeyMatte,
+  dilateOpaqueRgbIntoTransparent,
+  parseChromaKeyHex,
+} from './packCard.js';
+import {
+  computeNormalMeanRGB,
+  delightAlbedo,
+  estimateNormals,
+  type PbrInferenceContext,
+  type PbrInferenceSource,
+} from './pbrInference.js';
 import type {
+  AssetKtx2Info,
   AssetManifest,
+  AssetTextureFormat,
+  Ktx2Codec,
   MoodPreset,
   PackPbrResult,
   PackPbrSeamMode,
+  PbrInferenceMode,
+  QualityProfile,
   SeamMetrics,
 } from './types.js';
 
 export interface PackPbrOptions {
   albedoPath: string;
-  /** Optional explicit grayscale height image. Required unless `autoHeight` is `true`. */
+  /** Optional explicit grayscale height image. Required unless `autoHeight`, `estimateNormals`, or `decal` is `true`. */
   heightPath?: string;
   /** Derive a pixel-locked multi-band height map deterministically from the flat, shadowless albedo (eliminates pixel drift between separately generated AI images). */
   autoHeight?: boolean;
@@ -28,6 +51,36 @@ export interface PackPbrOptions {
   /** Optional total output byte budget in KB across diff + nor_gl + arm WebP files; auto-steps WebP quality/size to stay under budget. */
   maxKb?: number;
   mood?: MoodPreset;
+  /** Run neural/deterministic albedo delighting prior to relief and normal generation. */
+  delight?: boolean;
+  /** Estimate OpenGL normal map directly from albedo (remote inference endpoint or local multi-scale Scharr fallback). */
+  estimateNormals?: boolean;
+  /** Non-tiling decal mode (defaults `seamMode` to `'none'`, preserves/extracts alpha with edge dilation and neutral border normals). */
+  decal?: boolean;
+  /** Optional grayscale alpha mask image for `--decal`. */
+  alphaPath?: string;
+  /** Alpha cutout threshold in `[0, 1]` for decal manifests (default `0.05`). */
+  alphaTest?: number;
+  /** Optional solid background chroma key hex (e.g. `#ff00ff`) for `--decal` cutouts. */
+  chromaKey?: string;
+  /** Inner normalized distance threshold for `--chroma-key` (default `0.26`). */
+  chromaTolerance?: number;
+  /** Soft feather band for `--chroma-key` (default `0.14`). */
+  chromaFeather?: number;
+  /** Optional remote PBR inference endpoint base URL (overrides `STAGEBLOCK_PBR_INFERENCE_URL`). */
+  inferenceUrl?: string;
+  /** Inference execution mode (`'auto' | 'remote' | 'local'`, default `'auto'`). */
+  inferenceMode?: PbrInferenceMode;
+  /** Optional inference timeout in ms (overrides `STAGEBLOCK_PBR_INFERENCE_TIMEOUT_MS`). */
+  inferenceTimeoutMs?: number;
+  /** Injectable `fetch` implementation for tests. */
+  fetchImpl?: typeof fetch;
+  /** Injectable environment map for tests. */
+  env?: NodeJS.ProcessEnv;
+  profile?: QualityProfile;
+  format?: AssetTextureFormat;
+  ktx2?: boolean;
+  codec?: Ktx2Codec;
 }
 
 interface AlbedoLumBounds {
@@ -41,6 +94,8 @@ const MOOD_LUM_BOUNDS: Record<MoodPreset, AlbedoLumBounds> = {
   'overcast-mist': { minLum: 0.05, maxLum: 0.86 },
   'nocturnal-neon': { minLum: 0.04, maxLum: 0.78 },
   'gallery-matte': { minLum: 0.05, maxLum: 0.88 },
+  'stylized-daylight': { minLum: 0.04, maxLum: 0.94 },
+  'studio-showcase': { minLum: 0.04, maxLum: 0.92 },
 };
 
 function sanitizePbrId(raw: string): string {
@@ -131,13 +186,15 @@ function applySeparableToroidalBlend(
   albedo: Uint8Array,
   height: Uint8Array,
   size: number,
-): { albedo: Uint8Array; height: Uint8Array } {
+  alpha?: Uint8Array,
+): { albedo: Uint8Array; height: Uint8Array; alpha?: Uint8Array } {
   const half = Math.floor(size / 2);
   const baseBand = Math.max(8, Math.round(size * 0.16));
 
   // Pass 1: roll horizontally by size/2, blend full-height across x = half using vertically periodic noise
   const albedoP1 = new Uint8Array(albedo.length);
   const heightP1 = new Uint8Array(height.length);
+  const alphaP1 = alpha ? new Uint8Array(alpha.length) : undefined;
 
   for (let y = 0; y < size; y++) {
     const noiseY = periodicHarmonic(y, size, 0.4);
@@ -156,6 +213,9 @@ function applySeparableToroidalBlend(
       const rolledIdx = rowOff + rx;
 
       heightP1[dstIdx] = Math.round(height[rolledIdx] * (1 - w) + height[dstIdx] * w);
+      if (alpha && alphaP1) {
+        alphaP1[dstIdx] = Math.round(alpha[rolledIdx] * (1 - w) + alpha[dstIdx] * w);
+      }
 
       const d3 = dstIdx * 3;
       const r3 = rolledIdx * 3;
@@ -168,6 +228,7 @@ function applySeparableToroidalBlend(
   // Pass 2: roll Pass 1 vertically by size/2, blend full-width across y = half using horizontally periodic noise
   const albedoP2 = new Uint8Array(albedo.length);
   const heightP2 = new Uint8Array(height.length);
+  const alphaP2 = alphaP1 ? new Uint8Array(alphaP1.length) : undefined;
 
   const localBandsX = new Float32Array(size);
   for (let x = 0; x < size; x++) {
@@ -192,6 +253,9 @@ function applySeparableToroidalBlend(
       const rolledIdx = rolledRow + x;
 
       heightP2[dstIdx] = Math.round(heightP1[rolledIdx] * (1 - w) + heightP1[dstIdx] * w);
+      if (alphaP1 && alphaP2) {
+        alphaP2[dstIdx] = Math.round(alphaP1[rolledIdx] * (1 - w) + alphaP1[dstIdx] * w);
+      }
 
       const d3 = dstIdx * 3;
       const r3 = rolledIdx * 3;
@@ -201,7 +265,7 @@ function applySeparableToroidalBlend(
     }
   }
 
-  return { albedo: albedoP2, height: heightP2 };
+  return { albedo: albedoP2, height: heightP2, ...(alphaP2 ? { alpha: alphaP2 } : {}) };
 }
 
 interface MasonryAnalysis {
@@ -297,7 +361,8 @@ function applyMasonrySeamBlend(
   height: Uint8Array,
   size: number,
   mortarRowY: number,
-): { albedo: Uint8Array; height: Uint8Array } {
+  alpha?: Uint8Array,
+): { albedo: Uint8Array; height: Uint8Array; alpha?: Uint8Array } {
   const halfX = Math.floor(size / 2);
   const bandX = Math.max(4, Math.round(size * 0.08));
   const bandY = Math.max(3, Math.round(size * 0.045));
@@ -305,6 +370,7 @@ function applyMasonrySeamBlend(
   // Pass 1: narrow horizontal roll & seam blend
   const albedoP1 = new Uint8Array(albedo.length);
   const heightP1 = new Uint8Array(height.length);
+  const alphaP1 = alpha ? new Uint8Array(alpha.length) : undefined;
   for (let y = 0; y < size; y++) {
     const rowOff = y * size;
     const jitter = periodicHarmonic(y, size, 0.7);
@@ -319,6 +385,9 @@ function applyMasonrySeamBlend(
       const dstIdx = rowOff + x;
       const rolledIdx = rowOff + rx;
       heightP1[dstIdx] = Math.round(height[rolledIdx] * (1 - w) + height[dstIdx] * w);
+      if (alpha && alphaP1) {
+        alphaP1[dstIdx] = Math.round(alpha[rolledIdx] * (1 - w) + alpha[dstIdx] * w);
+      }
       const d3 = dstIdx * 3;
       const r3 = rolledIdx * 3;
       albedoP1[d3] = Math.round(albedo[r3] * (1 - w) + albedo[d3] * w);
@@ -332,6 +401,7 @@ function applyMasonrySeamBlend(
   const seamPosY = (size - rollY) % size;
   const albedoP2 = new Uint8Array(albedo.length);
   const heightP2 = new Uint8Array(height.length);
+  const alphaP2 = alphaP1 ? new Uint8Array(alphaP1.length) : undefined;
 
   for (let y = 0; y < size; y++) {
     const ry = (y + rollY) % size;
@@ -347,6 +417,9 @@ function applyMasonrySeamBlend(
       const dstIdx = dstRow + x;
       const rolledIdx = rolledRow + x;
       heightP2[dstIdx] = Math.round(heightP1[rolledIdx] * (1 - w) + heightP1[dstIdx] * w);
+      if (alphaP1 && alphaP2) {
+        alphaP2[dstIdx] = Math.round(alphaP1[rolledIdx] * (1 - w) + alphaP1[dstIdx] * w);
+      }
       const d3 = dstIdx * 3;
       const r3 = rolledIdx * 3;
       albedoP2[d3] = Math.round(albedoP1[r3] * (1 - w) + albedoP1[d3] * w);
@@ -355,7 +428,7 @@ function applyMasonrySeamBlend(
     }
   }
 
-  return { albedo: albedoP2, height: heightP2 };
+  return { albedo: albedoP2, height: heightP2, ...(alphaP2 ? { alpha: alphaP2 } : {}) };
 }
 
 function synthesizeScharrNormalMap(
@@ -592,47 +665,214 @@ export async function deriveMultiBandHeightFromAlbedo(
 
 export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
   const albedoInputPath = path.resolve(options.albedoPath);
-  const autoHeight = Boolean(options.autoHeight);
+  const delight = Boolean(options.delight);
+  const estimateNormalsFlag = Boolean(options.estimateNormals);
+  const decal = Boolean(options.decal);
+  const autoHeight = Boolean(options.autoHeight) || decal;
   const heightInputPath = options.heightPath ? path.resolve(options.heightPath) : undefined;
-  if (!heightInputPath && !autoHeight) {
+  if (!heightInputPath && !autoHeight && !estimateNormalsFlag) {
     throw new Error(
-      'Missing --height <file> (or pass --auto-height to derive a pixel-locked multi-band height map from --albedo).',
+      'Missing --height <file> (or pass --auto-height, --estimate-normals, or --decal to derive relief from --albedo).',
     );
   }
+  const alphaInputPath = options.alphaPath ? path.resolve(options.alphaPath) : undefined;
+  const parsedChroma = options.chromaKey ? parseChromaKeyHex(options.chromaKey) : undefined;
+  const chromaTolerance = Math.max(0.01, Math.min(0.95, options.chromaTolerance ?? 0.26));
+  const chromaFeather = Math.max(0.01, Math.min(0.6, options.chromaFeather ?? 0.14));
+  if (options.alphaTest !== undefined && !Number.isFinite(options.alphaTest)) {
+    throw new Error(`Invalid --alpha-test value "${String(options.alphaTest)}".`);
+  }
+  const alphaTest = Number(Math.max(0, Math.min(1, options.alphaTest ?? 0.05)).toFixed(4));
+
   const outRoot = path.resolve(options.outDir);
   const id = options.name ? sanitizePbrId(options.name) : sanitizePbrId(albedoInputPath);
-  const size = Math.max(64, Math.round(options.size ?? 1024));
+  const textureFormat: AssetTextureFormat =
+    options.ktx2 || options.format === 'ktx2' ? 'ktx2' : 'webp';
+  const profileCfg = options.profile ? QUALITY_PROFILE_CONFIG[options.profile] : undefined;
+  const requestedSize = options.size ?? profileCfg?.pbrSize ?? 1024;
+  const size = Math.max(
+    64,
+    Math.round(
+      textureFormat === 'ktx2'
+        ? Math.min(requestedSize, MAX_KTX2_DIMENSION)
+        : requestedSize,
+    ),
+  );
   const normalStrength = options.normalStrength ?? 2.2;
   const roughnessMin = Math.max(0.04, Math.min(1, options.roughnessMin ?? 0.45));
   const roughnessMax = Math.max(roughnessMin, Math.min(1, options.roughnessMax ?? 0.88));
   const metalness = Math.max(0, Math.min(1, options.metalness ?? 0));
   const seamMode: PackPbrSeamMode =
-    options.seamMode ?? (options.tile === false ? 'none' : 'toroidal');
+    options.seamMode !== undefined
+      ? options.seamMode
+      : decal || options.tile === false
+        ? 'none'
+        : 'toroidal';
   const tile = seamMode !== 'none';
   const maxKb =
     options.maxKb !== undefined && Number.isFinite(options.maxKb) && options.maxKb > 0
       ? options.maxKb
       : undefined;
 
-  if (heightInputPath) {
-    await Promise.all([fs.stat(albedoInputPath), fs.stat(heightInputPath)]);
+  const statChecks: Promise<unknown>[] = [fs.stat(albedoInputPath)];
+  if (heightInputPath) statChecks.push(fs.stat(heightInputPath));
+  if (alphaInputPath) statChecks.push(fs.stat(alphaInputPath));
+  await Promise.all(statChecks);
+
+  const total = size * size;
+  const warnings: string[] = [];
+
+  let albedoBuf: Uint8Array;
+  let alphaMask: Uint8Array | undefined;
+  let hasAlpha = false;
+  let coveragePct = 100;
+  let strongOpaqueCount = total;
+
+  if (decal) {
+    const meta = await sharp(albedoInputPath).metadata();
+    if (alphaInputPath) {
+      const [rgbRaw, alphaRaw] = await Promise.all([
+        sharp(albedoInputPath)
+          .removeAlpha()
+          .resize(size, size, { fit: 'fill' })
+          .toColorspace('srgb')
+          .raw()
+          .toBuffer(),
+        sharp(alphaInputPath)
+          .removeAlpha()
+          .resize(size, size, { fit: 'fill' })
+          .grayscale()
+          .raw()
+          .toBuffer(),
+      ]);
+      albedoBuf = new Uint8Array(rgbRaw);
+      alphaMask = new Uint8Array(alphaRaw);
+    } else if (parsedChroma) {
+      const rgbaRaw = await sharp(albedoInputPath)
+        .ensureAlpha()
+        .resize(size, size, { fit: 'fill' })
+        .toColorspace('srgb')
+        .raw()
+        .toBuffer();
+      const rgbaWork = new Uint8Array(rgbaRaw);
+      applyChromaKeyMatte(rgbaWork, parsedChroma.rgb, chromaTolerance, chromaFeather);
+      albedoBuf = new Uint8Array(total * 3);
+      alphaMask = new Uint8Array(total);
+      for (let i = 0; i < total; i++) {
+        const s4 = i * 4;
+        const d3 = i * 3;
+        albedoBuf[d3] = rgbaWork[s4];
+        albedoBuf[d3 + 1] = rgbaWork[s4 + 1];
+        albedoBuf[d3 + 2] = rgbaWork[s4 + 2];
+        alphaMask[i] = rgbaWork[s4 + 3];
+      }
+    } else if (meta.hasAlpha || (meta.channels !== undefined && meta.channels >= 4)) {
+      const rgbaRaw = await sharp(albedoInputPath)
+        .ensureAlpha()
+        .resize(size, size, { fit: 'fill' })
+        .toColorspace('srgb')
+        .raw()
+        .toBuffer();
+      const rgbaWork = new Uint8Array(rgbaRaw);
+      albedoBuf = new Uint8Array(total * 3);
+      alphaMask = new Uint8Array(total);
+      for (let i = 0; i < total; i++) {
+        const s4 = i * 4;
+        const d3 = i * 3;
+        albedoBuf[d3] = rgbaWork[s4];
+        albedoBuf[d3 + 1] = rgbaWork[s4 + 1];
+        albedoBuf[d3 + 2] = rgbaWork[s4 + 2];
+        alphaMask[i] = rgbaWork[s4 + 3];
+      }
+    } else {
+      const albedoRaw = await sharp(albedoInputPath)
+        .removeAlpha()
+        .resize(size, size, { fit: 'fill' })
+        .toColorspace('srgb')
+        .raw()
+        .toBuffer();
+      albedoBuf = new Uint8Array(albedoRaw);
+      alphaMask = new Uint8Array(total).fill(255);
+    }
+
+    let alphaMin = 255;
+    let halfOpaqueCount = 0;
+    strongOpaqueCount = 0;
+    for (let i = 0; i < total; i++) {
+      const a = alphaMask[i];
+      if (a < alphaMin) alphaMin = a;
+      if (a >= 200) strongOpaqueCount++;
+      if (a >= 128) halfOpaqueCount++;
+    }
+    hasAlpha = alphaMin < 255;
+    coveragePct = Number(((halfOpaqueCount / total) * 100).toFixed(2));
+    if (parsedChroma && !hasAlpha) {
+      warnings.push(
+        `Chroma key ${parsedChroma.hex} matched 0 background pixels in "${albedoInputPath}"; decal remained fully opaque.`,
+      );
+    }
+
+    // Pre-fill transparent canvas pixels with dilated opaque RGB so delighting & relief
+    // estimation are not distorted by black/white/chroma transparent background colors.
+    if (hasAlpha) {
+      const seedThreshold = strongOpaqueCount / total >= 0.01 ? 200 : 128;
+      const preRgba = new Uint8Array(total * 4);
+      for (let i = 0; i < total; i++) {
+        const s3 = i * 3;
+        const d4 = i * 4;
+        preRgba[d4] = albedoBuf[s3];
+        preRgba[d4 + 1] = albedoBuf[s3 + 1];
+        preRgba[d4 + 2] = albedoBuf[s3 + 2];
+        preRgba[d4 + 3] = alphaMask[i];
+      }
+      dilateOpaqueRgbIntoTransparent(preRgba, size, size, 6, seedThreshold);
+      for (let i = 0; i < total; i++) {
+        if (alphaMask[i] === 0) {
+          const s4 = i * 4;
+          const d3 = i * 3;
+          albedoBuf[d3] = preRgba[s4];
+          albedoBuf[d3 + 1] = preRgba[s4 + 1];
+          albedoBuf[d3 + 2] = preRgba[s4 + 2];
+        }
+      }
+    }
   } else {
-    await fs.stat(albedoInputPath);
+    const albedoRaw = await sharp(albedoInputPath)
+      .removeAlpha()
+      .resize(size, size, { fit: 'fill' })
+      .toColorspace('srgb')
+      .raw()
+      .toBuffer();
+    albedoBuf = new Uint8Array(albedoRaw);
   }
 
-  const albedoRaw = await sharp(albedoInputPath)
-    .removeAlpha()
-    .resize(size, size, { fit: 'fill' })
-    .toColorspace('srgb')
-    .raw()
-    .toBuffer();
+  const inferenceCtx: PbrInferenceContext = {
+    mode: options.inferenceMode,
+    inferenceUrl: options.inferenceUrl,
+    timeoutMs: options.inferenceTimeoutMs,
+    fetchImpl: options.fetchImpl,
+    env: options.env,
+  };
 
-  let albedoBuf: Uint8Array = new Uint8Array(albedoRaw);
+  let delightSource: PbrInferenceSource | undefined;
+  let normalsSource: PbrInferenceSource | undefined;
+
+  if (delight) {
+    const delightRes = await delightAlbedo(albedoBuf, size, inferenceCtx);
+    albedoBuf = delightRes.albedoRgb;
+    delightSource = delightRes.source;
+    warnings.push(...delightRes.warnings);
+  }
 
   const lumBounds = options.mood ? MOOD_LUM_BOUNDS[options.mood] : DEFAULT_LUM_BOUNDS;
   clampAlbedoLuminance(albedoBuf, lumBounds);
 
   let heightBuf: Uint8Array;
+  let precomputedNormals: {
+    buffer: Uint8Array;
+    meanRGB: [number, number, number];
+  } | undefined;
+
   if (heightInputPath) {
     const heightRaw = await sharp(heightInputPath)
       .removeAlpha()
@@ -641,12 +881,21 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
       .raw()
       .toBuffer();
     heightBuf = new Uint8Array(heightRaw);
+  } else if (estimateNormalsFlag && seamMode === 'none') {
+    const normalRes = await estimateNormals(albedoBuf, size, normalStrength, tile, inferenceCtx);
+    normalsSource = normalRes.source;
+    warnings.push(...normalRes.warnings);
+    precomputedNormals = {
+      buffer: normalRes.normalRgb,
+      meanRGB: normalRes.meanRGB,
+    };
+    heightBuf =
+      normalRes.heightGray ?? (await deriveMultiBandHeightFromAlbedo(albedoBuf, size));
   } else {
     heightBuf = await deriveMultiBandHeightFromAlbedo(albedoBuf, size);
   }
 
   const masonryInfo = analyzeMasonryStructure(heightBuf, size);
-  const warnings: string[] = [];
 
   const seamBefore = {
     albedo: measureSeamMetrics(albedoBuf, size, 3),
@@ -659,18 +908,44 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
         `Detected periodic horizontal masonry/mortar courses (~${masonryInfo.courseCount} bands); consider --seam-mode masonry or --seam-mode none to avoid splitting courses along the 50% toroidal roll.`,
       );
     }
-    const blended = applySeparableToroidalBlend(albedoBuf, heightBuf, size);
+    const blended = applySeparableToroidalBlend(albedoBuf, heightBuf, size, alphaMask);
     albedoBuf = blended.albedo;
     heightBuf = blended.height;
+    if (blended.alpha) {
+      alphaMask = blended.alpha;
+    }
   } else if (seamMode === 'masonry') {
     if (!masonryInfo.detected) {
       warnings.push(
         'Masonry seam mode requested, but no strong horizontal mortar courses were detected; rolled along the deepest mid-height trough.',
       );
     }
-    const blended = applyMasonrySeamBlend(albedoBuf, heightBuf, size, masonryInfo.mortarRowY);
+    const blended = applyMasonrySeamBlend(
+      albedoBuf,
+      heightBuf,
+      size,
+      masonryInfo.mortarRowY,
+      alphaMask,
+    );
     albedoBuf = blended.albedo;
     heightBuf = blended.height;
+    if (blended.alpha) {
+      alphaMask = blended.alpha;
+    }
+  }
+
+  if (decal && alphaMask && seamMode !== 'none') {
+    let alphaMin = 255;
+    let halfOpaqueCount = 0;
+    strongOpaqueCount = 0;
+    for (let i = 0; i < total; i++) {
+      const a = alphaMask[i];
+      if (a < alphaMin) alphaMin = a;
+      if (a >= 200) strongOpaqueCount++;
+      if (a >= 128) halfOpaqueCount++;
+    }
+    hasAlpha = alphaMin < 255;
+    coveragePct = Number(((halfOpaqueCount / total) * 100).toFixed(2));
   }
 
   const seamAfter = {
@@ -678,12 +953,54 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
     height: measureSeamMetrics(heightBuf, size, 1),
   };
 
-  const { buffer: normalBuf, meanRGB: normalMeanRGB } = synthesizeScharrNormalMap(
-    heightBuf,
-    size,
-    normalStrength,
-    tile,
-  );
+  let normalBuf: Uint8Array;
+  let normalMeanRGB: [number, number, number];
+  if (precomputedNormals) {
+    normalBuf = precomputedNormals.buffer;
+    normalMeanRGB = precomputedNormals.meanRGB;
+  } else if (estimateNormalsFlag) {
+    const normalRes = await estimateNormals(albedoBuf, size, normalStrength, tile, inferenceCtx);
+    normalsSource = normalRes.source;
+    warnings.push(...normalRes.warnings);
+    normalBuf = normalRes.normalRgb;
+    normalMeanRGB = normalRes.meanRGB;
+    if (!heightInputPath && normalRes.heightGray) {
+      heightBuf = normalRes.heightGray;
+    }
+  } else {
+    const synth = synthesizeScharrNormalMap(heightBuf, size, normalStrength, tile);
+    normalBuf = synth.buffer;
+    normalMeanRGB = synth.meanRGB;
+  }
+
+  let rgbaDiffuseBuf: Uint8Array | undefined;
+  if (decal && hasAlpha && alphaMask) {
+    const seedThreshold = strongOpaqueCount / total >= 0.01 ? 200 : 128;
+    rgbaDiffuseBuf = new Uint8Array(total * 4);
+    for (let i = 0; i < total; i++) {
+      const s3 = i * 3;
+      const d4 = i * 4;
+      rgbaDiffuseBuf[d4] = albedoBuf[s3];
+      rgbaDiffuseBuf[d4 + 1] = albedoBuf[s3 + 1];
+      rgbaDiffuseBuf[d4 + 2] = albedoBuf[s3 + 2];
+      rgbaDiffuseBuf[d4 + 3] = alphaMask[i];
+    }
+    dilateOpaqueRgbIntoTransparent(rgbaDiffuseBuf, size, size, 6, seedThreshold);
+
+    // Attenuate normal map XY toward neutral (128, 128, 255) on transparent fringes
+    for (let i = 0; i < total; i++) {
+      const a = alphaMask[i];
+      if (a < 16) {
+        const o = i * 3;
+        const w = a / 16;
+        normalBuf[o] = Math.round(128 * (1 - w) + normalBuf[o] * w);
+        normalBuf[o + 1] = Math.round(128 * (1 - w) + normalBuf[o + 1] * w);
+        normalBuf[o + 2] = Math.round(255 * (1 - w) + normalBuf[o + 2] * w);
+      }
+    }
+    normalMeanRGB = computeNormalMeanRGB(normalBuf, size);
+  }
+
   const blurredHeight = await computeLocalMeanHeight(heightBuf, size, tile);
   const armBuf = packArmBuffer(heightBuf, blurredHeight, size, roughnessMin, roughnessMax, metalness);
 
@@ -696,119 +1013,273 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
   const texOutDir = path.join(outRoot, id);
   await fs.mkdir(texOutDir, { recursive: true });
 
-  const diffName = `${id}_diff.webp`;
-  const norName = `${id}_nor_gl.webp`;
-  const armName = `${id}_arm.webp`;
+  const ext = textureFormat === 'ktx2' ? 'ktx2' : 'webp';
+  const diffName = `${id}_diff.${ext}`;
+  const norName = `${id}_nor_gl.${ext}`;
+  const armName = `${id}_arm.${ext}`;
 
   const diffPath = path.join(texOutDir, diffName);
   const norPath = path.join(texOutDir, norName);
   const armPath = path.join(texOutDir, armName);
 
-  interface EncodeTier {
-    outSize: number;
-    armSize: number;
-    diffQuality: number;
-    norNearLossless: boolean;
-    norQuality: number;
-    armNearLossless: boolean;
-    armQuality: number;
-  }
+  const maxKbBytes = maxKb !== undefined ? Math.round(maxKb * 1024) : Infinity;
+  const profileBudgetBytes = profileCfg ? profileCfg.budgetBytes : Infinity;
+  const maxBytes = Math.min(maxKbBytes, profileBudgetBytes);
 
-  const defaultTier: EncodeTier = {
-    outSize: size,
-    armSize: Math.min(512, size),
-    diffQuality: 85,
-    norNearLossless: true,
-    norQuality: 65,
-    armNearLossless: true,
-    armQuality: 65,
-  };
-
-  const encodeTiers: EncodeTier[] = [defaultTier];
-  if (maxKb !== undefined) {
-    encodeTiers.push(
-      { outSize: size, armSize: Math.min(512, size), diffQuality: 78, norNearLossless: true, norQuality: 45, armNearLossless: true, armQuality: 45 },
-      { outSize: size, armSize: Math.min(512, size), diffQuality: 74, norNearLossless: false, norQuality: 82, armNearLossless: false, armQuality: 80 },
-      { outSize: size, armSize: Math.min(384, size), diffQuality: 68, norNearLossless: false, norQuality: 74, armNearLossless: false, armQuality: 72 },
-    );
-    for (const candidateSize of [768, 512, 384, 256]) {
-      if (candidateSize < size) {
-        encodeTiers.push(
-          { outSize: candidateSize, armSize: Math.min(384, candidateSize), diffQuality: 74, norNearLossless: false, norQuality: 78, armNearLossless: false, armQuality: 76 },
-          { outSize: candidateSize, armSize: Math.min(256, candidateSize), diffQuality: 64, norNearLossless: false, norQuality: 68, armNearLossless: false, armQuality: 66 },
-        );
-      }
-    }
-    encodeTiers.push({
-      outSize: Math.min(256, size),
-      armSize: Math.min(128, size),
-      diffQuality: 55,
-      norNearLossless: false,
-      norQuality: 60,
-      armNearLossless: false,
-      armQuality: 58,
-    });
-  }
-
-  const maxBytes = maxKb !== undefined ? Math.round(maxKb * 1024) : Infinity;
   let finalSize = size;
   let totalBytes = 0;
+  let finalKtx2Meta: AssetKtx2Info | undefined;
 
-  for (let tIdx = 0; tIdx < encodeTiers.length; tIdx++) {
-    const tier = encodeTiers[tIdx];
-    const diffPipe = sharp(Buffer.from(albedoBuf), { raw: { width: size, height: size, channels: 3 } });
-    const norPipe = sharp(Buffer.from(normalBuf), { raw: { width: size, height: size, channels: 3 } });
-    const armPipe = sharp(Buffer.from(armBuf), { raw: { width: size, height: size, channels: 3 } });
+  const diffChannels: 3 | 4 = decal && hasAlpha && rgbaDiffuseBuf ? 4 : 3;
+  const diffRawSource = diffChannels === 4 ? rgbaDiffuseBuf! : albedoBuf;
 
-    const diffSized = tier.outSize < size ? diffPipe.resize(tier.outSize, tier.outSize, { fit: 'fill' }) : diffPipe;
-    const norSized = tier.outSize < size ? norPipe.resize(tier.outSize, tier.outSize, { fit: 'fill' }) : norPipe;
-    const armSized = tier.armSize < size ? armPipe.resize(tier.armSize, tier.armSize, { fit: 'fill' }) : armPipe;
+  if (textureFormat === 'ktx2') {
+    const requestedCodec: Ktx2Codec = options.codec ?? profileCfg?.ktx2Codec ?? 'uastc';
+    const requestedQuality = profileCfg?.ktx2Quality ?? 128;
+    const requestedRdo = profileCfg?.rdoQualityLevel ?? 1.0;
 
-    const [diffBytesBuf, norBytesBuf, armBytesBuf] = await Promise.all([
-      diffSized.webp({ quality: tier.diffQuality, smartSubsample: true }).toBuffer(),
-      norSized
-        .webp(
-          tier.norNearLossless
-            ? { nearLossless: true, quality: tier.norQuality }
-            : { quality: tier.norQuality, smartSubsample: false },
-        )
-        .toBuffer(),
-      armSized
-        .webp(
-          tier.armNearLossless
-            ? { nearLossless: true, quality: tier.armQuality }
-            : { quality: tier.armQuality, smartSubsample: false },
-        )
-        .toBuffer(),
-    ]);
+    interface Ktx2PbrTier {
+      outSize: number;
+      armSize: number;
+      codec: Ktx2Codec;
+      qualityLevel: number;
+      rdoQualityLevel: number;
+    }
 
-    totalBytes = diffBytesBuf.length + norBytesBuf.length + armBytesBuf.length;
-    finalSize = tier.outSize;
+    const ktx2Tiers: Ktx2PbrTier[] = [
+      {
+        outSize: size,
+        armSize: Math.min(size, 1024),
+        codec: requestedCodec,
+        qualityLevel: requestedQuality,
+        rdoQualityLevel: requestedRdo,
+      },
+    ];
 
-    if (totalBytes <= maxBytes || tIdx === encodeTiers.length - 1) {
-      await Promise.all([
-        fs.writeFile(diffPath, diffBytesBuf),
-        fs.writeFile(norPath, norBytesBuf),
-        fs.writeFile(armPath, armBytesBuf),
+    if (maxBytes < Infinity) {
+      if (requestedCodec === 'uastc') {
+        ktx2Tiers.push({
+          outSize: size,
+          armSize: Math.min(512, size),
+          codec: 'uastc',
+          qualityLevel: requestedQuality,
+          rdoQualityLevel: Math.max(2.5, requestedRdo * 2.0),
+        });
+      }
+      const sizes = Array.from(
+        new Set(
+          [size, 1024, 512, 256]
+            .map((s) => Math.min(size, s))
+            .filter((s) => s >= 64 || s === size),
+        ),
+      );
+      for (const candidateSize of sizes) {
+        ktx2Tiers.push({
+          outSize: candidateSize,
+          armSize: Math.min(512, candidateSize),
+          codec: 'etc1s',
+          qualityLevel: candidateSize <= 512 ? 80 : 128,
+          rdoQualityLevel: requestedRdo,
+        });
+      }
+    }
+
+    for (let tIdx = 0; tIdx < ktx2Tiers.length; tIdx++) {
+      const tier = ktx2Tiers[tIdx];
+      const diffEncoded = await encodeRawToKtx2(
+        diffRawSource,
+        size,
+        size,
+        diffChannels,
+        {
+          codec: tier.codec,
+          qualityLevel: tier.qualityLevel,
+          rdoQualityLevel: tier.rdoQualityLevel,
+          mipmaps: true,
+          isYFlip: true,
+          isNormalMap: false,
+          isSrgb: true,
+          maxDim: tier.outSize,
+        },
+      );
+      const norEncoded = await encodeRawToKtx2(normalBuf, size, size, 3, {
+        codec: tier.codec,
+        qualityLevel: tier.qualityLevel,
+        rdoQualityLevel: tier.rdoQualityLevel,
+        mipmaps: true,
+        isYFlip: true,
+        isNormalMap: true,
+        isSrgb: false,
+        maxDim: tier.outSize,
+      });
+      const armEncoded = await encodeRawToKtx2(armBuf, size, size, 3, {
+        codec: tier.codec,
+        qualityLevel: tier.qualityLevel,
+        rdoQualityLevel: tier.rdoQualityLevel,
+        mipmaps: true,
+        isYFlip: true,
+        isNormalMap: false,
+        isSrgb: false,
+        maxDim: tier.armSize,
+      });
+
+      totalBytes =
+        diffEncoded.bytes.byteLength +
+        norEncoded.bytes.byteLength +
+        armEncoded.bytes.byteLength;
+      finalSize = tier.outSize;
+      finalKtx2Meta = {
+        codec: diffEncoded.codec,
+        supercompression: diffEncoded.supercompression,
+        mipmaps: diffEncoded.mipmaps,
+      };
+
+      if (totalBytes <= maxBytes || tIdx === ktx2Tiers.length - 1) {
+        await Promise.all([
+          fs.writeFile(diffPath, diffEncoded.bytes),
+          fs.writeFile(norPath, norEncoded.bytes),
+          fs.writeFile(armPath, armEncoded.bytes),
+        ]);
+        break;
+      }
+    }
+    await maybeEnsureBasisTranscoderForOutDir(texOutDir);
+  } else {
+    interface EncodeTier {
+      outSize: number;
+      armSize: number;
+      diffQuality: number;
+      norNearLossless: boolean;
+      norQuality: number;
+      armNearLossless: boolean;
+      armQuality: number;
+    }
+
+    const defaultTier: EncodeTier = {
+      outSize: size,
+      armSize: Math.min(512, size),
+      diffQuality: 85,
+      norNearLossless: true,
+      norQuality: 65,
+      armNearLossless: true,
+      armQuality: 65,
+    };
+
+    const encodeTiers: EncodeTier[] = [defaultTier];
+    if (maxBytes < Infinity) {
+      encodeTiers.push(
+        { outSize: size, armSize: Math.min(512, size), diffQuality: 78, norNearLossless: true, norQuality: 45, armNearLossless: true, armQuality: 45 },
+        { outSize: size, armSize: Math.min(512, size), diffQuality: 74, norNearLossless: false, norQuality: 82, armNearLossless: false, armQuality: 80 },
+        { outSize: size, armSize: Math.min(384, size), diffQuality: 68, norNearLossless: false, norQuality: 74, armNearLossless: false, armQuality: 72 },
+      );
+      for (const candidateSize of [1024, 768, 512, 384, 256]) {
+        if (candidateSize < size) {
+          encodeTiers.push(
+            { outSize: candidateSize, armSize: Math.min(384, candidateSize), diffQuality: 74, norNearLossless: false, norQuality: 78, armNearLossless: false, armQuality: 76 },
+            { outSize: candidateSize, armSize: Math.min(256, candidateSize), diffQuality: 64, norNearLossless: false, norQuality: 68, armNearLossless: false, armQuality: 66 },
+          );
+        }
+      }
+      encodeTiers.push({
+        outSize: Math.min(256, size),
+        armSize: Math.min(128, size),
+        diffQuality: 55,
+        norNearLossless: false,
+        norQuality: 60,
+        armNearLossless: false,
+        armQuality: 58,
+      });
+    }
+
+    for (let tIdx = 0; tIdx < encodeTiers.length; tIdx++) {
+      const tier = encodeTiers[tIdx];
+      const diffPipe = sharp(Buffer.from(diffRawSource), {
+        raw: { width: size, height: size, channels: diffChannels },
+      });
+      const norPipe = sharp(Buffer.from(normalBuf), { raw: { width: size, height: size, channels: 3 } });
+      const armPipe = sharp(Buffer.from(armBuf), { raw: { width: size, height: size, channels: 3 } });
+
+      const diffSized = tier.outSize < size ? diffPipe.resize(tier.outSize, tier.outSize, { fit: 'fill' }) : diffPipe;
+      const norSized = tier.outSize < size ? norPipe.resize(tier.outSize, tier.outSize, { fit: 'fill' }) : norPipe;
+      const armSized = tier.armSize < size ? armPipe.resize(tier.armSize, tier.armSize, { fit: 'fill' }) : armPipe;
+
+      const [diffBytesBuf, norBytesBuf, armBytesBuf] = await Promise.all([
+        diffSized
+          .webp(
+            diffChannels === 4
+              ? { quality: tier.diffQuality, alphaQuality: 100, smartSubsample: true }
+              : { quality: tier.diffQuality, smartSubsample: true },
+          )
+          .toBuffer(),
+        norSized
+          .webp(
+            tier.norNearLossless
+              ? { nearLossless: true, quality: tier.norQuality }
+              : { quality: tier.norQuality, smartSubsample: false },
+          )
+          .toBuffer(),
+        armSized
+          .webp(
+            tier.armNearLossless
+              ? { nearLossless: true, quality: tier.armQuality }
+              : { quality: tier.armQuality, smartSubsample: false },
+          )
+          .toBuffer(),
       ]);
-      break;
+
+      totalBytes = diffBytesBuf.length + norBytesBuf.length + armBytesBuf.length;
+      finalSize = tier.outSize;
+
+      if (totalBytes <= maxBytes || tIdx === encodeTiers.length - 1) {
+        await Promise.all([
+          fs.writeFile(diffPath, diffBytesBuf),
+          fs.writeFile(norPath, norBytesBuf),
+          fs.writeFile(armPath, armBytesBuf),
+        ]);
+        break;
+      }
     }
   }
 
-  if (maxKb !== undefined && totalBytes > maxBytes) {
+  if (maxBytes < Infinity && totalBytes > maxBytes) {
+    const budgetDesc =
+      maxKb !== undefined
+        ? `--max-kb ${maxKb}`
+        : `${options.profile ?? 'profile'} budget (${(maxBytes / 1024).toFixed(0)} KB)`;
     warnings.push(
-      `Compressed PBR payload (${(totalBytes / 1024).toFixed(1)} KB) still exceeded --max-kb ${maxKb} at minimum quality tier.`,
+      `Compressed PBR payload (${(totalBytes / 1024).toFixed(1)} KB) still exceeded ${budgetDesc} at minimum quality tier.`,
     );
   }
 
   const resolutionLabel =
     finalSize === 1024 ? '1k' : finalSize === 2048 ? '2k' : `${finalSize}px`;
 
+  const decalMeta: NonNullable<AssetManifest['decal']> | undefined = decal
+    ? {
+        enabled: true,
+        nonTiling: seamMode === 'none',
+        hasAlpha,
+        alphaTest,
+        coveragePct,
+        wrapMode: seamMode === 'none' ? 'clamp' : 'repeat',
+      }
+    : undefined;
+
+  const inferenceSource: PbrInferenceSource | undefined =
+    delightSource || normalsSource
+      ? delightSource === 'local-fallback' || normalsSource === 'local-fallback'
+        ? 'local-fallback'
+        : 'remote'
+      : undefined;
+
   const manifest: AssetManifest = {
     id,
     source: 'local',
     type: 'texture',
     license: 'custom',
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(textureFormat === 'ktx2' ? { textureFormat: 'ktx2' as const } : {}),
+    ...(textureFormat === 'ktx2' && finalKtx2Meta ? { ktx2: finalKtx2Meta } : {}),
     files: {
       diffuse: diffName,
       normal: norName,
@@ -819,6 +1290,7 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
       textures: 3,
       resolution: resolutionLabel,
     },
+    ...(decalMeta ? { decal: decalMeta } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 
@@ -841,6 +1313,12 @@ export async function packPbr(options: PackPbrOptions): Promise<PackPbrResult> {
     normalMeanRGB,
     seamBefore,
     seamAfter,
+    ...(delight ? { delighted: true } : {}),
+    ...(estimateNormalsFlag ? { normalsEstimated: true } : {}),
+    ...(inferenceSource ? { inferenceSource } : {}),
+    ...(decalMeta ? { decal: decalMeta } : {}),
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(textureFormat === 'ktx2' ? { textureFormat: 'ktx2' as const } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 }

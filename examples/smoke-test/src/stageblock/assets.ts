@@ -62,6 +62,25 @@ export interface StageblockAssetManifest {
   warnings?: string[];
 }
 
+export interface PhysicalMaterialOptions {
+  clearcoat?: number;
+  clearcoatRoughness?: number;
+  transmission?: number;
+  thickness?: number;
+  ior?: number;
+  attenuationColor?: THREE.ColorRepresentation;
+  attenuationDistance?: number;
+  sheen?: number;
+  sheenRoughness?: number;
+  sheenColor?: THREE.ColorRepresentation;
+  iridescence?: number;
+  iridescenceIOR?: number;
+  iridescenceThicknessRange?: [number, number];
+  specularIntensity?: number;
+  specularColor?: THREE.ColorRepresentation;
+  envMapIntensity?: number;
+}
+
 export interface LoadPbrMaterialOptions {
   /** Base color tint multiplier (default `#ffffff`). */
   color?: THREE.ColorRepresentation;
@@ -83,6 +102,8 @@ export interface LoadPbrMaterialOptions {
   anisotropy?: number;
   /** Material face culling side (default `THREE.FrontSide`). */
   side?: THREE.Side;
+  /** Upgrade to `THREE.MeshPhysicalMaterial` for clearcoat, transmission, sheen, iridescence, or glass/candy/jade surfaces. */
+  physical?: boolean | PhysicalMaterialOptions;
   /** Optional `applySurfaceWeathering` configuration applied automatically after map wiring. */
   weathering?: SurfaceWeatheringOptions;
   /** Optional shared `THREE.TextureLoader` instance. */
@@ -91,6 +112,8 @@ export interface LoadPbrMaterialOptions {
 
 export interface LoadedPbrMaterial {
   material: THREE.MeshStandardMaterial;
+  /** Populated when `opts.physical` is enabled (references the same instance as `material`). */
+  physicalMaterial?: THREE.MeshPhysicalMaterial;
   textures: {
     diffuse?: THREE.Texture;
     normal?: THREE.Texture;
@@ -252,7 +275,7 @@ export async function loadPbrMaterial(
     ? new THREE.Vector2(opts.normalScale[0], opts.normalScale[1])
     : new THREE.Vector2(opts.normalScale ?? 1.0, opts.normalScale ?? 1.0);
 
-  const material = new THREE.MeshStandardMaterial({
+  const baseParams: THREE.MeshStandardMaterialParameters = {
     name: manifest.id,
     color: opts.color !== undefined ? new THREE.Color(opts.color) : new THREE.Color('#ffffff'),
     map: diffuse ?? null,
@@ -265,7 +288,49 @@ export async function loadPbrMaterial(
     metalnessMap: useMetalnessMap ? (arm ?? null) : null,
     metalness: opts.metalness ?? (useMetalnessMap ? 1.0 : 0.0),
     side: opts.side ?? THREE.FrontSide,
-  });
+  };
+
+  let material: THREE.MeshStandardMaterial;
+  let physicalMaterial: THREE.MeshPhysicalMaterial | undefined;
+
+  if (opts.physical) {
+    const pCfg: PhysicalMaterialOptions = typeof opts.physical === 'object' ? opts.physical : {};
+    const physParams: THREE.MeshPhysicalMaterialParameters = {
+      ...baseParams,
+      ...(pCfg.clearcoat !== undefined ? { clearcoat: pCfg.clearcoat } : {}),
+      ...(pCfg.clearcoatRoughness !== undefined
+        ? { clearcoatRoughness: pCfg.clearcoatRoughness }
+        : {}),
+      ...(pCfg.transmission !== undefined ? { transmission: pCfg.transmission } : {}),
+      ...(pCfg.thickness !== undefined ? { thickness: pCfg.thickness } : {}),
+      ...(pCfg.ior !== undefined ? { ior: pCfg.ior } : {}),
+      ...(pCfg.attenuationColor !== undefined
+        ? { attenuationColor: new THREE.Color(pCfg.attenuationColor) }
+        : {}),
+      ...(pCfg.attenuationDistance !== undefined
+        ? { attenuationDistance: pCfg.attenuationDistance }
+        : {}),
+      ...(pCfg.sheen !== undefined ? { sheen: pCfg.sheen } : {}),
+      ...(pCfg.sheenRoughness !== undefined ? { sheenRoughness: pCfg.sheenRoughness } : {}),
+      ...(pCfg.sheenColor !== undefined ? { sheenColor: new THREE.Color(pCfg.sheenColor) } : {}),
+      ...(pCfg.iridescence !== undefined ? { iridescence: pCfg.iridescence } : {}),
+      ...(pCfg.iridescenceIOR !== undefined ? { iridescenceIOR: pCfg.iridescenceIOR } : {}),
+      ...(pCfg.iridescenceThicknessRange !== undefined
+        ? { iridescenceThicknessRange: pCfg.iridescenceThicknessRange }
+        : {}),
+      ...(pCfg.specularIntensity !== undefined
+        ? { specularIntensity: pCfg.specularIntensity }
+        : {}),
+      ...(pCfg.specularColor !== undefined
+        ? { specularColor: new THREE.Color(pCfg.specularColor) }
+        : {}),
+      ...(pCfg.envMapIntensity !== undefined ? { envMapIntensity: pCfg.envMapIntensity } : {}),
+    };
+    physicalMaterial = new THREE.MeshPhysicalMaterial(physParams);
+    material = physicalMaterial;
+  } else {
+    material = new THREE.MeshStandardMaterial(baseParams);
+  }
 
   if (arm) {
     ensureAoMapChannel(material, undefined, opts.aoChannel ?? 0);
@@ -280,6 +345,7 @@ export async function loadPbrMaterial(
 
   return {
     material,
+    ...(physicalMaterial ? { physicalMaterial } : {}),
     textures: { diffuse, normal, arm },
     manifest,
     dispose() {

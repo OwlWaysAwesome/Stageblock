@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { StageHandle, StageStats } from './stage';
 
-export type LensMode = 'sheet' | 'clay' | 'ortho' | 'bounds' | 'hud';
+export type LensMode = 'sheet' | 'clay' | 'ortho' | 'bounds' | 'hud' | 'compare';
 
 // Frozen @stageblock/layout contract (kept structurally identical with zero hard runtime dependency)
 type PlacementRelation =
@@ -24,12 +24,31 @@ interface StageblockMeta {
 export interface DirectorLensOptions {
   heroRoot?: THREE.Object3D;
   defaultMode?: LensMode | null;
+  /** Optional reference/concept image URL displayed on the right half when `?lens=compare` is active (also configurable via `?ref=<url>`). */
+  referenceImageUrl?: string;
   /** Slice roof and near enclosing walls during TOP/FRONT/SIDE ortho panels using global renderer.clippingPlanes. Also activatable via ?section=1 or ?section=true. */
   interiorSection?: boolean;
   /** Performance budget warning threshold for per-frame draw calls (default: 600). */
   maxDrawCalls?: number;
   /** Performance budget warning threshold for steady-state average FPS (default: 55). */
   minAvgFps?: number;
+}
+
+export interface BoxSummary {
+  min: [number, number, number];
+  max: [number, number, number];
+  center: [number, number, number];
+  size: [number, number, number];
+}
+
+export interface SceneBoundsSummary {
+  hero: BoxSummary;
+  content: BoxSummary;
+  camera: {
+    position: [number, number, number];
+    target: [number, number, number];
+    fov: number;
+  };
 }
 
 export interface FloatingIssue {
@@ -74,6 +93,13 @@ export interface StageblockGlobalAPI {
   audit: () => AuditReport;
   setLens: (mode: LensMode | null) => void;
   getStats: () => StageStats;
+  setView?: (
+    pos: [number, number, number],
+    target: [number, number, number],
+    opts?: { fov?: number },
+  ) => void;
+  resetView?: () => void;
+  getSceneBounds?: () => SceneBoundsSummary;
   renderFrame?: (timeSec: number) => void;
 }
 
@@ -110,7 +136,7 @@ interface AuditedEntity {
   meshes: THREE.Mesh[];
 }
 
-const VALID_MODES = new Set<LensMode>(['sheet', 'clay', 'ortho', 'bounds', 'hud']);
+const VALID_MODES = new Set<LensMode>(['sheet', 'clay', 'ortho', 'bounds', 'hud', 'compare']);
 const HUD_HEIGHT = 28;
 const AUDIT_W = 160;
 const AUDIT_H = 90;
@@ -149,6 +175,28 @@ function parseQueryInteriorSection(): boolean | undefined {
   if (normalized === '1' || normalized === 'true') return true;
   if (normalized === '0' || normalized === 'false') return false;
   return undefined;
+}
+
+function parseQueryRefUrl(): string | undefined {
+  if (typeof window === 'undefined' || !window.location) return undefined;
+  const raw = new URLSearchParams(window.location.search).get('ref');
+  return raw && raw.trim().length > 0 ? raw.trim() : undefined;
+}
+
+function summarizeBox(box: THREE.Box3): BoxSummary {
+  const c = new THREE.Vector3();
+  const s = new THREE.Vector3();
+  if (box.isEmpty()) {
+    return { min: [-5, 0, -5], max: [5, 5, 5], center: [0, 2.5, 0], size: [10, 5, 10] };
+  }
+  box.getCenter(c);
+  box.getSize(s);
+  return {
+    min: [roundNum(box.min.x, 3), roundNum(box.min.y, 3), roundNum(box.min.z, 3)],
+    max: [roundNum(box.max.x, 3), roundNum(box.max.y, 3), roundNum(box.max.z, 3)],
+    center: [roundNum(c.x, 3), roundNum(c.y, 3), roundNum(c.z, 3)],
+    size: [roundNum(s.x, 3), roundNum(s.y, 3), roundNum(s.z, 3)],
+  };
 }
 
 function getOwnMeta(obj: THREE.Object3D): StageblockMeta | undefined {
@@ -381,10 +429,42 @@ export function attachDirectorLens(
   const initialMode: LensMode | null = parseQueryLensMode() ?? opts?.defaultMode ?? null;
   const interiorSectionEnabled: boolean =
     parseQueryInteriorSection() ?? opts?.interiorSection ?? false;
+  const referenceImageUrl: string | undefined =
+    parseQueryRefUrl() ?? opts?.referenceImageUrl;
   const maxDrawCalls: number = opts?.maxDrawCalls ?? DEFAULT_MAX_DRAW_CALLS;
   const minAvgFps: number = opts?.minAvgFps ?? DEFAULT_MIN_AVG_FPS;
   let activeMode: LensMode | null = null;
   let disposed = false;
+
+  // Save initial hero camera pose for resetView()
+  stage.camera.updateMatrixWorld();
+  const initialCamPos: [number, number, number] = [
+    stage.camera.position.x,
+    stage.camera.position.y,
+    stage.camera.position.z,
+  ];
+  const initialCamFov = stage.camera.fov;
+  const initialLookDir = new THREE.Vector3();
+  stage.camera.getWorldDirection(initialLookDir);
+  const initialBoundsAtAttach = (() => {
+    const tmp = new THREE.Box3();
+    if (opts?.heroRoot) {
+      computeObjectBoxExcludingHelpers(opts.heroRoot, tmp);
+      if (!tmp.isEmpty()) return tmp;
+    }
+    return tmp;
+  })();
+  const initialTargetVec = new THREE.Vector3();
+  if (!initialBoundsAtAttach.isEmpty()) {
+    initialBoundsAtAttach.getCenter(initialTargetVec);
+  } else {
+    initialTargetVec.copy(stage.camera.position).addScaledVector(initialLookDir, 10);
+  }
+  const initialCamTarget: [number, number, number] = [
+    initialTargetVec.x,
+    initialTargetVec.y,
+    initialTargetVec.z,
+  ];
 
   // Reusable GPU resources (allocated lazily on first use)
   let heroRT: THREE.WebGLRenderTarget | null = null;
@@ -418,6 +498,7 @@ export function attachDirectorLens(
   let hudMetricsSpan: HTMLSpanElement | null = null;
   let hudModeBadge: HTMLSpanElement | null = null;
   let panelsLayer: HTMLDivElement | null = null;
+  let compareRefPanel: HTMLDivElement | null = null;
   let lastOverlayKey = '';
   let unsubTick: (() => void) | null = null;
 
@@ -1378,6 +1459,7 @@ export function attachDirectorLens(
     hudMetricsSpan = null;
     hudModeBadge = null;
     panelsLayer = null;
+    compareRefPanel = null;
     lastOverlayKey = '';
   }
 
@@ -1771,6 +1853,101 @@ export function attachDirectorLens(
     updateHudText();
   }
 
+  function ensureCompareRefPanel(W: number, H: number, W_left: number): void {
+    ensureOverlay();
+    if (!overlayRoot) return;
+    if (!compareRefPanel) {
+      compareRefPanel = document.createElement('div');
+      compareRefPanel.style.cssText = [
+        'position:absolute',
+        `top:${HUD_HEIGHT}px`,
+        'right:0',
+        'bottom:0',
+        'box-sizing:border-box',
+        'background:#0b0d12',
+        'border-left:1px solid rgba(255,255,255,0.22)',
+        'display:flex',
+        'align-items:center',
+        'justify-content:center',
+        'overflow:hidden',
+      ].join(';');
+
+      const badge = document.createElement('div');
+      badge.textContent = 'REFERENCE';
+      badge.style.cssText = [
+        'position:absolute',
+        'top:0',
+        'left:0',
+        'padding:3px 7px',
+        'background:rgba(10,12,16,0.84)',
+        'color:#f8fafc',
+        'font-size:10px',
+        'font-weight:700',
+        'line-height:1',
+        'letter-spacing:0.09em',
+        'border-right:1px solid rgba(255,255,255,0.2)',
+        'border-bottom:1px solid rgba(255,255,255,0.2)',
+        'z-index:2',
+      ].join(';');
+      compareRefPanel.appendChild(badge);
+
+      if (referenceImageUrl) {
+        const img = document.createElement('img');
+        img.src = referenceImageUrl;
+        img.alt = 'Reference comparison image';
+        img.style.cssText = 'width:100%;height:100%;object-fit:contain;display:block;';
+        compareRefPanel.appendChild(img);
+      } else {
+        const msg = document.createElement('div');
+        msg.textContent = 'Pass ?ref=<image-url> or opts.referenceImageUrl to compare';
+        msg.style.cssText = 'color:#94a3b8;font-size:11px;padding:16px;text-align:center;';
+        compareRefPanel.appendChild(msg);
+      }
+      overlayRoot.appendChild(compareRefPanel);
+    }
+    compareRefPanel.style.left = `${W_left}px`;
+    compareRefPanel.style.width = `${Math.max(1, W - W_left)}px`;
+    compareRefPanel.style.height = `${Math.max(1, H - HUD_HEIGHT)}px`;
+  }
+
+  function renderCompareFrame(): void {
+    const renderer = stage.renderer;
+    renderer.getSize(tmpSize);
+    const W = Math.max(2, Math.floor(tmpSize.x));
+    const H = Math.max(HUD_HEIGHT + 4, Math.floor(tmpSize.y));
+    const H_avail = Math.max(2, H - HUD_HEIGHT);
+    const W_left = Math.max(1, Math.floor(W / 2));
+
+    const heroPanel: PanelRect = { label: 'HERO RENDER', x: 0, y: 0, w: W_left, h: H_avail };
+    renderHeroToBlit(heroPanel);
+    const heroStatsSnapshot: StageStats = { ...stage.stats };
+
+    const prevAutoClear = renderer.autoClear;
+    renderer.getClearColor(tmpClearColor);
+    const prevClearAlpha = renderer.getClearAlpha();
+    try {
+      renderer.setRenderTarget(null);
+      renderer.setScissorTest(false);
+      renderer.setViewport(0, 0, W, H);
+      renderer.setClearColor(0x0b0d12, 1);
+      renderer.clear(true, true, true);
+
+      renderer.autoClear = false;
+      renderer.setScissorTest(true);
+      blitHeroIntoPanel(heroPanel);
+    } finally {
+      renderer.setScissorTest(false);
+      renderer.setViewport(0, 0, W, H);
+      renderer.setClearColor(tmpClearColor, prevClearAlpha);
+      renderer.autoClear = prevAutoClear;
+    }
+
+    Object.assign(stage.stats, heroStatsSnapshot);
+    syncPanelOverlays([heroPanel], H);
+    ensureCompareRefPanel(W, H, W_left);
+    updateHudText();
+  }
+
   function renderClayFullFrame(): void {
     const renderer = stage.renderer;
     renderer.getSize(tmpSize);
@@ -1854,13 +2031,80 @@ export function attachDirectorLens(
       unsubTick = stage.onTick(() => {
         updateHudText();
       });
+    } else if (activeMode === 'compare') {
+      stage.setRenderOverride(() => {
+        renderCompareFrame();
+      });
     }
+  }
+
+  function getSceneBounds(): SceneBoundsSummary {
+    const heroBox = computeContentBounds(true);
+    const contentBox = computeContentBounds(false);
+    const targetVec = new THREE.Vector3();
+    if (!heroBox.isEmpty()) {
+      heroBox.getCenter(targetVec);
+    } else {
+      targetVec.set(initialCamTarget[0], initialCamTarget[1], initialCamTarget[2]);
+    }
+    return {
+      hero: summarizeBox(heroBox),
+      content: summarizeBox(contentBox),
+      camera: {
+        position: [
+          roundNum(stage.camera.position.x, 3),
+          roundNum(stage.camera.position.y, 3),
+          roundNum(stage.camera.position.z, 3),
+        ],
+        target: [roundNum(targetVec.x, 3), roundNum(targetVec.y, 3), roundNum(targetVec.z, 3)],
+        fov: roundNum(stage.camera.fov, 2),
+      },
+    };
+  }
+
+  function setView(
+    pos: [number, number, number],
+    target: [number, number, number],
+    viewOpts?: { fov?: number },
+  ): void {
+    if (disposed) return;
+    stage.setCameraOverride({
+      position: pos,
+      target,
+      ...(viewOpts?.fov !== undefined ? { fov: viewOpts.fov } : {}),
+    });
+    if (activeMode === 'sheet') {
+      renderSheetFrame();
+    } else if (activeMode === 'ortho') {
+      renderOrthoQuadFrame();
+    } else if (activeMode === 'clay') {
+      renderClayFullFrame();
+    } else if (activeMode === 'compare') {
+      renderCompareFrame();
+    } else {
+      stage.renderHero();
+    }
+  }
+
+  function resetView(): void {
+    if (disposed) return;
+    stage.setCameraOverride(null);
+    stage.camera.position.set(initialCamPos[0], initialCamPos[1], initialCamPos[2]);
+    if (Math.abs(stage.camera.fov - initialCamFov) > 1e-4) {
+      stage.camera.fov = initialCamFov;
+      stage.camera.updateProjectionMatrix();
+    }
+    stage.camera.lookAt(initialCamTarget[0], initialCamTarget[1], initialCamTarget[2]);
+    stage.camera.updateMatrixWorld();
   }
 
   const globalApi: StageblockGlobalAPI = {
     audit,
     setLens,
     getStats: () => ({ ...stage.stats }),
+    setView,
+    resetView,
+    getSceneBounds,
     renderFrame: (timeSec: number) => stage.renderFrame(timeSec),
   };
 

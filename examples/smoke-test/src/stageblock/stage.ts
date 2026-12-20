@@ -31,6 +31,18 @@ export interface OpticalPassOptions {
   vignette?: number;
   /** Peripheral-only lateral chromatic aberration shift in UV units (default `0.0018`). */
   chroma?: number;
+  /** Post-tone-mapping saturation multiplier (`1.0` neutral, `> 1` punchier stylized color; default `1.0`). */
+  saturation?: number;
+  /** Post-tone-mapping midtone contrast multiplier (`1.0` neutral; default `1.0`). */
+  contrast?: number;
+  /** Subtle warm/cool color balance shift in `[-0.25, 0.25]` (`> 0` warmer, `< 0` cooler; default `0.0`). */
+  warmth?: number;
+}
+
+export interface CameraOverrideSpec {
+  position: [number, number, number];
+  target: [number, number, number];
+  fov?: number;
 }
 
 export interface StageHandle {
@@ -54,6 +66,8 @@ export interface StageHandle {
   onTick(fn: (dt: number, elapsed: number) => void): () => void;
   /** Override the main render hook (used by lens.ts when ?lens=sheet/clay/ortho is active). Pass null to restore default renderHero(). */
   setRenderOverride(fn: ((dt: number, elapsed: number) => void) | null): void;
+  /** Temporarily override camera pose after tick callbacks (e.g. for deterministic multi-angle inspection). Pass null to restore normal camera control. */
+  setCameraOverride(override: CameraOverrideSpec | null): void;
   /** Start the rAF loop. */
   start(): void;
   /** Pause the rAF loop without disposing renderer resources. */
@@ -75,8 +89,10 @@ export interface StageOptions {
   bloomThreshold?: number;
   bloomStrength?: number;
   bloomRadius?: number;
-  /** Optional final cinema optical pass after `OutputPass` (luma-weighted grain, vignette, peripheral lateral chromatic aberration). */
+  /** Optional final cinema optical pass after `OutputPass` (luma-weighted grain, vignette, peripheral lateral chromatic aberration, saturation/contrast/warmth). */
   optical?: boolean | OpticalPassOptions;
+  /** WebGL2 MSAA sample count for offscreen `EffectComposer` target (default `4` on WebGL2, `0` on WebGL1). */
+  msaaSamples?: number;
   shadows?: boolean;
   toneMapping?: THREE.ToneMapping;
 }
@@ -143,6 +159,9 @@ const OpticalFinishShader = {
     uGrain: { value: 0.028 },
     uVignette: { value: 0.24 },
     uChroma: { value: 0.0018 },
+    uSaturation: { value: 1.0 },
+    uContrast: { value: 1.0 },
+    uWarmth: { value: 0.0 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -157,6 +176,9 @@ const OpticalFinishShader = {
     uniform float uGrain;
     uniform float uVignette;
     uniform float uChroma;
+    uniform float uSaturation;
+    uniform float uContrast;
+    uniform float uWarmth;
     varying vec2 vUv;
 
     float sbOpticalHash(vec2 p) {
@@ -178,6 +200,19 @@ const OpticalFinishShader = {
         col.r = texture2D(tDiffuse, clamp(vUv + caShift, vec2(0.001), vec2(0.999))).r;
         col.b = texture2D(tDiffuse, clamp(vUv - caShift, vec2(0.001), vec2(0.999))).b;
       }
+
+      // Optional single-pass optical color grading (warmth, contrast, saturation)
+      if (abs(uWarmth) > 0.0001) {
+        col *= vec3(1.0 + uWarmth, 1.0 + uWarmth * 0.15, 1.0 - uWarmth);
+      }
+      if (abs(uContrast - 1.0) > 0.0001) {
+        col = (col - 0.5) * uContrast + 0.5;
+      }
+      if (abs(uSaturation - 1.0) > 0.0001) {
+        float gradeLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        col = mix(vec3(gradeLuma), col, uSaturation);
+      }
+      col = clamp(col, 0.0, 1.0);
 
       // Natural cos^4-inspired optical vignette
       if (uVignette > 0.0001) {
@@ -320,12 +355,19 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     stats.programs = renderer.info.programs ? renderer.info.programs.length : 0;
   }
 
-  // --- NaN-Safe HDR EffectComposer Post Stack ---
+  // --- NaN-Safe HDR EffectComposer Post Stack (with WebGL2 MSAA when available) ---
   const initialPixelW = Math.max(1, Math.round(viewportWidth * currentDpr));
   const initialPixelH = Math.max(1, Math.round(viewportHeight * currentDpr));
+  const isWebGL2 = Boolean(renderer.capabilities.isWebGL2);
+  const maxSamples = isWebGL2
+    ? Math.max(0, (renderer.capabilities as { maxSamples?: number }).maxSamples ?? 4)
+    : 0;
+  const requestedSamples = opts.msaaSamples !== undefined ? Math.max(0, Math.round(opts.msaaSamples)) : 4;
+  const resolvedSamples = isWebGL2 ? Math.min(requestedSamples, maxSamples) : 0;
 
   const composerTarget = new THREE.WebGLRenderTarget(initialPixelW, initialPixelH, {
     type: THREE.HalfFloatType,
+    samples: resolvedSamples,
   });
   composerTarget.texture.name = 'StageblockComposer.rt1';
 
@@ -440,6 +482,9 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     opticalPass.uniforms.uGrain.value = THREE.MathUtils.clamp(optCfg.grain ?? 0.028, 0, 0.25);
     opticalPass.uniforms.uVignette.value = THREE.MathUtils.clamp(optCfg.vignette ?? 0.24, 0, 1.0);
     opticalPass.uniforms.uChroma.value = THREE.MathUtils.clamp(optCfg.chroma ?? 0.0018, 0, 0.02);
+    opticalPass.uniforms.uSaturation.value = THREE.MathUtils.clamp(optCfg.saturation ?? 1.0, 0, 2.5);
+    opticalPass.uniforms.uContrast.value = THREE.MathUtils.clamp(optCfg.contrast ?? 1.0, 0.25, 2.5);
+    opticalPass.uniforms.uWarmth.value = THREE.MathUtils.clamp(optCfg.warmth ?? 0.0, -0.25, 0.25);
     composer.addPass(opticalPass);
   }
 
@@ -484,11 +529,29 @@ export function createStage(opts: StageOptions = {}): StageHandle {
   const savedViewport = new THREE.Vector4();
   const savedScissor = new THREE.Vector4();
 
+  let cameraOverride: CameraOverrideSpec | null = null;
+
+  function applyCameraOverrideIfActive(): void {
+    if (!cameraOverride) return;
+    const [px, py, pz] = cameraOverride.position;
+    const [tx, ty, tz] = cameraOverride.target;
+    camera.position.set(px, py, pz);
+    if (cameraOverride.fov !== undefined && Number.isFinite(cameraOverride.fov)) {
+      if (Math.abs(camera.fov - cameraOverride.fov) > 1e-4) {
+        camera.fov = THREE.MathUtils.clamp(cameraOverride.fov, 10, 120);
+        camera.updateProjectionMatrix();
+      }
+    }
+    camera.lookAt(tx, ty, tz);
+    camera.updateMatrixWorld();
+  }
+
   function renderHero(
     target?: THREE.WebGLRenderTarget | null,
     width?: number,
     height?: number,
   ): void {
+    applyCameraOverrideIfActive();
     const prevRenderToScreen = composer.renderToScreen;
     const prevRenderTarget = renderer.getRenderTarget();
     const prevScissorTest = renderer.getScissorTest();
@@ -625,6 +688,7 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     for (const fn of tickCallbacks) {
       fn(dt, elapsed);
     }
+    applyCameraOverrideIfActive();
 
     heroFlushedThisFrame = false;
     if (renderOverride) {
@@ -683,6 +747,17 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     renderOverride = fn;
   }
 
+  function setCameraOverride(override: CameraOverrideSpec | null): void {
+    cameraOverride = override
+      ? {
+          position: [override.position[0], override.position[1], override.position[2]],
+          target: [override.target[0], override.target[1], override.target[2]],
+          ...(override.fov !== undefined ? { fov: override.fov } : {}),
+        }
+      : null;
+    applyCameraOverrideIfActive();
+  }
+
   function setGtaoEnabled(enabled: boolean): void {
     if (gtaoPass) {
       gtaoPass.enabled = enabled;
@@ -713,6 +788,7 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     for (const fn of tickCallbacks) {
       fn(dt, safeTime);
     }
+    applyCameraOverrideIfActive();
 
     heroFlushedThisFrame = false;
     if (renderOverride) {
@@ -817,6 +893,7 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     renderFrame,
     onTick,
     setRenderOverride,
+    setCameraOverride,
     start,
     pause,
     dispose,

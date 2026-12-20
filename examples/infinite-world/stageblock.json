@@ -1,0 +1,26 @@
+{
+  "version": "1.0.0",
+  "blocksDir": "src/stageblock",
+  "profile": "showcase",
+  "installedBlocks": [
+    "assets",
+    "csm",
+    "foliage",
+    "fx",
+    "geo",
+    "lens",
+    "materials",
+    "portal",
+    "probes",
+    "rig",
+    "sky",
+    "splats",
+    "stage",
+    "terrain",
+    "tiles",
+    "water",
+    "weathering",
+    "webgpu",
+    "index"
+  ]
+}

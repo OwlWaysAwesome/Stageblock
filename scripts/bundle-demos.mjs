@@ -88,6 +88,15 @@ async function prepareFrozenLayoutAndViteConfig(tmpDir) {
   return viteConfigPath;
 }
 
+async function exists(p) {
+  try {
+    await fs.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function bundleDemos() {
   await fs.rm(DEMOS_OUT_ROOT, { recursive: true, force: true });
   await fs.mkdir(DEMOS_OUT_ROOT, { recursive: true });
@@ -125,6 +134,61 @@ async function bundleDemos() {
         );
       }
     }
+
+    // Also build the v0.9 Living World starter scene into demos/v09-living-world/
+    const starterDir = path.join(ROOT_DIR, 'starter');
+    const starterViteBin = path.join(starterDir, 'node_modules', '.bin', 'vite');
+    const starterOutDir = path.join(DEMOS_OUT_ROOT, 'v09-living-world');
+    console.log('[bundle-demos] Building v09-living-world (starter) ...');
+    execFileSync(starterViteBin, ['build', '--base=./'], {
+      cwd: starterDir,
+      stdio: 'pipe',
+    });
+    await fs.mkdir(starterOutDir, { recursive: true });
+    await fs.cp(path.join(starterDir, 'dist'), starterOutDir, { recursive: true });
+    const v09Rewrite = await rewriteNestedAssets(starterOutDir);
+    console.log(
+      `[bundle-demos]   Copied -> ${path.relative(ROOT_DIR, starterOutDir)} (rewrote ${v09Rewrite.totalReplacements} ref(s) across ${v09Rewrite.rewrittenFiles} file(s))`,
+    );
+
+    // Also build the v1.0 Geospatial + WebGPU/TSL showcase into demos/v10-geo-showcase/
+    const geoDir = path.join(ROOT_DIR, 'examples', 'geo-showcase');
+    const geoViteBin = path.join(geoDir, 'node_modules', '.bin', 'vite');
+    const geoOutDir = path.join(DEMOS_OUT_ROOT, 'v10-geo-showcase');
+    console.log('[bundle-demos] Building v10-geo-showcase (examples/geo-showcase) ...');
+    if (await exists(geoViteBin)) {
+      execFileSync(geoViteBin, ['build', '--base=./'], {
+        cwd: geoDir,
+        stdio: 'pipe',
+      });
+    } else {
+      const starterThreeDir = path.join(starterDir, 'node_modules', 'three');
+      const geoViteConfigPath = path.join(tmpDir, 'vite.geo-showcase.config.mjs');
+      await fs.writeFile(
+        geoViteConfigPath,
+        `export default {
+  base: './',
+  resolve: {
+    dedupe: ['three'],
+    alias: {
+      three: ${JSON.stringify(starterThreeDir)},
+    },
+  },
+};
+`,
+        'utf8',
+      );
+      execFileSync(starterViteBin, ['build', '--config', geoViteConfigPath], {
+        cwd: geoDir,
+        stdio: 'pipe',
+      });
+    }
+    await fs.mkdir(geoOutDir, { recursive: true });
+    await fs.cp(path.join(geoDir, 'dist'), geoOutDir, { recursive: true });
+    const v10Rewrite = await rewriteNestedAssets(geoOutDir);
+    console.log(
+      `[bundle-demos]   Copied -> ${path.relative(ROOT_DIR, geoOutDir)} (rewrote ${v10Rewrite.totalReplacements} ref(s) across ${v10Rewrite.rewrittenFiles} file(s))`,
+    );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -156,7 +220,7 @@ async function convertStills() {
 async function main() {
   await bundleDemos();
   await convertStills();
-  console.log('[bundle-demos] Done: 10 interactive demos + 15 WebP stills ready.');
+  console.log('[bundle-demos] Done: 10 showdown demos + v09-living-world + v10-geo-showcase + 15 WebP stills ready.');
 }
 
 main().catch((err) => {

@@ -1,7 +1,20 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
-import type { AssetManifest, PackCardResult } from './types.js';
+import {
+  MAX_KTX2_DIMENSION,
+  QUALITY_PROFILE_CONFIG,
+  encodeRawToKtx2,
+  maybeEnsureBasisTranscoderForOutDir,
+} from './ktx2.js';
+import type {
+  AssetKtx2Info,
+  AssetManifest,
+  AssetTextureFormat,
+  Ktx2Codec,
+  PackCardResult,
+  QualityProfile,
+} from './types.js';
 
 export interface PackCardOptions {
   inputPath: string;
@@ -16,6 +29,11 @@ export interface PackCardOptions {
   chromaTolerance?: number;
   /** Soft transition band above `chromaTolerance` for alpha feathering (default `0.14`). */
   chromaFeather?: number;
+  profile?: QualityProfile;
+  format?: AssetTextureFormat;
+  ktx2?: boolean;
+  codec?: Ktx2Codec;
+  maxKb?: number;
 }
 
 const NAMED_CHROMA_KEYS: Record<string, string> = {
@@ -167,7 +185,7 @@ function sanitizeCardId(raw: string): string {
   return clean || 'card';
 }
 
-function dilateOpaqueRgbIntoTransparent(
+export function dilateOpaqueRgbIntoTransparent(
   rgba: Uint8Array,
   width: number,
   height: number,
@@ -301,9 +319,25 @@ export async function packCard(options: PackCardOptions): Promise<PackCardResult
   const inputPath = path.resolve(options.inputPath);
   const outDir = path.resolve(options.outDir);
   const id = options.name ? sanitizeCardId(options.name) : sanitizeCardId(inputPath);
-  const maxSize = Math.max(16, Math.round(options.size ?? 1024));
+  const textureFormat: AssetTextureFormat =
+    options.ktx2 || options.format === 'ktx2' ? 'ktx2' : 'webp';
+  const profileCfg = options.profile ? QUALITY_PROFILE_CONFIG[options.profile] : undefined;
+  const defaultSize = profileCfg ? profileCfg.cardSize : 1024;
+  const requestedSize = Math.max(16, Math.round(options.size ?? defaultSize));
+  const maxSize =
+    textureFormat === 'ktx2'
+      ? Math.min(requestedSize, MAX_KTX2_DIMENSION)
+      : requestedSize;
   const bleedPx = Math.max(0, Math.round(options.bleedPx ?? 12));
   const alphaTest = Math.max(0.01, Math.min(0.99, options.alphaTest ?? 0.45));
+  const maxKbBytes =
+    options.maxKb !== undefined && Number.isFinite(options.maxKb) && options.maxKb > 0
+      ? Math.round(options.maxKb * 1024)
+      : Infinity;
+  const effectiveMaxBytes = Math.min(
+    maxKbBytes,
+    profileCfg ? profileCfg.budgetBytes : Infinity,
+  );
 
   const inputStat = await fs.stat(inputPath);
   const parsedChroma = options.chromaKey ? parseChromaKeyHex(options.chromaKey) : undefined;
@@ -421,32 +455,157 @@ export async function packCard(options: PackCardOptions): Promise<PackCardResult
   }
 
   await fs.mkdir(outDir, { recursive: true });
-  const cardFilename = `${id}.webp`;
+  const cardExt = textureFormat === 'ktx2' ? 'ktx2' : 'webp';
+  const cardFilename = `${id}.${cardExt}`;
   const outputPath = path.join(outDir, cardFilename);
 
-  await sharp(Buffer.from(finalData), {
-    raw: { width: finalW, height: finalH, channels: 4 },
-  })
-    .webp({ quality: 90, alphaQuality: 100 })
-    .toFile(outputPath);
+  let outBytes = 0;
+  let outW = finalW;
+  let outH = finalH;
+  let ktx2Meta: AssetKtx2Info | undefined;
 
-  const outStat = await fs.stat(outputPath);
+  if (textureFormat === 'ktx2') {
+    const requestedCodec: Ktx2Codec = options.codec ?? profileCfg?.ktx2Codec ?? 'uastc';
+    const requestedQuality = profileCfg?.ktx2Quality ?? 128;
+    const requestedRdo = profileCfg?.rdoQualityLevel ?? 1.0;
+
+    interface CardKtx2Tier {
+      dim: number;
+      codec: Ktx2Codec;
+      qualityLevel: number;
+      rdoQualityLevel: number;
+    }
+
+    const baseDim = Math.max(finalW, finalH);
+    const tiers: CardKtx2Tier[] = [
+      {
+        dim: baseDim,
+        codec: requestedCodec,
+        qualityLevel: requestedQuality,
+        rdoQualityLevel: requestedRdo,
+      },
+    ];
+
+    if (effectiveMaxBytes < Infinity) {
+      if (requestedCodec === 'uastc') {
+        tiers.push({
+          dim: baseDim,
+          codec: 'uastc',
+          qualityLevel: requestedQuality,
+          rdoQualityLevel: Math.max(2.5, requestedRdo * 2.0),
+        });
+      }
+      tiers.push({
+        dim: baseDim,
+        codec: 'etc1s',
+        qualityLevel: 112,
+        rdoQualityLevel: requestedRdo,
+      });
+      for (const candidateDim of [512, 256, 128]) {
+        if (candidateDim < baseDim) {
+          tiers.push({
+            dim: candidateDim,
+            codec: 'etc1s',
+            qualityLevel: candidateDim <= 256 ? 80 : 112,
+            rdoQualityLevel: requestedRdo,
+          });
+        }
+      }
+    }
+
+    for (let tIdx = 0; tIdx < tiers.length; tIdx++) {
+      const tier = tiers[tIdx];
+      const encoded = await encodeRawToKtx2(finalData, finalW, finalH, 4, {
+        codec: tier.codec,
+        qualityLevel: tier.qualityLevel,
+        rdoQualityLevel: tier.rdoQualityLevel,
+        mipmaps: true,
+        isYFlip: true,
+        isNormalMap: false,
+        isSrgb: true,
+        maxDim: tier.dim,
+      });
+      outBytes = encoded.bytes.byteLength;
+      outW = encoded.width;
+      outH = encoded.height;
+      ktx2Meta = {
+        codec: encoded.codec,
+        supercompression: encoded.supercompression,
+        mipmaps: encoded.mipmaps,
+      };
+      if (outBytes <= effectiveMaxBytes || tIdx === tiers.length - 1) {
+        await fs.writeFile(outputPath, encoded.bytes);
+        break;
+      }
+    }
+    await maybeEnsureBasisTranscoderForOutDir(outDir);
+  } else {
+    interface CardWebpTier {
+      dim: number;
+      quality: number;
+      alphaQuality: number;
+    }
+    const baseDim = Math.max(finalW, finalH);
+    const webpTiers: CardWebpTier[] = [{ dim: baseDim, quality: 90, alphaQuality: 100 }];
+    if (effectiveMaxBytes < Infinity) {
+      webpTiers.push(
+        { dim: baseDim, quality: 78, alphaQuality: 90 },
+        { dim: baseDim, quality: 65, alphaQuality: 85 },
+      );
+      for (const candidateDim of [512, 256, 128]) {
+        if (candidateDim < baseDim) {
+          webpTiers.push({ dim: candidateDim, quality: 72, alphaQuality: 85 });
+        }
+      }
+    }
+
+    for (let tIdx = 0; tIdx < webpTiers.length; tIdx++) {
+      const tier = webpTiers[tIdx];
+      let pipe = sharp(Buffer.from(finalData), {
+        raw: { width: finalW, height: finalH, channels: 4 },
+      });
+      if (tier.dim < baseDim) {
+        pipe = pipe.resize(tier.dim, tier.dim, { fit: 'inside', withoutEnlargement: true });
+      }
+      const { data: outBuf, info: outInfo } = await pipe
+        .webp({ quality: tier.quality, alphaQuality: tier.alphaQuality })
+        .toBuffer({ resolveWithObject: true });
+
+      outBytes = outBuf.byteLength;
+      outW = outInfo.width;
+      outH = outInfo.height;
+      if (outBytes <= effectiveMaxBytes || tIdx === webpTiers.length - 1) {
+        await fs.writeFile(outputPath, outBuf);
+        break;
+      }
+    }
+  }
+
+  if (effectiveMaxBytes < Infinity && outBytes > effectiveMaxBytes) {
+    warnings.push(
+      `Compressed card payload (${(outBytes / 1024).toFixed(1)} KB) exceeded budget (${(effectiveMaxBytes / 1024).toFixed(1)} KB) at minimum quality tier.`,
+    );
+  }
+
   const manifest: AssetManifest = {
     id,
     source: 'local',
     type: 'card',
     license: 'custom',
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(textureFormat === 'ktx2' ? { textureFormat: 'ktx2' as const } : {}),
+    ...(textureFormat === 'ktx2' && ktx2Meta ? { ktx2: ktx2Meta } : {}),
     files: {
       card: cardFilename,
     },
     metrics: {
-      totalBytes: outStat.size,
+      totalBytes: outBytes,
       textures: 1,
-      resolution: `${finalW}x${finalH}`,
+      resolution: `${outW}x${outH}`,
     },
     card: {
-      width: finalW,
-      height: finalH,
+      width: outW,
+      height: outH,
       alphaTest,
       doubleSide: true,
       shadowMode: 'alphaTest',
@@ -465,10 +624,12 @@ export async function packCard(options: PackCardOptions): Promise<PackCardResult
     outputPath,
     manifestPath,
     manifest,
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(textureFormat === 'ktx2' ? { textureFormat: 'ktx2' as const } : {}),
     beforeBytes: inputStat.size,
-    afterBytes: outStat.size,
-    width: finalW,
-    height: finalH,
+    afterBytes: outBytes,
+    width: outW,
+    height: outH,
     coveragePct,
     bleedPx,
     ...(parsedChroma ? { chromaKey: parsedChroma.hex } : {}),

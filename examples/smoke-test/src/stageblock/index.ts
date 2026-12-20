@@ -2,6 +2,7 @@ export {
   createStage,
   DEFAULT_MAX_DRAW_CALLS,
   DEFAULT_MIN_AVG_FPS,
+  type CameraOverrideSpec,
   type OpticalPassOptions,
   type StageHandle,
   type StageOptions,
@@ -77,12 +78,24 @@ export {
   type LoadFoliageCardOptions,
   type LoadModelOptions,
   type LoadPbrMaterialOptions,
+  type PhysicalMaterialOptions,
   type StageblockAssetManifest,
 } from './assets';
 
 export {
+  createMaterialRecipe,
+  applySubsurfaceWrap,
+  applySugarSparkle,
+  type MaterialRecipeKind,
+  type MaterialRecipeOptions,
+  type SubsurfaceWrapOptions,
+  type SugarSparkleOptions,
+} from './materials';
+
+export {
   attachDirectorLens,
   type AuditReport,
+  type BoxSummary,
   type DirectorLensHandle,
   type DirectorLensOptions,
   type ExposureAudit,
@@ -90,6 +103,7 @@ export {
   type FramingAudit,
   type LensMode,
   type OverlapIssue,
+  type SceneBoundsSummary,
   type StageblockGlobalAPI,
 } from './lens';
 

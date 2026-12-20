@@ -2,7 +2,13 @@ import * as THREE from 'three';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import type { StageHandle } from './stage';
 
-export type RigPreset = 'golden-hour' | 'overcast-mist' | 'nocturnal-neon' | 'gallery-matte';
+export type RigPreset =
+  | 'golden-hour'
+  | 'overcast-mist'
+  | 'nocturnal-neon'
+  | 'gallery-matte'
+  | 'stylized-daylight'
+  | 'studio-showcase';
 
 export interface CoupledRigOptions {
   preset?: RigPreset;
@@ -143,6 +149,38 @@ const RIG_PRESETS: Record<RigPreset, RigPresetConfig> = {
     envIntensity: 1.0,
     sunDiscStrength: 2.4,
     mieStrength: 0.16,
+  },
+  'stylized-daylight': {
+    sunAzimuthDeg: 34,
+    sunElevationDeg: 36,
+    sunColor: '#fff3d6',
+    sunIntensity: 3.2,
+    hemiIntensity: 0.95,
+    skyTopColor: '#2b7fff',
+    skyHorizonColor: '#ffd8c2',
+    groundColor: '#d69db8',
+    fogColor: '#f5d8dc',
+    fogDensity: 0.0022,
+    exposure: 1.04,
+    envIntensity: 1.05,
+    sunDiscStrength: 4.5,
+    mieStrength: 0.42,
+  },
+  'studio-showcase': {
+    sunAzimuthDeg: 36,
+    sunElevationDeg: 46,
+    sunColor: '#fffaf2',
+    sunIntensity: 2.8,
+    hemiIntensity: 0.92,
+    skyTopColor: '#dde4ee',
+    skyHorizonColor: '#f4f2ee',
+    groundColor: '#b8bcc4',
+    fogColor: '#eceef2',
+    fogDensity: 0.0008,
+    exposure: 1.0,
+    envIntensity: 1.05,
+    sunDiscStrength: 2.0,
+    mieStrength: 0.12,
   },
 };
 

@@ -7,19 +7,36 @@ import {
   parseArgv,
 } from './args.js';
 import { runDoctor } from './doctor.js';
+import {
+  fetchExternalAsset,
+  parseFetchSource,
+  searchAssets,
+} from './fetchers/index.js';
+import { runFetchGeoCommand } from './fetchGeo.js';
+import { generateModel } from './generateModel.js';
 import { ingestAsset } from './ingest.js';
 import { ingestSplat } from './ingestSplat.js';
+import { inspectScene, parseInspectViews } from './inspect.js';
+import { compressKtx2 } from './ktx2.js';
+import { runMcpServer } from './mcp.js';
 import { packCard } from './packCard.js';
 import { packPbr } from './packPbr.js';
-import { fetchAsset } from './polyhaven.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
-import { addBlocks, initProject } from './scaffold.js';
+import { addBlocks, createProject, initProject } from './scaffold.js';
 import {
   ASSET_TYPES,
   MOOD_PRESETS,
+  QUALITY_PROFILES,
+  type AssetTextureFormat,
   type AssetType,
+  type CreateTemplate,
+  type FetchSource,
+  type FetcherSearchResult,
+  type Ktx2Codec,
   type MoodPreset,
   type PackPbrSeamMode,
+  type PbrInferenceMode,
+  type QualityProfile,
   type SplatOutputFormat,
 } from './types.js';
 import { CLI_VERSION } from './version.js';
@@ -29,11 +46,25 @@ const VERSION = CLI_VERSION;
 const HELP_TEXT = `stageblock v${VERSION} — CC0 & hybrid 3D asset pipeline + Stage Kit CLI
 
 Usage:
-  stageblock fetch <query> [--type hdri|texture|model] [--res 1k|2k] [--out <dir>]
+  stageblock create <dir> [--template minimal|stylized|architectural]
+                          [--profile web|showcase|cinema] [--no-skill] [--force] [--json]
+  stageblock search <query> [--source polyhaven|ambientcg|sketchfab|smithsonian]
+                            [--type hdri|texture|model] [--limit <n>] [--timeout-ms <n>] [--json]
+  stageblock fetch <query> [--source polyhaven|ambientcg|sketchfab|smithsonian]
+                           [--type hdri|texture|model] [--res 1k|2k] [--out <dir>]
+                           [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc]
                            [--max-tris <n>] [--height <m>] [--mood <preset>]
                            [--max-download-mb <n>] [--timeout-ms <n>]
-                           [--node <name>] [--largest-mesh] [--unlock-border] [--json]
+                           [--node <name>] [--largest-mesh] [--unlock-border]
+                           [--search-only] [--limit <n>] [--json]
+  stageblock generate-model <image> --provider meshy|tripo|hunyuan3d
+                            [--out <dir>] [--name <id>] [--height <m>]
+                            [--max-tris <n>] [--max-tex <px>] [--mood <preset>]
+                            [--node <name>] [--largest-mesh] [--unlock-border]
+                            [--prompt <text>] [--poll-interval-ms <n>]
+                            [--timeout-ms <n>] [--keep-raw] [--json]
   stageblock ingest <input.glb|.gltf> [--out <dir>] [--name <id>] [--height <m>]
+                                      [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc]
                                       [--max-tris <n>] [--max-tex <px>] [--mood <preset>]
                                       [--node <name>] [--largest-mesh] [--unlock-border] [--json]
   stageblock ingest-splat <input.ply|.splat|.spz> [--out <dir>] [--name <id>]
@@ -41,23 +72,48 @@ Usage:
                                                   [--min-alpha 0.05] [--height <m>] [--scale <n>]
                                                   [--max-kb <n>] [--preserve-origin] [--flip-y] [--json]
   stageblock pack-card <input.png|.jpg> [--out <dir>] [--name <id>] [--size <px>]
-                                        [--bleed-px <n>] [--alpha-test <n>]
+                                        [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc]
+                                        [--max-kb <n>] [--bleed-px <n>] [--alpha-test <n>]
                                         [--chroma-key <hex>] [--chroma-tolerance <n>]
                                         [--chroma-feather <n>] [--json]
-  stageblock pack-pbr --albedo <file> (--height <file> | --auto-height) [--out <dir>]
-                      [--name <id>] [--size <px>] [--normal-strength <n>]
-                      [--roughness-min <n>] [--roughness-max <n>] [--metalness <n>]
-                      [--seam-mode toroidal|masonry|none] [--no-tile]
+  stageblock pack-pbr --albedo <file>
+                      (--height <file> | --auto-height | --estimate-normals | --decal)
+                      [--out <dir>] [--name <id>] [--size <px>]
+                      [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc]
+                      [--normal-strength <n>] [--roughness-min <n>] [--roughness-max <n>]
+                      [--metalness <n>] [--seam-mode toroidal|masonry|none] [--no-tile]
+                      [--delight] [--estimate-normals] [--decal]
+                      [--alpha <file>] [--alpha-test <n>]
+                      [--chroma-key <hex>] [--chroma-tolerance <n>] [--chroma-feather <n>]
+                      [--inference-url <url>] [--inference-mode auto|remote|local]
                       [--max-kb <n>] [--mood <preset>] [--json]
-  stageblock init [--dir <path>] [--install-skill] [--registry <dir>] [--json]
+  stageblock compress-ktx2 <input> [--out <dir>] [--name <id>]
+                                   [--profile web|showcase|cinema] [--codec etc1s|uastc]
+                                   [--size <px>] [--max-kb <n>] [--normal] [--linear]
+                                   [--flip-y] [--no-mipmaps] [--json]
+  stageblock init [--dir <path>] [--profile web|showcase|cinema] [--install-skill] [--registry <dir>] [--json]
   stageblock add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
-  stageblock doctor [--dir <path>] [--assets <dir>] [--max-assets-mb <n>] [--registry <dir>] [--json]
+  stageblock doctor [--dir <path>] [--profile web|showcase|cinema] [--assets <dir>] [--max-assets-mb <n>] [--registry <dir>] [--json]
+  stageblock inspect --url <url> [--out <dir>] [--size 1280x720]
+                     [--views hero,orbit-left,orbit-right,eye-level,closeup,sheet]
+                     [--ref <image>] [--wait-ms 1500] [--chrome <path>] [--json]
   stageblock record --url <url> --duration <sec> [--fps 30] [--size 1920x1080]
                     [--loop-overlap <sec>] [--audio <file>] [--out output.mp4]
                     [--wait-ms <n>] [--chrome <path>] [--ffmpeg <path>] [--json]
+  stageblock fetch-geo --lat <deg> --lon <deg> [--radius <m>] [--out <dir>] [--name <id>]
+                       [--provider auto|osm|google-3dtiles|cesium-ion]
+                       [--dem-provider terrarium|open-elevation|flat]
+                       [--zoom <n>] [--grid-size <n>]
+                       [--overpass-url <url>] [--dem-url <url>]
+                       [--google-api-key <key>] [--cesium-token <token>] [--cesium-asset-id <id>]
+                       [--timeout-ms <n>] [--json]
+  stageblock mcp       Start stdio MCP JSON-RPC 2.0 server exposing all Stageblock tools
 
 Mood presets:
-  golden-hour | overcast-mist | nocturnal-neon | gallery-matte
+  golden-hour | overcast-mist | nocturnal-neon | gallery-matte | stylized-daylight | studio-showcase
+
+Quality profiles (asset budgets):
+  web (4 MB) | showcase (20 MB) | cinema (60 MB)
 `;
 
 function parseAssetType(raw?: string): AssetType {
@@ -103,10 +159,86 @@ function parseSplatFormat(raw?: string): SplatOutputFormat | undefined {
   throw new Error(`Invalid --format "${raw}". Expected one of: spz, splat`);
 }
 
+function parseProfile(raw?: string): QualityProfile | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase();
+  if ((QUALITY_PROFILES as readonly string[]).includes(norm)) {
+    return norm as QualityProfile;
+  }
+  throw new Error(`Invalid --profile "${raw}". Expected one of: ${QUALITY_PROFILES.join(', ')}`);
+}
+
+function parseTextureFormat(raw?: string): AssetTextureFormat | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase();
+  if (norm === 'webp' || norm === 'ktx2') {
+    return norm;
+  }
+  throw new Error(`Invalid --format "${raw}". Expected one of: webp, ktx2`);
+}
+
+function parseKtx2Codec(raw?: string): Ktx2Codec | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase();
+  if (norm === 'etc1s' || norm === 'uastc') {
+    return norm;
+  }
+  throw new Error(`Invalid --codec "${raw}". Expected one of: etc1s, uastc`);
+}
+
+function parseTemplate(raw?: string): CreateTemplate | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase();
+  if (norm === 'minimal' || norm === 'stylized' || norm === 'architectural') {
+    return norm;
+  }
+  throw new Error(`Invalid --template "${raw}". Expected one of: minimal, stylized, architectural`);
+}
+
+function parseInferenceMode(raw?: string): PbrInferenceMode | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase();
+  if (norm === 'auto' || norm === 'remote' || norm === 'local') {
+    return norm;
+  }
+  throw new Error(`Invalid --inference-mode "${raw}". Expected one of: auto, remote, local`);
+}
+
+function formatSourceLabel(source?: FetchSource): string {
+  switch (source) {
+    case 'polyhaven':
+      return 'Poly Haven';
+    case 'ambientcg':
+      return 'ambientCG';
+    case 'sketchfab':
+      return 'Sketchfab';
+    case 'smithsonian':
+      return 'Smithsonian';
+    default:
+      return source ?? 'Poly Haven';
+  }
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function printSearchResults(result: FetcherSearchResult): void {
+  const sourceLabel = formatSourceLabel(result.source);
+  if (result.candidates.length === 0) {
+    console.log(`No ${result.type} candidates found on ${sourceLabel} for "${result.query}".`);
+    return;
+  }
+  console.log(
+    `Found ${result.candidates.length} ${result.type} candidate(s) on ${sourceLabel} for "${result.query}":`,
+  );
+  for (const c of result.candidates) {
+    const sizeInfo = c.estimatedBytes ? `, ~${formatBytes(c.estimatedBytes)}` : '';
+    const cats = c.categories.length > 0 ? `, categories=${c.categories.join(',')}` : '';
+    console.log(`  - ${c.id} (${c.name}) [${c.license}, score=${c.score}${sizeInfo}${cats}]`);
+  }
 }
 
 async function main(): Promise<void> {
@@ -114,7 +246,8 @@ async function main(): Promise<void> {
   const wantJson = rawArgs.includes('--json') || rawArgs.some((a) => a === '--json=true');
 
   try {
-    const { positionals, flags } = parseArgv(rawArgs);
+    const parsed = parseArgv(rawArgs);
+    const { positionals, flags } = parsed;
     const json = getBoolFlag(flags, 'json');
 
     if (getBoolFlag(flags, 'version') || getBoolFlag(flags, 'v')) {
@@ -132,29 +265,92 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (command === 'search') {
+      const query = positionals.slice(1).join(' ').trim();
+      if (!query) {
+        throw new Error(
+          'Missing <query>. Usage: stageblock search <query> [--source polyhaven|ambientcg|sketchfab|smithsonian] [--type hdri|texture|model] [--limit <n>]',
+        );
+      }
+      const source = parseFetchSource(getStringFlag(flags, 'source'));
+      const type = parseAssetType(getStringFlag(flags, 'type'));
+      const limit = getNumberFlag(flags, 'limit') ?? 10;
+      const timeoutMs = getNumberFlag(flags, 'timeout-ms');
+      const cacheDir = getStringFlag(flags, 'cache-dir');
+
+      const result = await searchAssets({
+        source,
+        query,
+        type,
+        limit,
+        timeoutMs,
+        cacheDir,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      printSearchResults(result);
+      return;
+    }
+
     if (command === 'fetch') {
       const query = positionals.slice(1).join(' ').trim();
       if (!query) {
-        throw new Error('Missing <query>. Usage: stageblock fetch <query> [--type hdri|texture|model]');
+        throw new Error(
+          'Missing <query>. Usage: stageblock fetch <query> [--source polyhaven|ambientcg|sketchfab|smithsonian] [--type hdri|texture|model]',
+        );
       }
+      const source = parseFetchSource(getStringFlag(flags, 'source'));
       const type = parseAssetType(getStringFlag(flags, 'type'));
+      const searchOnly = getBoolFlag(flags, 'search-only');
+      const limit = getNumberFlag(flags, 'limit');
+      const timeoutMs = getNumberFlag(flags, 'timeout-ms');
+      const cacheDir = getStringFlag(flags, 'cache-dir');
+
+      if (searchOnly) {
+        const searchRes = await searchAssets({
+          source,
+          query,
+          type,
+          limit,
+          timeoutMs,
+          cacheDir,
+        });
+        if (json) {
+          console.log(JSON.stringify(searchRes, null, 2));
+          return;
+        }
+        printSearchResults(searchRes);
+        return;
+      }
+
       const res = parseRes(getStringFlag(flags, 'res'));
       const outDir = getStringFlag(flags, 'out') ?? './assets';
+      const profile = parseProfile(getStringFlag(flags, 'profile'));
+      const format = parseTextureFormat(getStringFlag(flags, 'format'));
+      const ktx2 = getBoolFlag(flags, 'ktx2');
+      const codec = parseKtx2Codec(getStringFlag(flags, 'codec'));
       const maxTris = getNumberFlag(flags, 'max-tris');
       const height = getNumberFlag(flags, 'height');
       const mood = parseMood(getStringFlag(flags, 'mood'));
       const maxDownloadMb = getNumberFlag(flags, 'max-download-mb');
-      const timeoutMs = getNumberFlag(flags, 'timeout-ms');
       const nodeName = getStringFlag(flags, 'node');
       const largestMesh = getBoolFlag(flags, 'largest-mesh');
       const unlockBorder = getBoolFlag(flags, 'unlock-border');
-      const cacheDir = getStringFlag(flags, 'cache-dir');
 
-      const result = await fetchAsset({
+      const result = await fetchExternalAsset({
+        source,
         query,
         type,
         res,
         outDir,
+        profile,
+        format,
+        ktx2,
+        codec,
         maxTris,
         height,
         mood,
@@ -172,7 +368,8 @@ async function main(): Promise<void> {
       }
 
       if (result.status === 'NO_MATCH') {
-        console.log(`NO_MATCH: No confident ${result.type} match on Poly Haven for "${result.query}".`);
+        const sourceLabel = formatSourceLabel(result.source ?? source);
+        console.log(`NO_MATCH: No confident ${result.type} match on ${sourceLabel} for "${result.query}".`);
         if (result.topCandidates.length > 0) {
           console.log('Closest candidates:');
           for (const c of result.topCandidates) {
@@ -194,7 +391,7 @@ async function main(): Promise<void> {
       }
 
       const m = result.manifest;
-      console.log(`Fetched ${m.type} "${m.id}" (CC0) -> ${result.outputDir}`);
+      console.log(`Fetched ${m.type} "${m.id}" (${m.license}, ${formatSourceLabel(result.source ?? source)}) -> ${result.outputDir}`);
       console.log(`  Manifest: ${result.manifestPath}`);
       console.log(`  Size:     ${formatBytes(m.metrics.totalBytes)}${result.rawBytes ? ` (from ${formatBytes(result.rawBytes)})` : ''}`);
       if (m.metrics.triangles !== undefined) {
@@ -209,6 +406,74 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (command === 'generate-model') {
+      const imagePath = positionals[1];
+      if (!imagePath) {
+        throw new Error(
+          'Missing <image>. Usage: stageblock generate-model <image> --provider meshy|tripo|hunyuan3d [--out <dir>]',
+        );
+      }
+      const provider = getStringFlag(flags, 'provider');
+      const outDir = getStringFlag(flags, 'out') ?? './assets';
+      const name = getStringFlag(flags, 'name');
+      const height = getNumberFlag(flags, 'height');
+      const maxTris = getNumberFlag(flags, 'max-tris');
+      const maxTex = getNumberFlag(flags, 'max-tex');
+      const mood = parseMood(getStringFlag(flags, 'mood'));
+      const nodeName = getStringFlag(flags, 'node');
+      const largestMesh = getBoolFlag(flags, 'largest-mesh');
+      const unlockBorder = getBoolFlag(flags, 'unlock-border');
+      const prompt = getStringFlag(flags, 'prompt');
+      const pollIntervalMs = getNumberFlag(flags, 'poll-interval-ms');
+      const timeoutMs = getNumberFlag(flags, 'timeout-ms');
+      const keepRaw = getBoolFlag(flags, 'keep-raw');
+
+      const result = await generateModel({
+        imagePath,
+        provider,
+        outDir,
+        name,
+        height,
+        maxTris,
+        maxTex,
+        mood,
+        nodeName,
+        largestMesh,
+        unlockBorder,
+        prompt,
+        pollIntervalMs,
+        timeoutMs,
+        keepRaw,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      console.log(
+        `Generated & ingested "${result.manifest.id}" via ${result.provider} (task=${result.taskId}) -> ${result.outputPath}`,
+      );
+      console.log(`  Manifest: ${result.manifestPath}`);
+      console.log(
+        `  Bytes:    ${formatBytes(result.before.totalBytes)} -> ${formatBytes(result.after.totalBytes)}`,
+      );
+      console.log(`  Tris:     ${result.before.triangles} -> ${result.after.triangles}`);
+      console.log(`  Textures: ${result.before.textures} -> ${result.after.textures}`);
+      if (result.rawPath) {
+        console.log(`  Raw:      ${result.rawPath}`);
+      }
+      if (result.manifest.bounds) {
+        console.log(
+          `  Bounds:   [${result.manifest.bounds.size.join(', ')}] m (min.y=${result.manifest.bounds.min[1]})`,
+        );
+      }
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:  ${w}`);
+      }
+      return;
+    }
+
     if (command === 'ingest') {
       const inputPath = positionals[1];
       if (!inputPath) {
@@ -216,6 +481,10 @@ async function main(): Promise<void> {
       }
       const outDir = getStringFlag(flags, 'out') ?? './assets';
       const name = getStringFlag(flags, 'name');
+      const profile = parseProfile(getStringFlag(flags, 'profile'));
+      const format = parseTextureFormat(getStringFlag(flags, 'format'));
+      const ktx2 = getBoolFlag(flags, 'ktx2');
+      const codec = parseKtx2Codec(getStringFlag(flags, 'codec'));
       const height = getNumberFlag(flags, 'height');
       const maxTris = getNumberFlag(flags, 'max-tris');
       const maxTex = getNumberFlag(flags, 'max-tex');
@@ -228,6 +497,10 @@ async function main(): Promise<void> {
         inputPath,
         outDir,
         name,
+        profile,
+        format,
+        ktx2,
+        codec,
         height,
         maxTris,
         maxTex,
@@ -308,18 +581,57 @@ async function main(): Promise<void> {
       return;
     }
 
-    if (command === 'init') {
-      const dir = getStringFlag(flags, 'dir');
-      const installSkill = getBoolFlag(flags, 'install-skill');
+    if (command === 'create') {
+      const dir = positionals[1] ?? getStringFlag(flags, 'dir');
+      if (!dir) {
+        throw new Error(
+          'Missing <dir>. Usage: stageblock create <dir> [--template minimal|stylized|architectural] [--profile web|showcase|cinema]',
+        );
+      }
+      const template = parseTemplate(getStringFlag(flags, 'template'));
+      const profile = parseProfile(getStringFlag(flags, 'profile'));
+      const noSkill = getBoolFlag(flags, 'no-skill');
+      const force = getBoolFlag(flags, 'force');
       const registryDir = getStringFlag(flags, 'registry');
       const skillPath = getStringFlag(flags, 'skill');
 
-      const result = await initProject({ dir, installSkill, registryDir, skillPath });
+      const result = await createProject({
+        dir,
+        template,
+        profile,
+        installSkill: !noSkill,
+        force,
+        registryDir,
+        skillPath,
+      });
+
       if (json) {
         console.log(JSON.stringify(result, null, 2));
         return;
       }
-      console.log(`Initialized Stageblock in ${result.projectDir}`);
+      console.log(`Created Stageblock project (${result.template}, profile=${result.profile}) in ${result.projectDir}`);
+      console.log(`  Blocks:     ${result.addedBlocks.length} copied to ${result.blocksDir}`);
+      console.log(`  Vite cfg:   ${result.viteConfigPath}`);
+      if (result.installedSkillPath) {
+        console.log(`  Skill:      ${result.installedSkillPath}`);
+      }
+      console.log('Next steps: cd into the folder, run "npm install && npm run dev"');
+      return;
+    }
+
+    if (command === 'init') {
+      const dir = getStringFlag(flags, 'dir');
+      const profile = parseProfile(getStringFlag(flags, 'profile'));
+      const installSkill = getBoolFlag(flags, 'install-skill');
+      const registryDir = getStringFlag(flags, 'registry');
+      const skillPath = getStringFlag(flags, 'skill');
+
+      const result = await initProject({ dir, profile, installSkill, registryDir, skillPath });
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      console.log(`Initialized Stageblock in ${result.projectDir} (profile=${result.profile})`);
       console.log(`  Blocks dir: ${result.blocksDir}`);
       console.log(`  Config:     ${result.configPath}`);
       if (result.viteConfigPath) {
@@ -360,7 +672,12 @@ async function main(): Promise<void> {
       }
       const outDir = getStringFlag(flags, 'out') ?? './assets';
       const name = getStringFlag(flags, 'name');
+      const profile = parseProfile(getStringFlag(flags, 'profile'));
+      const format = parseTextureFormat(getStringFlag(flags, 'format'));
+      const ktx2 = getBoolFlag(flags, 'ktx2');
+      const codec = parseKtx2Codec(getStringFlag(flags, 'codec'));
       const size = getNumberFlag(flags, 'size');
+      const maxKb = getNumberFlag(flags, 'max-kb');
       const bleedPx = getNonNegativeNumberFlag(flags, 'bleed-px');
       const alphaTest = getNumberFlag(flags, 'alpha-test');
       const chromaKey = getStringFlag(flags, 'chroma-key');
@@ -371,7 +688,12 @@ async function main(): Promise<void> {
         inputPath,
         outDir,
         name,
+        profile,
+        format,
+        ktx2,
+        codec,
         size,
+        maxKb,
         bleedPx,
         alphaTest,
         chromaKey,
@@ -400,13 +722,25 @@ async function main(): Promise<void> {
       const albedoPath = getStringFlag(flags, 'albedo');
       const heightPath = getStringFlag(flags, 'height');
       const autoHeight = getBoolFlag(flags, 'auto-height');
-      if (!albedoPath || (!heightPath && !autoHeight)) {
+      const delight = getBoolFlag(flags, 'delight');
+      const estimateNormals = getBoolFlag(flags, 'estimate-normals');
+      const decal = getBoolFlag(flags, 'decal');
+      if (!albedoPath) {
         throw new Error(
-          'Missing --albedo or --height (or --auto-height). Usage: stageblock pack-pbr --albedo <file> (--height <file> | --auto-height) [--out <dir>]',
+          'Missing --albedo <file>. Usage: stageblock pack-pbr --albedo <file> (--height <file> | --auto-height | --estimate-normals | --decal) [--out <dir>]',
+        );
+      }
+      if (!heightPath && !autoHeight && !estimateNormals && !decal) {
+        throw new Error(
+          'Missing --height <file> (or pass --auto-height, --estimate-normals, or --decal to derive relief from --albedo).',
         );
       }
       const outDir = getStringFlag(flags, 'out') ?? './assets';
       const name = getStringFlag(flags, 'name');
+      const profile = parseProfile(getStringFlag(flags, 'profile'));
+      const format = parseTextureFormat(getStringFlag(flags, 'format'));
+      const ktx2 = getBoolFlag(flags, 'ktx2');
+      const codec = parseKtx2Codec(getStringFlag(flags, 'codec'));
       const size = getNumberFlag(flags, 'size');
       const normalStrength = getNumberFlag(flags, 'normal-strength');
       const roughnessMin = getNonNegativeNumberFlag(flags, 'roughness-min');
@@ -417,6 +751,18 @@ async function main(): Promise<void> {
       const seamMode: PackPbrSeamMode | undefined = seamModeFlag ?? (noTile ? 'none' : undefined);
       const maxKb = getNumberFlag(flags, 'max-kb');
       const mood = parseMood(getStringFlag(flags, 'mood'));
+      const alphaPath = getStringFlag(flags, 'alpha');
+      const alphaTest = getNonNegativeNumberFlag(flags, 'alpha-test');
+      if (alphaTest !== undefined && alphaTest > 1) {
+        throw new Error(
+          `Invalid numeric value for --alpha-test: "${alphaTest}" (must be between 0 and 1)`,
+        );
+      }
+      const chromaKey = getStringFlag(flags, 'chroma-key');
+      const chromaTolerance = getNonNegativeNumberFlag(flags, 'chroma-tolerance');
+      const chromaFeather = getNonNegativeNumberFlag(flags, 'chroma-feather');
+      const inferenceUrl = getStringFlag(flags, 'inference-url');
+      const inferenceMode = parseInferenceMode(getStringFlag(flags, 'inference-mode'));
 
       const result = await packPbr({
         albedoPath,
@@ -424,15 +770,93 @@ async function main(): Promise<void> {
         autoHeight,
         outDir,
         name,
+        profile,
+        format,
+        ktx2,
+        codec,
         size,
         normalStrength,
         roughnessMin,
         roughnessMax,
         metalness,
-        tile: seamMode !== 'none',
+        tile: seamMode !== undefined ? seamMode !== 'none' : undefined,
         seamMode,
         maxKb,
         mood,
+        delight,
+        estimateNormals,
+        decal,
+        alphaPath,
+        alphaTest,
+        chromaKey,
+        chromaTolerance,
+        chromaFeather,
+        inferenceUrl,
+        inferenceMode,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      const modeTags = [
+        result.autoHeight ? 'auto-height' : null,
+        result.delighted ? 'delighted' : null,
+        result.normalsEstimated ? 'estimated-normals' : null,
+        result.decal ? 'decal' : null,
+      ].filter((tag): tag is string => tag !== null);
+      const mapLabel = result.textureFormat === 'ktx2' ? 'KTX2' : 'WebP';
+      console.log(
+        `Packed PBR set "${result.manifest.id}" (${result.size}px${modeTags.length > 0 ? `, ${modeTags.join(', ')}` : ''}) -> ${result.outputDir}`,
+      );
+      console.log(`  Manifest:    ${result.manifestPath}`);
+      console.log(`  Size:        ${formatBytes(result.manifest.metrics.totalBytes)} (3 ${mapLabel} maps)`);
+      console.log(`  Normal Mean: RGB(${result.normalMeanRGB.join(', ')})`);
+      console.log(
+        `  Seam L/R:    ${result.seamBefore.albedo.leftRightMad} -> ${result.seamAfter.albedo.leftRightMad}`,
+      );
+      if (result.decal) {
+        console.log(
+          `  Decal:       wrap=${result.decal.wrapMode}, hasAlpha=${result.decal.hasAlpha}, coverage=${result.decal.coveragePct}%`,
+        );
+      }
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:     ${w}`);
+      }
+      return;
+    }
+
+    if (command === 'compress-ktx2' || command === 'ktx2') {
+      const inputPath = positionals[1];
+      if (!inputPath) {
+        throw new Error(
+          'Missing <input>. Usage: stageblock compress-ktx2 <input> [--out <dir>] [--name <id>] [--profile web|showcase|cinema] [--codec etc1s|uastc]',
+        );
+      }
+      const outDir = getStringFlag(flags, 'out');
+      const name = getStringFlag(flags, 'name');
+      const profile = parseProfile(getStringFlag(flags, 'profile'));
+      const codec = parseKtx2Codec(getStringFlag(flags, 'codec'));
+      const size = getNumberFlag(flags, 'size');
+      const maxKb = getNumberFlag(flags, 'max-kb');
+      const normal = getBoolFlag(flags, 'normal');
+      const linear = getBoolFlag(flags, 'linear');
+      const flipY = flags['flip-y'] !== undefined ? getBoolFlag(flags, 'flip-y') : undefined;
+      const mipmaps = getBoolFlag(flags, 'no-mipmaps') ? false : true;
+
+      const result = await compressKtx2({
+        inputPath,
+        outDir,
+        name,
+        profile,
+        codec,
+        size,
+        normal,
+        linear,
+        flipY,
+        mipmaps,
+        maxKb,
       });
 
       if (json) {
@@ -441,37 +865,94 @@ async function main(): Promise<void> {
       }
 
       console.log(
-        `Packed PBR set "${result.manifest.id}" (${result.size}px${result.autoHeight ? ', auto-height' : ''}) -> ${result.outputDir}`,
+        `Compressed KTX2 (${result.mode}, ${result.codec}/${result.supercompression}, profile=${result.profile}) -> ${result.outputPath}`,
       );
-      console.log(`  Manifest:    ${result.manifestPath}`);
-      console.log(`  Size:        ${formatBytes(result.manifest.metrics.totalBytes)} (3 WebP maps)`);
-      console.log(`  Normal Mean: RGB(${result.normalMeanRGB.join(', ')})`);
-      console.log(
-        `  Seam L/R:    ${result.seamBefore.albedo.leftRightMad} -> ${result.seamAfter.albedo.leftRightMad}`,
-      );
+      console.log(`  Bytes:    ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}`);
+      if (result.width && result.height) {
+        console.log(`  Dims:     ${result.width}x${result.height} (mips=${result.levelCount ?? 1})`);
+      }
+      if (result.manifestPath) {
+        console.log(`  Manifest: ${result.manifestPath}`);
+      }
       for (const w of result.warnings ?? []) {
-        console.log(`  Warning:     ${w}`);
+        console.log(`  Warning:  ${w}`);
       }
       return;
     }
 
     if (command === 'doctor') {
       const dir = getStringFlag(flags, 'dir');
+      const profile = parseProfile(getStringFlag(flags, 'profile'));
       const assetsDir = getStringFlag(flags, 'assets');
       const maxAssetsMb = getNumberFlag(flags, 'max-assets-mb');
       const registryDir = getStringFlag(flags, 'registry');
 
-      const result = await runDoctor({ dir, assetsDir, maxAssetsMb, registryDir });
+      const result = await runDoctor({ dir, profile, assetsDir, maxAssetsMb, registryDir });
       if (json) {
         console.log(JSON.stringify(result, null, 2));
       } else {
-        console.log(`Stageblock Doctor (v${result.cliVersion}) — ${result.status} [${result.projectDir}]`);
+        console.log(
+          `Stageblock Doctor (v${result.cliVersion}, profile=${result.profile}) — ${result.status} [${result.projectDir}]`,
+        );
         for (const c of result.checks) {
           const badge = c.status === 'pass' ? 'PASS' : c.status === 'warn' ? 'WARN' : 'FAIL';
           console.log(`  [${badge}] ${c.id}: ${c.message}`);
         }
       }
       if (result.status === 'ERROR') {
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    if (command === 'inspect') {
+      const url = getStringFlag(flags, 'url') ?? positionals[1];
+      if (!url) {
+        throw new Error(
+          'Missing --url. Usage: stageblock inspect --url <url> [--out <dir>] [--views hero,orbit-left,...] [--ref <image>]',
+        );
+      }
+      const outDir = getStringFlag(flags, 'out');
+      const { width, height } = parseVideoSize(getStringFlag(flags, 'size') ?? '1280x720');
+      const views = parseInspectViews(getStringFlag(flags, 'views'));
+      const refImagePath = getStringFlag(flags, 'ref');
+      const waitMs = getNonNegativeNumberFlag(flags, 'wait-ms');
+      const chromePath = getStringFlag(flags, 'chrome');
+
+      const result = await inspectScene({
+        url,
+        outDir,
+        width,
+        height,
+        views,
+        refImagePath,
+        waitMs,
+        chromePath,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(
+          `Stageblock Inspect — ${result.status} (${result.captures.length} view(s), ${result.size}, driver=${result.driver}) -> ${result.outDir}`,
+        );
+        for (const cap of result.captures) {
+          console.log(`  [${cap.view}] ${cap.path} (${formatBytes(cap.bytes)})`);
+        }
+        if (result.comparePath) {
+          console.log(`  [compare] ${result.comparePath}`);
+        }
+        if (result.consoleErrors.length > 0) {
+          console.log(`  Console errors: ${result.consoleErrors.length}`);
+        }
+        if (result.pageErrors.length > 0) {
+          console.log(`  Page errors:    ${result.pageErrors.length}`);
+        }
+        for (const w of result.warnings ?? []) {
+          console.log(`  Warning:        ${w}`);
+        }
+      }
+      if (result.status === 'FAIL') {
         process.exitCode = 1;
       }
       return;
@@ -521,6 +1002,30 @@ async function main(): Promise<void> {
       for (const w of result.warnings ?? []) {
         console.log(`  Warning: ${w}`);
       }
+      return;
+    }
+
+    if (command === 'fetch-geo') {
+      const result = await runFetchGeoCommand(parsed);
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      console.log(
+        `Fetched geo context "${result.id}" (provider=${result.activeProvider}, dem=${result.demProvider}${result.fallbackUsed ? ', fallback=true' : ''}) -> ${result.geoPath}`,
+      );
+      console.log(`  Manifest:  ${result.manifestPath}`);
+      console.log(
+        `  Features:  ${result.buildingCount} building(s), ${result.roadCount} road(s), ${result.waterCount} water feature(s)`,
+      );
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:   ${w}`);
+      }
+      return;
+    }
+
+    if (command === 'mcp') {
+      await runMcpServer();
       return;
     }
 

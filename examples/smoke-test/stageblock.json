@@ -1,6 +1,7 @@
 {
-  "version": "0.6.0",
+  "version": "1.0.0",
   "blocksDir": "src/stageblock",
+  "profile": "web",
   "installedBlocks": [
     "lens",
     "rig",
@@ -10,6 +11,7 @@
     "index",
     "assets",
     "foliage",
+    "materials",
     "portal",
     "sky",
     "splats"

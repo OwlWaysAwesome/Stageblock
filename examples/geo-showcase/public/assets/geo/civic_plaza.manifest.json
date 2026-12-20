@@ -1,0 +1,16 @@
+{
+  "id": "civic_plaza",
+  "source": "osm-terrarium",
+  "type": "geo",
+  "license": "ODbL-1.0 / CC0",
+  "files": {
+    "geo": "civic_plaza.geo.json"
+  },
+  "metrics": {
+    "totalBytes": 25355,
+    "buildings": 16,
+    "roads": 7,
+    "water": 1,
+    "gridSize": 33
+  }
+}

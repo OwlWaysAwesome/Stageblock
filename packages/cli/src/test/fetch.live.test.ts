@@ -7,6 +7,8 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
+import { fetchExternalAsset, searchAssets } from '../fetchers/index.js';
+import { generateModel } from '../generateModel.js';
 import { fetchAsset } from '../polyhaven.js';
 import type {
   AssetManifest,
@@ -221,4 +223,121 @@ describe('stageblock fetch (live Poly Haven)', () => {
     assert.ok(res.totalMB > 0.1);
     assert.ok(res.alternatives.length > 0 && res.alternatives.length <= 5);
   });
+
+  it('searches and fetches a 1k CC0 texture from live ambientCG open endpoint', async () => {
+    const searchRes = await searchAssets({
+      source: 'ambientcg',
+      query: 'bricks',
+      type: 'texture',
+      limit: 5,
+      cacheDir,
+    });
+    assert.equal(searchRes.status, 'OK');
+    assert.equal(searchRes.source, 'ambientcg');
+    assert.ok(searchRes.candidates.length > 0, 'Expected ambientCG search results for "bricks"');
+
+    const outDir = path.join(tmpRoot, 'ambientcg-tex-out');
+    const fetchRes = await fetchExternalAsset({
+      source: 'ambientcg',
+      query: searchRes.candidates[0].id,
+      type: 'texture',
+      res: '1k',
+      outDir,
+      cacheDir,
+    });
+    assert.equal(fetchRes.status, 'OK');
+    assert.equal(fetchRes.manifest.source, 'ambientcg');
+    assert.equal(fetchRes.manifest.license, 'CC0');
+    assert.ok(fetchRes.manifest.files.diffuse?.endsWith('_diff.webp'));
+  });
+
+  it('searches 3D models on live Smithsonian Open Access endpoint', async () => {
+    const searchRes = await searchAssets({
+      source: 'smithsonian',
+      query: 'mammoth',
+      type: 'model',
+      limit: 5,
+      cacheDir,
+    });
+    assert.equal(searchRes.status, 'OK');
+    assert.equal(searchRes.source, 'smithsonian');
+    assert.ok(searchRes.candidates.length > 0, 'Expected Smithsonian 3D model candidates');
+    assert.ok(searchRes.candidates[0].downloadUrl, 'Expected downloadUrl on Smithsonian candidate');
+  });
+
+  it(
+    'searches and fetches a model from live Sketchfab when SKETCHFAB_API_TOKEN is set',
+    { skip: !process.env.SKETCHFAB_API_TOKEN },
+    async () => {
+      const searchRes = await searchAssets({
+        source: 'sketchfab',
+        query: 'crate',
+        type: 'model',
+        limit: 3,
+        cacheDir,
+      });
+      assert.equal(searchRes.status, 'OK');
+      assert.ok(searchRes.candidates.length > 0);
+    },
+  );
+
+  it(
+    'generates a model via live Meshy when MESHY_API_KEY is set',
+    { skip: !process.env.MESHY_API_KEY },
+    async () => {
+      const imgPath = path.join(tmpRoot, 'live-meshy.png');
+      await sharp(Buffer.alloc(64 * 64 * 3, 140), {
+        raw: { width: 64, height: 64, channels: 3 },
+      })
+        .png()
+        .toFile(imgPath);
+      const res = await generateModel({
+        imagePath: imgPath,
+        provider: 'meshy',
+        outDir: path.join(tmpRoot, 'live-meshy-out'),
+      });
+      assert.equal(res.status, 'OK');
+      assert.equal(res.manifest.source, 'meshy');
+    },
+  );
+
+  it(
+    'generates a model via live Tripo when TRIPO_API_KEY is set',
+    { skip: !process.env.TRIPO_API_KEY },
+    async () => {
+      const imgPath = path.join(tmpRoot, 'live-tripo.png');
+      await sharp(Buffer.alloc(64 * 64 * 3, 140), {
+        raw: { width: 64, height: 64, channels: 3 },
+      })
+        .png()
+        .toFile(imgPath);
+      const res = await generateModel({
+        imagePath: imgPath,
+        provider: 'tripo',
+        outDir: path.join(tmpRoot, 'live-tripo-out'),
+      });
+      assert.equal(res.status, 'OK');
+      assert.equal(res.manifest.source, 'tripo');
+    },
+  );
+
+  it(
+    'generates a model via live Hunyuan3D when HUNYUAN3D_API_KEY is set',
+    { skip: !process.env.HUNYUAN3D_API_KEY },
+    async () => {
+      const imgPath = path.join(tmpRoot, 'live-hy.png');
+      await sharp(Buffer.alloc(64 * 64 * 3, 140), {
+        raw: { width: 64, height: 64, channels: 3 },
+      })
+        .png()
+        .toFile(imgPath);
+      const res = await generateModel({
+        imagePath: imgPath,
+        provider: 'hunyuan3d',
+        outDir: path.join(tmpRoot, 'live-hy-out'),
+      });
+      assert.equal(res.status, 'OK');
+      assert.equal(res.manifest.source, 'hunyuan3d');
+    },
+  );
 });

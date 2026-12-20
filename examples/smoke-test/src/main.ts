@@ -5,6 +5,7 @@ import {
   createPhysicalSky,
   createInteriorPortalController,
   createWater,
+  createMaterialRecipe,
   loadVolumetricFoliage,
   attachDirectorLens,
   loadPbrMaterial,
@@ -24,7 +25,7 @@ import {
 
 const params = new URLSearchParams(window.location.search);
 const presetParam = params.get('preset');
-const presetMode: 'golden' | 'nocturnal' | 'gallery' | 'monument' | 'portal' | 'splat' =
+const presetMode: 'golden' | 'nocturnal' | 'gallery' | 'monument' | 'portal' | 'splat' | 'candy' =
   presetParam === 'nocturnal'
     ? 'nocturnal'
     : presetParam === 'gallery'
@@ -35,7 +36,9 @@ const presetMode: 'golden' | 'nocturnal' | 'gallery' | 'monument' | 'portal' | '
           ? 'portal'
           : presetParam === 'splat'
             ? 'splat'
-            : 'golden';
+            : presetParam === 'candy'
+              ? 'candy'
+              : 'golden';
 
 const rawMaxDrawCalls = params.get('maxDrawCalls');
 const customMaxDrawCalls =
@@ -1442,6 +1445,239 @@ async function runSplatPreset(): Promise<void> {
   stage.start();
 }
 
+async function runCandyPreset(): Promise<void> {
+  // =========================================================================
+  // PRESET G (v0.7.0): STYLIZED CANDY WORLD (MSAA + MeshPhysicalMaterial Recipes)
+  // =========================================================================
+  const stage = createStage({
+    container,
+    fov: 38,
+    near: 0.15,
+    far: 200,
+    exposure: 0.96,
+    msaaSamples: 4,
+    gtao: true,
+    gtaoScale: 0.5,
+    bloom: true,
+    bloomThreshold: 1.15,
+    bloomStrength: 0.24,
+    optical: {
+      grain: 0.012,
+      vignette: 0.16,
+      chroma: 0.0009,
+      saturation: 1.12,
+      contrast: 1.05,
+      warmth: 0.025,
+    },
+    shadows: true,
+  });
+
+  const rig = createCoupledRig(stage, { preset: 'stylized-daylight', exposure: 0.94 });
+
+  // Glossy frosting terrain island with gentle undulating sugar hills
+  const islandGeo = new THREE.PlaneGeometry(52, 52, 64, 64);
+  islandGeo.rotateX(-Math.PI / 2);
+  const posAttr = islandGeo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < posAttr.count; i++) {
+    const x = posAttr.getX(i);
+    const z = posAttr.getZ(i);
+    const r = Math.hypot(x, z);
+    const poolCut = r < 4.55 ? -0.68 * (1 - (r / 4.55) * (r / 4.55)) : 0;
+    const hillBack = 2.6 * Math.exp(-((x + 6) * (x + 6) + (z + 11) * (z + 11)) / 42);
+    const hillRight = 2.1 * Math.exp(-((x - 9) * (x - 9) + (z + 9) * (z + 9)) / 36);
+    const wave = 0.22 * Math.sin(x * 0.22) * Math.cos(z * 0.2);
+    posAttr.setY(i, poolCut + hillBack + hillRight + wave * Math.min(1, r / 6));
+  }
+  islandGeo.computeVertexNormals();
+  const frostingTerrain = new THREE.Mesh(
+    islandGeo,
+    createMaterialRecipe('frosting', { color: '#fff3f8' }),
+  );
+  frostingTerrain.name = 'frosting_island';
+  frostingTerrain.receiveShadow = true;
+  setStageblockMeta(frostingTerrain, { role: 'terrain' });
+  stage.scene.add(frostingTerrain);
+  frostingTerrain.updateMatrixWorld(true);
+
+  // Reflective strawberry-syrup pool
+  const syrupPool = createWater({
+    mode: 'reflective-pool',
+    waterLevel: -0.06,
+    size: { radius: 4.35 },
+    deepColor: '#6d1b4b',
+    shallowColor: '#ff6ba9',
+    roughness: 0.05,
+    waveSpeed: 0.55,
+    waveScale: 1.4,
+    caustics: true,
+    shoreFoam: false,
+    sunDirection: rig.sunDirection,
+    sunColor: '#fff3d6',
+  });
+  syrupPool.mesh.name = 'strawberry_syrup_pool';
+  setStageblockMeta(syrupPool.mesh, { role: 'water' });
+  stage.scene.add(syrupPool.mesh);
+
+  const heroRoot = new THREE.Group();
+  heroRoot.name = 'candy_arch_hero';
+  stage.scene.add(heroRoot);
+
+  // Candy-cane striped arch spanning over the syrup pool
+  const stripeCanvas = document.createElement('canvas');
+  stripeCanvas.width = 256;
+  stripeCanvas.height = 256;
+  const ctx = stripeCanvas.getContext('2d')!;
+  ctx.fillStyle = '#fff9fa';
+  ctx.fillRect(0, 0, 256, 256);
+  ctx.fillStyle = '#ff3864';
+  for (let i = -256; i < 512; i += 64) {
+    ctx.beginPath();
+    ctx.moveTo(i, 0);
+    ctx.lineTo(i + 28, 0);
+    ctx.lineTo(i + 28 + 256, 256);
+    ctx.lineTo(i + 256, 256);
+    ctx.closePath();
+    ctx.fill();
+  }
+  const stripeTex = new THREE.CanvasTexture(stripeCanvas);
+  stripeTex.colorSpace = THREE.SRGBColorSpace;
+  stripeTex.wrapS = THREE.RepeatWrapping;
+  stripeTex.wrapT = THREE.RepeatWrapping;
+  stripeTex.repeat.set(6, 1.5);
+
+  const archCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-4.2, -0.1, -0.5),
+    new THREE.Vector3(-3.8, 3.3, -0.5),
+    new THREE.Vector3(0, 5.4, -0.5),
+    new THREE.Vector3(3.8, 3.3, -0.5),
+    new THREE.Vector3(4.2, -0.1, -0.5),
+  ]);
+  const candyArch = new THREE.Mesh(
+    new THREE.TubeGeometry(archCurve, 64, 0.42, 24, false),
+    createMaterialRecipe('glazed-candy', { color: '#ffffff', map: stripeTex }),
+  );
+  candyArch.name = 'candy_cane_arch';
+  candyArch.castShadow = true;
+  candyArch.receiveShadow = true;
+  heroRoot.add(candyArch);
+  setStageblockMeta(candyArch, {
+    role: 'hero',
+    relation: { kind: 'embeddedIn', targetName: frostingTerrain.name, depth: 0.1 },
+  });
+
+  // Hero gummy pedestal gems & hard-candy crystal flanking the arch
+  const gummySpecs: Array<{ name: string; x: number; z: number; color: string; atten: string; scale: number }> = [
+    { name: 'gummy_ruby', x: -2.9, z: 3.1, color: '#ff5268', atten: '#d61347', scale: 1.0 },
+    { name: 'gummy_tangerine', x: 2.9, z: 2.8, color: '#ff9f43', atten: '#e65c00', scale: 0.88 },
+    { name: 'gummy_mint', x: -5.4, z: -0.2, color: '#38e8b0', atten: '#009e73', scale: 0.95 },
+  ];
+  for (const g of gummySpecs) {
+    const gem = new THREE.Mesh(
+      new THREE.SphereGeometry(0.68 * g.scale, 36, 28),
+      createMaterialRecipe('gummy', { color: g.color, attenuationColor: g.atten }),
+    );
+    gem.geometry.scale(1, 1.25, 0.92);
+    gem.name = g.name;
+    gem.castShadow = true;
+    gem.receiveShadow = true;
+    heroRoot.add(gem);
+    embed(gem).into(frostingTerrain, { x: g.x, z: g.z, depth: 0.08, role: 'hero', boundsShape: 'cylinder' });
+  }
+
+  const crystalShard = new THREE.Mesh(
+    new THREE.OctahedronGeometry(0.78, 1),
+    createMaterialRecipe('hard-candy', { color: '#54d8ff', attenuationColor: '#0090ff' }),
+  );
+  crystalShard.name = 'hard_candy_crystal';
+  crystalShard.castShadow = true;
+  heroRoot.add(crystalShard);
+  embed(crystalShard).into(frostingTerrain, { x: 5.9, z: 0.45, depth: 0.12, role: 'hero', boundsShape: 'cylinder' });
+
+  // Metallic-foil wrapped bonbon on the far bank
+  const foilBonbon = new THREE.Mesh(
+    new THREE.SphereGeometry(0.62, 32, 24),
+    createMaterialRecipe('metallic-foil', { color: '#ffd166' }),
+  );
+  foilBonbon.name = 'foil_bonbon';
+  foilBonbon.castShadow = true;
+  foilBonbon.receiveShadow = true;
+  heroRoot.add(foilBonbon);
+  embed(foilBonbon).into(frostingTerrain, { x: 0.2, z: -4.9, depth: 0.08, role: 'prop', boundsShape: 'cylinder' });
+
+  // Cotton-candy trees framing the midground hills
+  const stickMat = createMaterialRecipe('glazed-candy', { color: '#fff6f0', roughness: 0.25 });
+  const cottonMat = createMaterialRecipe('cotton-candy', { color: '#ff9fd0' });
+  const blueCottonMat = createMaterialRecipe('cotton-candy', { color: '#9cdbff', sheenColor: '#e2f5ff' });
+
+  const buildCottonTree = (name: string, x: number, z: number, height: number, blue: boolean) => {
+    const group = new THREE.Group();
+    group.name = name;
+    const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.14, height, 16), stickMat);
+    stick.position.y = height * 0.5;
+    stick.castShadow = true;
+    const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(1.15, 2), blue ? blueCottonMat : cottonMat);
+    puff.geometry.scale(1.0, 1.18, 1.0);
+    puff.position.y = height + 0.55;
+    puff.castShadow = true;
+    group.add(stick, puff);
+    stage.scene.add(group);
+    embed(group).into(frostingTerrain, { x, z, depth: 0.1, role: 'foliage', boundsShape: 'cylinder' });
+  };
+  buildCottonTree('cotton_tree_west', -7.2, -5.2, 2.7, false);
+  buildCottonTree('cotton_tree_east', 7.4, -4.8, 3.0, true);
+  buildCottonTree('cotton_tree_far', -2.6, -8.5, 3.4, true);
+
+  // Scattered sugar-sparkle gumdrops around the frosting meadow
+  const gumdropGeo = new THREE.ConeGeometry(0.42, 0.62, 20);
+  const gumdropTemplate = new THREE.Mesh(
+    gumdropGeo,
+    createMaterialRecipe('sugar-sparkle', { color: '#b478ff' }),
+  );
+  const gumdrops = scatter(
+    gumdropTemplate,
+    { minX: -12, maxX: 12, minZ: -10, maxZ: 10 },
+    {
+      count: 26,
+      minSpacing: 1.9,
+      seed: 707,
+      surface: frostingTerrain,
+      heightRange: [-0.05, 3.0],
+      maxSlopeDeg: 28,
+      avoid: [heroRoot, syrupPool.mesh],
+      avoidPadding: 0.9,
+      scaleRange: [0.75, 1.35],
+      yawJitter: true,
+      alignNormal: 0.35,
+      sink: 0.06,
+      role: 'prop',
+      name: 'sugar_gumdrops',
+    },
+  );
+  stage.scene.add(gumdrops);
+
+  // Keep camera cleanly outside the hero arch/pool bounds
+  stage.camera.position.set(0.8, 3.3, 14.5);
+  const orbit = createObstacleSafeOrbit(stage.camera, stage.renderer.domElement, {
+    target: { x: 0, y: 2.1, z: -0.5 },
+    fov: 38,
+    minFloorY: 0.65,
+    minDistance: 4.0,
+    maxDistance: 28,
+  });
+  stage.onTick((dt, elapsed) => {
+    syrupPool.update(dt, elapsed);
+    orbit.update();
+  });
+
+  fitShadowFrustum(rig.sunLight, [heroRoot, gumdrops], { padding: 3.0, texelSnap: true });
+  attachDirectorLens(stage, {
+    heroRoot,
+    maxDrawCalls: customMaxDrawCalls,
+  });
+
+  stage.start();
+}
+
 const runner =
   presetMode === 'nocturnal'
     ? runNocturnalPreset
@@ -1453,6 +1689,8 @@ const runner =
           ? runPortalPreset
           : presetMode === 'splat'
             ? runSplatPreset
-            : runGoldenHourPreset;
+            : presetMode === 'candy'
+              ? runCandyPreset
+              : runGoldenHourPreset;
 
 void runner();
