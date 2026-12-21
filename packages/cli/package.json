@@ -1,6 +1,6 @@
 {
   "name": "stageblock",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Stageblock CLI for CC0 3D fetching, glTF/GLB Meshopt ingest, deterministic pack-card/pack-pbr compilers, and Stage Kit scaffolding",
   "license": "MIT",
   "keywords": [
@@ -43,20 +43,23 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "prepack": "npm run build",
-    "test": "npm run build && node --test dist/test/doctor.test.js dist/test/fetch-geo.test.js dist/test/fetch.test.js dist/test/fetchers.test.js dist/test/generate-model.test.js dist/test/geo.test.js dist/test/ingest.test.js dist/test/inspect.test.js dist/test/ktx2-profiles.test.js dist/test/mcp.test.js dist/test/pack.test.js dist/test/record.test.js dist/test/scaffold.test.js dist/test/splat.test.js dist/test/v09-blocks.test.js dist/test/v10-blocks.test.js",
+    "test": "npm run build && node --test dist/test/doctor.test.js dist/test/fetch-geo.test.js dist/test/fetch.test.js dist/test/fetchers.test.js dist/test/generate-model.test.js dist/test/geo.test.js dist/test/ingest.test.js dist/test/inspect.test.js dist/test/ktx2-profiles.test.js dist/test/mcp.test.js dist/test/pack.test.js dist/test/record.test.js dist/test/scaffold.test.js dist/test/splat.test.js dist/test/v09-blocks.test.js dist/test/v10-blocks.test.js dist/test/v20-blocks.test.js",
     "test:live": "npm run build && node --test dist/test/fetch.live.test.js"
   },
   "dependencies": {
+    "@dgreenheck/ez-tree": "^1.1.0",
     "@gltf-transform/core": "^4.1.0",
     "@gltf-transform/extensions": "^4.1.0",
     "@gltf-transform/functions": "^4.1.0",
     "ktx-parse": "^1.1.0",
     "ktx2-encoder": "^0.6.0",
     "meshoptimizer": "^0.22.0",
-    "sharp": "^0.35.0"
+    "sharp": "^0.35.0",
+    "three": "^0.188.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/three": "^0.187.0",
     "typescript": "^5.7.3"
   }
 }

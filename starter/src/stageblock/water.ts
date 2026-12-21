@@ -109,10 +109,14 @@ export interface WaterOptions {
   sunDirection?: THREE.Vector3;
   /** Optional sun color for specular highlights. */
   sunColor?: THREE.ColorRepresentation;
-  /** Optional sky horizon color for open-sea reflections. */
+  /** Optional sky horizon color for open-sea reflections (fallback when `skyTexture` is omitted). */
   skyHorizonColor?: THREE.ColorRepresentation;
-  /** Optional sky zenith color for open-sea reflections. */
+  /** Optional sky zenith color for open-sea reflections (fallback when `skyTexture` is omitted). */
   skyTopColor?: THREE.ColorRepresentation;
+  /** Optional live equirectangular HDR sky texture (e.g. `sky.skyTexture`) for physically coupled cloud & sunset reflections. */
+  skyTexture?: THREE.Texture | null;
+  /** Strength multiplier for distance-filtered GGX micro-facet sun glitter sparkles on `open-sea` (default `1.0`). */
+  glitterStrength?: number;
   /** Surface opacity (default 0.96). */
   opacity?: number;
   /** Options when `mode === 'spline-river'`. */
@@ -737,7 +741,12 @@ function createOpenSea(
   const sunColor = new THREE.Color(opts.sunColor ?? '#fff4e0');
   const skyHorizonColor = new THREE.Color(opts.skyHorizonColor ?? '#b7cde0');
   const skyTopColor = new THREE.Color(opts.skyTopColor ?? '#2f5b8c');
+  const skyTexture = opts.skyTexture ?? null;
+  const glitterStrength = Math.max(0, opts.glitterStrength ?? 1.0);
   const opacity = THREE.MathUtils.clamp(opts.opacity ?? 0.98, 0.1, 1.0);
+
+  const fallbackSkyTex = new THREE.DataTexture(new Uint8Array([128, 160, 200, 255]), 1, 1);
+  fallbackSkyTex.needsUpdate = true;
 
   const fogParsFrag = opts.fogParsFragment ?? '';
   const fogFragReplacement = opts.fogFragment ?? '#include <fog_fragment>';
@@ -752,6 +761,9 @@ function createOpenSea(
       uSunColor: { value: sunColor },
       uSkyHorizonColor: { value: skyHorizonColor },
       uSkyTopColor: { value: skyTopColor },
+      uSkyMap: { value: skyTexture ?? fallbackSkyTex },
+      uHasSkyMap: { value: skyTexture ? 1.0 : 0.0 },
+      uGlitterStrength: { value: glitterStrength },
       uWaveSpeed: { value: waveSpeed },
       uWaveScale: { value: waveScale },
       uRoughness: { value: roughness },
@@ -764,6 +776,11 @@ function createOpenSea(
       uOpacity: { value: opacity },
     },
   ]);
+  // Re-attach live texture & sunDirection references AFTER UniformsUtils.merge clones uniform descriptors
+  uniforms.uSkyMap.value = skyTexture ?? fallbackSkyTex;
+  if (opts.sunDirection) {
+    uniforms.uSunDir.value = opts.sunDirection;
+  }
   if (opts.fogUniforms) {
     for (const [k, u] of Object.entries(opts.fogUniforms)) {
       uniforms[k] = u;
@@ -853,6 +870,9 @@ function createOpenSea(
       uniform vec3 uSunColor;
       uniform vec3 uSkyHorizonColor;
       uniform vec3 uSkyTopColor;
+      uniform sampler2D uSkyMap;
+      uniform float uHasSkyMap;
+      uniform float uGlitterStrength;
       uniform float uWaveSpeed;
       uniform float uWaveScale;
       uniform float uRoughness;
@@ -881,47 +901,74 @@ function createOpenSea(
         #include <logdepthbuf_fragment>
 
         float t = uTime * uWaveSpeed;
-        vec2 microGrad = scRippleGrad( vWorldPos.xz, t, uWaveScale * 1.35 );
-        vec3 baseN = normalize( vWaveNormal );
-        vec3 N = normalize( vec3( baseN.x - microGrad.x * 1.6, max( baseN.y, 0.15 ), baseN.z - microGrad.y * 1.6 ) );
-
         vec3 toCam = cameraPosition - vWorldPos;
         float camDist = max( length( toCam ), 0.0001 );
         vec3 V = toCam / camDist;
         vec3 L = normalize( uSunDir );
 
-        // Analytical sky reflection with sun scatter
+        // Distance-filtered multi-scale capillary + sparkle wave normals (crisp near, zero alias far)
+        float detailFade = 1.0 / ( 1.0 + camDist * 0.010 );
+        vec2 microGrad = scRippleGrad( vWorldPos.xz, t, uWaveScale * 1.45 );
+        vec2 fineGrad = scRippleGrad( vWorldPos.xz * 2.7 + vec2( 11.3, -7.9 ), t * 1.28, uWaveScale * 2.2 ) * ( 0.42 * detailFade );
+        vec2 totalGrad = microGrad * ( 0.55 + 0.45 * detailFade ) + fineGrad;
+
+        vec3 baseN = normalize( vWaveNormal );
+        vec3 N = normalize( vec3( baseN.x - totalGrad.x * 1.75, max( baseN.y, 0.18 ), baseN.z - totalGrad.y * 1.75 ) );
+
+        // Live HDR equirectangular sky reflection (reflects actual clouds & twilight sky) or analytical fallback
         vec3 R = reflect( -V, N );
-        float skyT = pow( clamp( max( R.y, 0.0 ), 0.0001, 1.0 ), 0.55 );
-        vec3 skyRefl = mix( uSkyHorizonColor, uSkyTopColor, skyT );
-        float reflSun = pow( clamp( max( dot( R, L ), 0.0 ), 0.0001, 1.0 ), 24.0 );
-        skyRefl += uSunColor * reflSun * 0.45;
+        vec3 skyRefl;
+        if ( uHasSkyMap > 0.5 ) {
+          float reflY = max( R.y, 0.004 );
+          vec3 rDir = normalize( vec3( R.x, reflY, R.z ) );
+          float uRefl = atan( rDir.x, rDir.z ) * 0.15915494309 + 0.5;
+          float vRefl = asin( clamp( rDir.y, -1.0, 1.0 ) ) * 0.31830988618 + 0.5;
+          vec3 rawSky = texture2D( uSkyMap, vec2( uRefl, vRefl ) ).rgb;
+          skyRefl = vec3( scWaterSanitize( rawSky.r ), scWaterSanitize( rawSky.g ), scWaterSanitize( rawSky.b ) );
+        } else {
+          float skyT = pow( clamp( max( R.y, 0.0 ), 0.0001, 1.0 ), 0.55 );
+          skyRefl = mix( uSkyHorizonColor, uSkyTopColor, skyT );
+          float reflSun = pow( clamp( max( dot( R, L ), 0.0 ), 0.0001, 1.0 ), 24.0 );
+          skyRefl += uSunColor * reflSun * 0.45;
+        }
 
         // Subsurface crest glow + real shallow-water tint near coastline
         float sss = pow( clamp( max( dot( V, -L + N * 0.45 ), 0.0 ), 0.0001, 1.0 ), 3.0 ) * vCrest;
         float shallowMix = uHasDepth > 0.5
           ? ( 1.0 - smoothstep( 0.0, uFoamDepth * 2.8, max( vDepth, 0.0 ) ) ) * 0.55
           : 0.0;
-        vec3 waterBody = mix( uDeepColor, uShallowColor, clamp( vCrest * 0.45 + sss * 0.75 + shallowMix, 0.0, 1.0 ) );
+        vec3 waterBody = mix( uDeepColor, uShallowColor, clamp( vCrest * 0.42 + sss * 0.72 + shallowMix, 0.0, 1.0 ) );
 
         if ( uCaustics > 0.5 ) {
           float cPat = scWaterCausticPattern( vWorldPos.xz * uWaveScale * 0.65, t );
           waterBody += uShallowColor * cPat * ( 0.14 + 0.20 * shallowMix );
         }
 
-        // Physical Fresnel
+        // Physical Schlick Fresnel (F0 = 0.02 for water)
         float ndotv = clamp( dot( N, V ), 0.0001, 1.0 );
-        float fresnel = mix( 0.03, 0.92, pow( clamp( 1.0 - ndotv, 0.0001, 1.0 ), 5.0 ) );
-        fresnel *= ( 1.0 - uRoughness * 0.45 );
+        float fresnel = mix( 0.02, 0.96, pow( clamp( 1.0 - ndotv, 0.0001, 1.0 ), 5.0 ) );
+        fresnel *= ( 1.0 - uRoughness * 0.35 );
 
         vec3 col = mix( waterBody, skyRefl, fresnel );
 
-        // Coupled sun glitter path
+        // Distance-filtered dual-lobe GGX sun glitter path (broad golden sheen + pinpoint HDR sparkles)
         vec3 H = normalize( L + V );
         float ndoth = clamp( dot( N, H ), 0.0001, 1.0 );
-        float specExp = mix( 260.0, 22.0, uRoughness );
-        float specStrength = mix( 2.2, 0.35, uRoughness );
-        float sunSpec = pow( ndoth, specExp ) * specStrength * step( 0.0, L.y );
+        float distRough = clamp( camDist * 0.00065, 0.0, 0.14 );
+        float aBroad = clamp( uRoughness * 0.85 + 0.055 + distRough, 0.05, 0.55 );
+        float a2Broad = aBroad * aBroad;
+        float dBroad = ndoth * ndoth * ( a2Broad - 1.0 ) + 1.0;
+        float ggxBroad = a2Broad / ( 3.14159265 * dBroad * dBroad );
+
+        // Crisp micro-facet sun sparkle glints along the solar path
+        float aSharp = clamp( uRoughness * 0.22 + 0.016 + distRough * 0.35, 0.015, 0.18 );
+        float a2Sharp = aSharp * aSharp;
+        float dSharp = ndoth * ndoth * ( a2Sharp - 1.0 ) + 1.0;
+        float ggxSharp = a2Sharp / ( 3.14159265 * dSharp * dSharp );
+        float sparkleMask = smoothstep( 0.38, 0.88, scWaterNoise2( vWorldPos.xz * ( 4.2 * max( uWaveScale, 0.25 ) ) + vec2( t * 0.9, -t * 0.7 ) ) );
+
+        float sunVis = smoothstep( -0.02, 0.06, L.y );
+        float sunSpec = ( min( ggxBroad * 0.18, 2.4 ) + min( ggxSharp * 0.065 * ( 0.35 + 0.65 * sparkleMask ), 4.2 ) ) * uGlitterStrength * sunVis;
         col += uSunColor * sunSpec;
 
         if ( uShoreFoam > 0.5 ) {
@@ -982,6 +1029,7 @@ function createOpenSea(
       if (ownsGeometry) {
         geometry.dispose();
       }
+      fallbackSkyTex.dispose();
       material.dispose();
     },
   };

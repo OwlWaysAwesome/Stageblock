@@ -1,105 +1,91 @@
-# Stageblock (`v1.0`)
+# Stageblock (v2.0)
 
-Stageblock is an agent-native Three.js toolkit (`three@0.174` through `three@latest`) for building photorealistic, 60 fps 3D environments, real-world GIS-grounded landmarks, architectural walkthroughs, and 1080p cinema loops — complete with a standard stdio MCP server (`stageblock mcp`), keyless OSM + DEM context (`fetch-geo` + `tiles.ts`), and an opt-in WebGPU + TSL forward path (`webgpu.ts`).
+Stageblock is a Three.js toolkit for building realistic, smooth 60 FPS 3D worlds, architectural scenes, and real-world places in the browser. It works great on its own from the command line, and it works even better when paired with AI coding agents like Antigravity.
 
-**Works best with Antigravity.** Stageblock pairs directly with Antigravity's skill system (`npx stageblock init --dir . --install-skill`), native image generation for single-image delit PBR textures and chroma-keyed cutouts, and visual browser verification via `?lens=sheet` and `window.__stageblock.audit()`.
+Instead of giving you raw primitives that look flat and plastic, Stageblock handles the hard parts out of the box: cinematic game-engine lighting, Nano Banana 3 PBR textures, realistic 3D trees from EZ-Tree, sculpted rocks, animated grass, fast Retina rendering, and automated visual checks.
 
-## What Stageblock Gives You
+## What You Get in v2.0
 
-- **3-tier asset pipeline (`stageblock` CLI):**
-  - **Tier 1 (CC0 Scans):** Fetch Poly Haven HDRIs, 1K/2K WebP PBR texture sets, and Meshopt-decimated GLBs within configurable download budgets (`fetch`).
-  - **Tier 2 (Delit AI Textures & Cutouts):** Turn a single flat, shadowless AI albedo into a pixel-locked, masonry-aligned WebP PBR set (`pack-pbr --auto-height --seam-mode masonry --max-kb`), and convert solid-background PNG/JPG cutouts into halo-free alpha cards (`pack-card --chroma-key #ff00ff`).
-  - **Tier 3 (Opt-in Gaussian Splats):** Compress `.ply`, `.splat`, and `.spz` scans into compact Niantic `.spz` v2 assets (`ingest-splat`) that integrate with hardware depth testing and `stageblock doctor` budgets.
-- **19 copy-in Stage Kit TypeScript modules (`src/stageblock/`):** Zero extra runtime dependencies beyond `three`. Includes WebGL2 MSAA post-processing, GTAO, Linear-HDR DOF, and 3D LUT optical grading (`stage.ts`), `MeshPhysicalMaterial` stylized/photoreal recipes (`materials.ts`), physical Rayleigh + Mie + Ozone skies with volumetric clouds (`sky.ts`), cascaded shadow maps (`csm.ts`), interior reflection probes (`probes.ts`), GPU instanced particles (`fx.ts`), procedural arches/moldings/CSG/trees (`geo.ts`), splatmap/spline-carved terrain (`terrain.ts`), real-world OSM + DEM + 3D Tiles context (`tiles.ts`), opt-in `three/webgpu` + TSL forward path (`webgpu.ts`), HDRI/stylized/studio lighting rigs (`rig.ts`), zero-pop portals (`portal.ts`), weathering (`weathering.ts`), spline rivers & waterfalls (`water.ts`), volumetric foliage (`foliage.ts`), manifest loaders (`assets.ts`), WebGL2 Gaussian Splats (`splats.ts`), and Director's Lens (`lens.ts`).
-- **Stdio MCP Server (`stageblock mcp`):** Exposes 8 structured JSON-RPC 2.0 tools (`create_project`, `search_assets`, `generate_3d_model`, `compile_pbr`, `inspect_views`, `audit_scene`, `compare_reference`, `record_video`) returning typed `structuredContent` alongside inline rendered PNG screenshot blocks.
-- **Real-World Geospatial & Photogrammetry Context (`fetch-geo` + `tiles.ts`):** Keyless OpenStreetMap building footprints/heights, roads, water, and Terrarium/Open-Elevation DEM terrain out of the box, with optional `GOOGLE_3D_TILES_API_KEY` / `CESIUM_ION_TOKEN` probing and automatic keyless OSM + DEM fallback.
-- **Opt-In WebGPU + TSL Forward Path (`webgpu.ts`):** Runtime `detectWebGpuCapability()`, `createForwardStage()` (WebGL2 default; opt-in `?renderer=webgpu` or `preferWebGpu: true`), `createTslPbrMaterial()`, and `attachWebGpuDirectorApi()` alongside zero-regression WebGL2 Stage Kit modules.
-- **Deterministic spatial layout (`@stageblock/layout`):** Semantic placement helpers (`place`, `align`, `span`, `embed`, `scatter`), tight directional shadow frustum fitting, and obstacle/ceiling-safe `OrbitControls`.
-- **Autonomous multi-angle inspection & cinema export:** Scaffold a full project in one step (`stageblock create --template stylized --profile showcase`), capture 6 angles + side-by-side reference comparison (`stageblock inspect --ref .stageblock/reference.png`), audit quality-profile budgets (`web: 4 MB`, `showcase: 20 MB`, `cinema: 60 MB`) with `stageblock doctor`, enforce the 10-dimension `>= 9/10` Art-Director loop in `SKILL.md`, and render deterministic broadcast-safe 1080p H.264 High MP4 loops with `stageblock record`.
+- **Cinematic game-engine lighting out of the box:** Every scene starts with physical sky lighting, an automatic cool sky-bounce fill light, a grazing rim light, warm highlight halation, filmic color grading, and AgX tone mapping. It looks rich and dramatic on frame 1 without heavy setup.
+- **Smooth 60 FPS on Retina displays:** Uses a fast 5-pass Dual-Kawase bloom fused into one final grading pass (7 total passes instead of 23), avoids double-MSAA waste, and skips distant texture detail fetches with branch-safe `textureGrad` LOD.
+- **AI textures with Nano Banana 3 (`generate-pbr`):** Generate seamless, weathered PBR materials (color, normal, roughness, and ambient occlusion) for any surface, big or small, using `gemini-nano-banana-3` with automatic fallback to earlier Nano Banana models. If no image model is available, Stageblock falls back cleanly to built-in procedural weathering shaders.
+- **Realistic 3D trees from EZ-Tree (`eztree.dev`):** Fetch any of 15 realistic tree and bush presets (Oak, Ash, Aspen, Pine, and Bushes) offline with zero API keys using `stageblock fetch --source eztree`. Render whole forests in 2 GPU draw calls with backlit leaves, wind motion, and dappled leaf shadows.
+- **No plastic background props:** Includes sculpted coastal boulders and concrete tetrapods (`createSculptedRockGeometry`), real-world edge wear (`applyRealWorldWear`), 3D curved sunlit grass (`createProceduralGrassField`), and an automatic audit that flags untextured flat props down to 0.45 m.
+- **Real-world maps and terrain (`fetch-geo`):** Pull real OpenStreetMap buildings, roads, water, and elevation data for any latitude and longitude with no API key required.
+- **19 copy-in Stage Kit blocks (`src/stageblock/`):** Zero runtime dependencies outside of `three`. Includes WebGL2 post-processing, an opt-in WebGPU + TSL path, live sky-reflecting water, volumetric clouds, cascaded shadows, GPU particles, Gaussian Splats, and the Director Lens (`?lens=hud`, `?lens=sheet`).
+- **Built-in MCP server (`stageblock mcp`):** Exposes 9 structured tools (`create_project`, `search_assets`, `generate_3d_model`, `generate_pbr`, `compile_pbr`, `inspect_views`, `audit_scene`, `compare_reference`, `record_video`) with inline PNG screenshots for AI agents.
+- **Visual inspection and video export:** Capture 6 camera angles at Retina 2x DPR plus a side-by-side comparison against your reference image (`stageblock inspect`), verify asset budgets (`stageblock doctor`), and render smooth 1080p MP4 videos (`stageblock record`).
 
-## Quick Start (`npx`)
+## Quick Start
 
-From any Vite + TypeScript + Three.js project:
+Create a ready-to-run Vite + TypeScript + Three.js project in one command:
 
 ```bash
-# One-command fresh project with all 19 Stage Kit modules + SKILL.md + Vite dedupe
 npx stageblock create ./my-world --template stylized --profile showcase
+cd my-world
+npm install
+npm run dev
+```
 
-# Or initialize inside an existing Vite + TypeScript + Three.js project
+Or add Stageblock to an existing Vite + Three.js project:
+
+```bash
 npx stageblock init --dir . --profile showcase --install-skill
 npx stageblock add --all --dir .
 npm install three
-
-# Tier 1: Fetch CC0 HDRIs, 1K WebP PBR maps, and Meshopt-decimated GLBs from Poly Haven
-npx stageblock fetch "golden sunset" --type hdri --res 1k --out public/assets --json
-npx stageblock fetch "travertine" --type texture --res 1k --out public/assets --json
-npx stageblock fetch "boulder" --type model --max-tris 3000 --height 1.8 --largest-mesh --out public/assets --json
-
-# Tier 2: Compile solid-background AI cutouts (--chroma-key) and single-image delit PBR (--auto-height + masonry + max-kb)
-npx stageblock pack-card ./raw/fern_magenta.jpg --chroma-key #ff00ff --name fern_card --out public/assets --json
-npx stageblock pack-pbr --albedo ./raw/red_sandstone.png --auto-height --name sandstone --seam-mode masonry --max-kb 350 --out public/assets --json
-
-# Tier 3 (opt-in): Ingest static photogrammetry scans (.ply/.splat/.spz) into compact Niantic .spz v2
-npx stageblock ingest-splat ./raw/statue.ply --name statue --height 2.4 --max-splats 120000 --max-kb 1200 --out public/assets --json
-
-# Fetch real-world OSM buildings + DEM elevation terrain into a self-contained .geo.json manifest
-npx stageblock fetch-geo --lat 47.6062 --lon -122.3321 --radius 200 --out public/assets/geo --name civic_plaza --json
-
-# Start the stdio MCP server (8 tools with structured JSON + inline PNG screenshots)
-npx stageblock mcp
-
-# Verify Vite dedupe, synced Stage Kit blocks, manifest integrity, and profile asset budget
-npx stageblock doctor --dir . --json
-
-# Capture 6 multi-angle views + side-by-side reference comparison + audit() JSON + console errors
-npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect --ref .stageblock/reference.png --json
-
-# Render deterministic broadcast-safe 1080p H.264 High video (with optional seamless loop & audio)
-npx stageblock record --url http://localhost:4173/ --duration 12 --fps 30 --size 1920x1080 --loop-overlap 0.6 --out hero.mp4
 ```
 
-Load any emitted `*.manifest.json` in one line via `./stageblock/assets` (`loadPbrMaterial`, `loadFoliageCard`, `loadModel`, `resolveHdriUrl`), `./stageblock/foliage` (`loadVolumetricFoliage`), or `./stageblock/splats` (`loadSplat`). Open `?lens=sheet` in the browser and run `window.__stageblock.audit()` to verify exposure, geometry grounding, overlapping bounds, framing, and frame-time budgets in a single pass.
+### Common Commands
 
-## Published Packages
+```bash
+# Generate a seamless weathered PBR texture using Nano Banana 3 (requires GEMINI_API_KEY)
+npx stageblock generate-pbr "weathered coastal cedar bench planks with sun bleach" --name bench_wood --profile showcase --out public/assets --json
 
-- [`stageblock`](https://www.npmjs.com/package/stageblock) ([packages/cli/](packages/cli/)): CLI (`init`, `add`, `doctor`, `fetch`, `pack-card`, `pack-pbr`, `ingest`, `ingest-splat`, `record`) and bundled copy-in Stage Kit registry ([registry/blocks/](registry/blocks/))
-- [`@stageblock/layout`](https://www.npmjs.com/package/@stageblock/layout) ([packages/layout/](packages/layout/)): Deterministic semantic placement (`place`, `align`, `span`, `embed`, `scatter`), shadow frustum fitting, and obstacle/ceiling-safe OrbitControls
-- [skills/stageblock/SKILL.md](skills/stageblock/SKILL.md): Agent operating manual installed via `npx stageblock init --install-skill`
-- [apps/showcase/](apps/showcase/): Interactive 5-scene side-by-side showdown viewer (`Compare`, `Live 3D`, `Contact Sheet`)
+# Turn any local AI image into a seamless PBR material (color + normal + ARM)
+npx stageblock pack-pbr --albedo ./raw/concrete.png --auto-height --delight --seam-mode toroidal --name concrete --out public/assets --json
 
-## Local Clone & Monorepo Development
+# Fetch realistic 3D trees and bushes from eztree.dev (offline, keyless, MIT license)
+npx stageblock search "oak" --source eztree --type model --json
+npx stageblock fetch "Oak Medium" --source eztree --type model --height 8.5 --seed 101 --name coastal_oak --out public/assets --json
+
+# Fetch CC0 HDRIs, PBR scans, and 3D models from Poly Haven or ambientCG
+npx stageblock fetch "golden sunset" --type hdri --res 1k --out public/assets --json
+npx stageblock fetch "worn asphalt" --source polyhaven --type texture --res 2k --out public/assets --json
+
+# Pull real-world OpenStreetMap buildings and terrain elevation
+npx stageblock fetch-geo --lat 47.6062 --lon -122.3321 --radius 200 --out public/assets/geo --name plaza --json
+
+# Run visual and performance checks at Retina 2x DPR
+npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect --ref .stageblock/reference.png --dpr 2 --json
+
+# Check project health, synced blocks, and asset size budgets
+npx stageblock doctor --dir . --json
+
+# Export a smooth 1080p MP4 video loop
+npx stageblock record --url http://localhost:4173/ --duration 12 --fps 30 --size 1920x1080 --loop-overlap 0.6 --out hero.mp4
+
+# Start the stdio MCP server for AI agents
+npx stageblock mcp
+```
+
+Open `/?lens=hud` in your browser to see live FPS, GPU render time, draw calls, and grounding checks, or `/?lens=sheet` for a multi-angle contact sheet. The default `/` view stays completely clean with zero UI overlays.
+
+## Packages
+
+- [`stageblock`](https://www.npmjs.com/package/stageblock) (`packages/cli/`): The CLI, MCP server, Nano Banana 3 PBR generator, EZ-Tree fetcher, asset compilers, and all 19 copy-in Stage Kit TypeScript blocks.
+- [`@stageblock/layout`](https://www.npmjs.com/package/@stageblock/layout) (`packages/layout/`): Simple helpers for placing objects on surfaces (`place`, `align`, `span`, `embed`), natural Poisson-disk scattering (`scatter`), shadow frustum fitting, and collision-safe camera controls.
+- [`skills/stageblock/SKILL.md`](skills/stageblock/SKILL.md): The step-by-step guide installed into projects via `--install-skill` so AI agents build scenes with realistic materials, trees, lighting, and 60 FPS performance.
+
+## Local Development
 
 ```bash
 git clone https://github.com/OwlWaysAwesome/Stageblock.git
 cd Stageblock
-
-# Install dependencies, build both packages, and run fast offline unit/integration tests
 npm install
 npm run build
 npm test
-
-# Verify Three.js compatibility against both pinned 0.174.0 and three@latest
-npm run test:three-compat
-
-# Optional: run live Poly Haven API integration tests
-npm run test:live
-
-# Bundle all 10 frozen showdown scenes + 15 WebP stills and launch the interactive showcase
-npm run bundle:demos
-npm run showcase:dev
+npm run starter:build
 ```
-
-## Repository Layout
-
-- `packages/cli/`: `stageblock` CLI (`mcp`, `fetch-geo`, `create`, `init`, `add`, `search`, `fetch`, `generate-model`, `ingest`, `ingest-splat`, `pack-card`, `pack-pbr`, `compress-ktx2`, `doctor`, `inspect`, `record`) and bundled copy-in Stage Kit registry ([registry/blocks/](registry/blocks/))
-- `packages/layout/`: `@stageblock/layout` spatial engine (`anchor: 'origin'`, `boundsShape: 'cylinder'`, `excludeFromGtao`, `maxCeilingY` orbit) and tests
-- `registry/blocks/`: 19 copy-in Stage Kit TypeScript modules (`stage.ts`, `rig.ts`, `sky.ts`, `csm.ts`, `probes.ts`, `terrain.ts`, `tiles.ts`, `fx.ts`, `geo.ts`, `portal.ts`, `weathering.ts`, `water.ts`, `foliage.ts`, `assets.ts`, `materials.ts`, `splats.ts`, `lens.ts`, `webgpu.ts`, `index.ts`)
-- `skills/stageblock/`: Agent skill definition
-- `apps/showcase/` & `scripts/bundle-demos.mjs`: Static deploy-ready launch showcase (v1.0 Geo + WebGPU, v0.9 Living World, 5-scene showdown) and demo bundler
-- `examples/geo-showcase/`: v1.0 Real-World GIS (`tiles.ts`) + opt-in WebGPU/TSL (`?renderer=webgpu`) Civic Plaza showcase
-- `examples/smoke-test/`: Multi-preset verification scenes (`golden-hour`, `nocturnal`, `gallery`, long-range `monument`, walkable `portal`, and Tier 3 `splat`)
-- `gauntlet/`: Frozen 5-scene clean-room benchmark (`gauntlet/prompts.md`, `gauntlet/baseline/*`, `gauntlet/stagecraft/*`, `gauntlet/stagecraft-v2/*`, `gauntlet/SHOWDOWN_V2_RESULTS.md`)
-- `starter/`: Pinned minimal Vite + TypeScript + Three.js starter template
 
 ## License
 

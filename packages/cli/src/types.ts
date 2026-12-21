@@ -3,6 +3,7 @@ export type AssetSource =
   | 'ambientcg'
   | 'sketchfab'
   | 'smithsonian'
+  | 'eztree'
   | 'meshy'
   | 'tripo'
   | 'hunyuan3d'
@@ -13,19 +14,21 @@ export const ASSET_SOURCES: readonly AssetSource[] = [
   'ambientcg',
   'sketchfab',
   'smithsonian',
+  'eztree',
   'meshy',
   'tripo',
   'hunyuan3d',
   'local',
 ] as const;
 
-export type FetchSource = 'polyhaven' | 'ambientcg' | 'sketchfab' | 'smithsonian';
+export type FetchSource = 'polyhaven' | 'ambientcg' | 'sketchfab' | 'smithsonian' | 'eztree';
 
 export const FETCH_SOURCES: readonly FetchSource[] = [
   'polyhaven',
   'ambientcg',
   'sketchfab',
   'smithsonian',
+  'eztree',
 ] as const;
 
 export type ModelProviderName = 'meshy' | 'tripo' | 'hunyuan3d';
@@ -39,7 +42,7 @@ export const MODEL_PROVIDERS: readonly ModelProviderName[] = [
 export type PbrInferenceMode = 'auto' | 'remote' | 'local';
 export type AssetType = 'model' | 'texture' | 'hdri';
 export type ManifestAssetType = AssetType | 'card' | 'splat' | 'geo';
-export type AssetLicense = 'CC0' | 'custom';
+export type AssetLicense = 'CC0' | 'MIT' | 'custom';
 export type MoodPreset =
   | 'golden-hour'
   | 'overcast-mist'

@@ -34,6 +34,10 @@ export interface ExternalFetchOptions extends FetchOptions {
   format?: AssetTextureFormat;
   ktx2?: boolean;
   codec?: Ktx2Codec;
+  /** Optional custom output slug/name (supported by eztree & generators). */
+  name?: string;
+  /** Optional deterministic RNG seed for procedural sources such as eztree. */
+  seed?: number;
 }
 
 export interface AssetFetcherAdapter {

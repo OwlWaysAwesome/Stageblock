@@ -9,6 +9,7 @@ import {
   searchAssets,
 } from './fetchers/index.js';
 import { generateModel } from './generateModel.js';
+import { generatePbr } from './generatePbr.js';
 import { composeSideBySideCompare, inspectScene } from './inspect.js';
 import { packPbr } from './packPbr.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
@@ -141,15 +142,15 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'search_assets',
     description:
-      'Search CC0/open 3D models, PBR textures, and HDRIs across Poly Haven, ambientCG, Sketchfab, and Smithsonian, with optional fetch & ingest.',
+      'Search CC0/MIT/open 3D models, realistic trees (EZ-Tree / eztree.dev), PBR textures, and HDRIs across Poly Haven, ambientCG, Sketchfab, Smithsonian, and EZ-Tree, with optional fetch & ingest.',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Search query string.' },
+        query: { type: 'string', description: 'Search query string (e.g. "Oak Medium", "coastal pine", "worn asphalt").' },
         source: {
           type: 'string',
           enum: [...FETCH_SOURCES],
-          description: 'External asset repository source (default: polyhaven).',
+          description: 'Asset repository source (default: polyhaven; use "eztree" for realistic 3D trees & bushes from eztree.dev).',
         },
         type: {
           type: 'string',
@@ -160,9 +161,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         fetch: {
           type: 'boolean',
           default: false,
-          description: 'When true, download and ingest the best match into outDir.',
+          description: 'When true, download/generate and ingest the best match into outDir.',
         },
         outDir: { type: 'string', description: 'Output asset directory when fetch=true (default: ./assets).' },
+        name: { type: 'string', description: 'Optional output asset slug/name when fetch=true (e.g. "coastal_oak_a").' },
+        seed: { type: 'number', description: 'Optional deterministic RNG seed for procedural tree variations (source="eztree").' },
         res: { type: 'string', enum: ['1k', '2k'], description: 'Target texture/HDRI resolution.' },
         profile: {
           type: 'string',
@@ -203,6 +206,36 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         timeoutMs: { type: 'number', description: 'Provider generation timeout in ms.' },
       },
       required: ['imagePath', 'provider'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'generate_pbr',
+    description:
+      'Generate a seamless weathered PBR material using Nano Banana latest (Gemini image generation) and compile it via pack-pbr (--auto-height --delight --seam-mode toroidal). Returns status="UNAVAILABLE" with fallback="shader" when no image model is available.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Detailed real-world surface description to synthesize.' },
+        outDir: { type: 'string', description: 'Output directory (default: ./assets).' },
+        name: { type: 'string', description: 'Output material identifier.' },
+        model: { type: 'string', description: 'Optional Gemini/Nano Banana model ID override (default: gemini-nano-banana-3, with automatic fallback to 2.1 / 3.1-flash-image).' },
+        size: { type: 'number', description: 'Output square texture resolution in pixels.' },
+        profile: { type: 'string', enum: [...QUALITY_PROFILES], description: 'Quality profile.' },
+        format: { type: 'string', enum: ['webp', 'ktx2'], description: 'Output texture format.' },
+        ktx2: { type: 'boolean', description: 'Encode textures as KTX2.' },
+        codec: { type: 'string', enum: ['etc1s', 'uastc'], description: 'KTX2 Basis codec.' },
+        seamMode: { type: 'string', enum: ['toroidal', 'masonry', 'none'], description: 'Seam blending strategy.' },
+        normalStrength: { type: 'number', description: 'Normal map relief strength.' },
+        roughnessMin: { type: 'number', description: 'Minimum derived roughness in [0, 1].' },
+        roughnessMax: { type: 'number', description: 'Maximum derived roughness in [0, 1].' },
+        metalness: { type: 'number', description: 'Uniform metalness value in [0, 1].' },
+        mood: { type: 'string', enum: [...MOOD_PRESETS], description: 'Target mood preset for albedo clamping.' },
+        maxKb: { type: 'number', description: 'Target total output byte budget in KB.' },
+        decal: { type: 'boolean', description: 'Compile as non-tiling decal.' },
+        chromaKey: { type: 'string', description: 'Optional chroma key hex color for decals.' },
+      },
+      required: ['prompt'],
       additionalProperties: false,
     },
   },
@@ -585,6 +618,8 @@ async function executeToolCall(
     const maxTris = getOptNumber(args, 'maxTris');
     const height = getOptNumber(args, 'height');
     const maxDownloadMb = getOptNumber(args, 'maxDownloadMb');
+    const assetName = getOptString(args, 'name');
+    const seed = getOptNumber(args, 'seed');
 
     if (!doFetch) {
       const result = await searchAssets({
@@ -609,6 +644,8 @@ async function executeToolCall(
       height,
       maxDownloadMb,
       env,
+      ...(assetName ? { name: assetName } : {}),
+      ...(seed !== undefined ? { seed } : {}),
     });
     return makeToolSuccess(result as unknown as Record<string, unknown>);
   }
@@ -640,6 +677,50 @@ async function executeToolCall(
       keepRaw,
       pollIntervalMs,
       timeoutMs,
+      env,
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  if (name === 'generate_pbr') {
+    const prompt = getReqString(args, 'prompt');
+    const outDir = getOptString(args, 'outDir') ?? './assets';
+    const assetName = getOptString(args, 'name');
+    const model = getOptString(args, 'model');
+    const size = getOptNumber(args, 'size');
+    const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
+    const format = getOptEnum<AssetTextureFormat>(args, 'format', ['webp', 'ktx2']);
+    const ktx2 = getOptBool(args, 'ktx2');
+    const codec = getOptEnum<Ktx2Codec>(args, 'codec', ['etc1s', 'uastc']);
+    const seamMode = getOptEnum<PackPbrSeamMode>(args, 'seamMode', ['toroidal', 'masonry', 'none']);
+    const normalStrength = getOptNumber(args, 'normalStrength');
+    const roughnessMin = getOptNumber(args, 'roughnessMin');
+    const roughnessMax = getOptNumber(args, 'roughnessMax');
+    const metalness = getOptNumber(args, 'metalness');
+    const mood = getOptEnum<MoodPreset>(args, 'mood', MOOD_PRESETS);
+    const maxKb = getOptNumber(args, 'maxKb');
+    const decal = getOptBool(args, 'decal');
+    const chromaKey = getOptString(args, 'chromaKey');
+
+    const result = await generatePbr({
+      prompt,
+      outDir,
+      name: assetName,
+      model,
+      size,
+      profile,
+      format,
+      ktx2,
+      codec,
+      seamMode,
+      normalStrength,
+      roughnessMin,
+      roughnessMax,
+      metalness,
+      mood,
+      maxKb,
+      decal,
+      chromaKey,
       env,
     });
     return makeToolSuccess(result as unknown as Record<string, unknown>);

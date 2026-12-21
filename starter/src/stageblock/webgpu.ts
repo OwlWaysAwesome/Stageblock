@@ -703,6 +703,8 @@ export async function createWebGpuStage(
     programs: 0,
     rafFrameMs: 16.67,
     cpuRenderMs: 0,
+    gpuRenderMs: null,
+    pixelRatio: currentDpr,
     avgFps: 60,
     p5Fps: 60,
   };

@@ -54,12 +54,13 @@ export interface StageblockAssetManifest {
     | 'ambientcg'
     | 'sketchfab'
     | 'smithsonian'
+    | 'eztree'
     | 'meshy'
     | 'tripo'
     | 'hunyuan3d'
     | 'local';
   type: 'model' | 'texture' | 'hdri' | 'card' | 'splat';
-  license: 'CC0' | 'custom';
+  license: 'CC0' | 'MIT' | 'custom';
   files: {
     glb?: string;
     hdri?: string;

@@ -69,6 +69,61 @@ export interface CavityAoOptions {
   undersideStrength?: number;
 }
 
+export interface GroundContactAoOptions {
+  /** World-Y ground/deck plane elevation in meters where the object rests. */
+  groundY: number;
+  /** Vertical falloff height of the contact crevice darkening in meters (default `0.45`). */
+  height?: number;
+  /** Peak ambient occlusion darkening strength `[0, 0.85]` at `worldY == groundY` (default `0.52`). */
+  strength?: number;
+}
+
+export interface EdgeWearOptions {
+  /** Subtle edge patina/highlight brightening strength `[0, 0.5]` (default `0.18`). */
+  strength?: number;
+  /** Roughness reduction on worn edges/grazing seams (default `0.14`). */
+  roughnessReduction?: number;
+  /** Optional worn-edge tint (default `'#d9d4c8'`). */
+  tint?: THREE.ColorRepresentation;
+}
+
+export interface DistanceDetailOptions {
+  /** Camera distance (meters) below which close-up micro-detail is at 100% strength (default `4.0`). */
+  nearDist?: number;
+  /** Camera distance (meters) beyond which micro-detail fades to 0% and skips GPU texture taps (default `22.0`). */
+  farDist?: number;
+  /** Micro-detail UV frequency multiplier relative to base map (default `4.2`). */
+  scale?: number;
+  /** High-frequency close-up albedo micro-contrast / grain strength `[0..0.5]` (default `0.16`). */
+  albedoStrength?: number;
+  /** Close-up micro-normal perturbation blend `[0..1.2]` (default `0.45`). */
+  normalStrength?: number;
+  /** Close-up micro-roughness grain amplitude `[0..0.4]` (default `0.14`). */
+  roughnessStrength?: number;
+  /** Optional dedicated high-frequency detail albedo map (defaults to reusing `material.map` at `scale`× frequency with zero extra VRAM). */
+  detailMap?: THREE.Texture | null;
+  /** Optional dedicated high-frequency detail normal map (defaults to reusing `material.normalMap` at `scale`× frequency). */
+  detailNormalMap?: THREE.Texture | null;
+}
+
+export interface SunBleachOptions {
+  /** Upward-facing UV sun-bleach / salt-chalk fade intensity `[0..0.6]` (default `0.18`). */
+  strength?: number;
+  /** Bleached dusty/sun-faded tint (default `'#d8d2c6'`). */
+  tint?: THREE.ColorRepresentation;
+  /** Extra matte roughness added on sun-bleached top surfaces (default `0.12`). */
+  roughnessBoost?: number;
+}
+
+export interface RainStreaksOptions {
+  /** Vertical mineral / rust rainwater streak intensity on vertical faces `[0..0.6]` (default `0.22`). */
+  strength?: number;
+  /** Horizontal streak frequency in cycles per meter (default `2.6`). */
+  scale?: number;
+  /** Rainwater/rust streak tint (default `'#4b3d30'`). */
+  tint?: THREE.ColorRepresentation;
+}
+
 export interface SurfaceWeatheringOptions {
   triplanar?: TriplanarOptions;
   heightBand?: HeightBandOptions;
@@ -78,6 +133,16 @@ export interface SurfaceWeatheringOptions {
   farWeathering?: FarWeatheringOptions;
   /** Analytical overhang/cornice/soffit darkening that remains crisp beyond GTAO range. */
   cavityAo?: CavityAoOptions;
+  /** Fast analytical ground-contact crevice AO darkening near `groundY` (eliminates floating CG seams without GTAO). */
+  groundContactAo?: GroundContactAoOptions;
+  /** Subtle curvature/grazing edge wear modulation for steel, stone, and weathered concrete. */
+  edgeWear?: EdgeWearOptions;
+  /** Distance-scaled close-up micro-detail maps (high-detail up close, zero extra texture fetches at far distance). */
+  distanceDetail?: DistanceDetailOptions;
+  /** Upward-facing UV sun-bleaching & salt chalking patina. */
+  sunBleach?: SunBleachOptions;
+  /** Vertical rainwater & rust mineral drip streaks on walls, pedestals, and steel columns. */
+  rainStreaks?: RainStreaksOptions;
   /** Normal-map specular anti-aliasing (defaults to `true` whenever `material.normalMap` or `heightBand` is present). */
   specularAA?: boolean | SpecularAAOptions;
   /** UV channel index for `material.aoMap` (default `0` so procedural geometries without `uv1` sample ARM AO from `uv0`). */
@@ -119,6 +184,12 @@ float scFbm3( vec3 p ) {
   value += amp * scNoise3( p ); p = p * 2.01 + vec3( 7.3, 19.4, 23.9 ); amp *= 0.5;
   value += amp * scNoise3( p );
   return value / 0.875;
+}
+
+float scFbm3Fast( vec3 p ) {
+  float v0 = scNoise3( p );
+  float v1 = scNoise3( p * 2.03 + vec3( 17.1, 31.7, 11.3 ) );
+  return ( v0 * 0.6667 + v1 * 0.3333 );
 }
 `;
 
@@ -202,6 +273,13 @@ export function applySurfaceWeathering<
   const hasMacro = Boolean(opts.macroVariation);
   const hasFarWeathering = Boolean(opts.farWeathering);
   const hasCavityAo = Boolean(opts.cavityAo);
+  const hasGroundContactAo = Boolean(opts.groundContactAo);
+  const hasEdgeWear = Boolean(opts.edgeWear);
+  const hasDistanceDetail = Boolean(opts.distanceDetail);
+  const hasDedicatedDetailMap = Boolean(opts.distanceDetail?.detailMap);
+  const hasDedicatedDetailNormal = Boolean(opts.distanceDetail?.detailNormalMap);
+  const hasSunBleach = Boolean(opts.sunBleach);
+  const hasRainStreaks = Boolean(opts.rainStreaks);
   const hasSpecularAA =
     opts.specularAA !== undefined
       ? opts.specularAA !== false
@@ -214,6 +292,11 @@ export function applySurfaceWeathering<
     !hasMacro &&
     !hasFarWeathering &&
     !hasCavityAo &&
+    !hasGroundContactAo &&
+    !hasEdgeWear &&
+    !hasDistanceDetail &&
+    !hasSunBleach &&
+    !hasRainStreaks &&
     !hasSpecularAA
   ) {
     return material;
@@ -226,14 +309,21 @@ export function applySurfaceWeathering<
     ensureRepeatWrapping(material.aoMap);
     ensureRepeatWrapping(material.metalnessMap);
   }
+  if (opts.distanceDetail?.detailMap) ensureRepeatWrapping(opts.distanceDetail.detailMap);
+  if (opts.distanceDetail?.detailNormalMap) ensureRepeatWrapping(opts.distanceDetail.detailNormalMap);
 
-  const keyParts = ['sb_weather_v3'];
+  const keyParts = ['sb_weather_v5'];
   if (hasTriplanar) keyParts.push('tri');
   if (hasHeightBand) keyParts.push('hband');
   if (hasSlopeBlend) keyParts.push('slope');
   if (hasMacro) keyParts.push('macro');
   if (hasFarWeathering) keyParts.push('far');
   if (hasCavityAo) keyParts.push('cav');
+  if (hasGroundContactAo) keyParts.push('gcao');
+  if (hasEdgeWear) keyParts.push('ew');
+  if (hasDistanceDetail) keyParts.push(hasDedicatedDetailMap || hasDedicatedDetailNormal ? 'ddet2' : 'ddet');
+  if (hasSunBleach) keyParts.push('sbl');
+  if (hasRainStreaks) keyParts.push('rain');
   if (hasSpecularAA) keyParts.push('saa');
   const cacheKey = keyParts.join('_');
 
@@ -298,6 +388,65 @@ export function applySurfaceWeathering<
     uniforms.uScCavityUnderside = {
       value: THREE.MathUtils.clamp(opts.cavityAo.undersideStrength ?? 0.42, 0.0, 1.0),
     };
+  }
+
+  if (opts.groundContactAo) {
+    uniforms.uScGroundAoY = { value: opts.groundContactAo.groundY };
+    uniforms.uScGroundAoHeight = { value: Math.max(0.05, opts.groundContactAo.height ?? 0.45) };
+    uniforms.uScGroundAoStrength = {
+      value: THREE.MathUtils.clamp(opts.groundContactAo.strength ?? 0.52, 0.0, 0.85),
+    };
+  }
+
+  if (opts.edgeWear) {
+    uniforms.uScEdgeWearStrength = {
+      value: THREE.MathUtils.clamp(opts.edgeWear.strength ?? 0.18, 0.0, 0.5),
+    };
+    uniforms.uScEdgeWearRoughRed = {
+      value: THREE.MathUtils.clamp(opts.edgeWear.roughnessReduction ?? 0.14, 0.0, 0.5),
+    };
+    uniforms.uScEdgeWearTint = { value: new THREE.Color(opts.edgeWear.tint ?? '#d9d4c8') };
+  }
+
+  if (opts.distanceDetail) {
+    const nearD = Math.max(0.25, opts.distanceDetail.nearDist ?? 4.0);
+    const farD = Math.max(nearD + 1.0, opts.distanceDetail.farDist ?? 22.0);
+    uniforms.uScDetNear = { value: nearD };
+    uniforms.uScDetFar = { value: farD };
+    uniforms.uScDetScale = { value: Math.max(1.2, opts.distanceDetail.scale ?? 4.2) };
+    uniforms.uScDetAlbedoStr = {
+      value: THREE.MathUtils.clamp(opts.distanceDetail.albedoStrength ?? 0.16, 0.0, 0.6),
+    };
+    uniforms.uScDetNormStr = {
+      value: THREE.MathUtils.clamp(opts.distanceDetail.normalStrength ?? 0.45, 0.0, 1.5),
+    };
+    uniforms.uScDetRoughStr = {
+      value: THREE.MathUtils.clamp(opts.distanceDetail.roughnessStrength ?? 0.14, 0.0, 0.45),
+    };
+    if (opts.distanceDetail.detailMap) {
+      uniforms.uScDetMap = { value: opts.distanceDetail.detailMap };
+    }
+    if (opts.distanceDetail.detailNormalMap) {
+      uniforms.uScDetNormalMap = { value: opts.distanceDetail.detailNormalMap };
+    }
+  }
+
+  if (opts.sunBleach) {
+    uniforms.uScBleachStr = {
+      value: THREE.MathUtils.clamp(opts.sunBleach.strength ?? 0.18, 0.0, 0.65),
+    };
+    uniforms.uScBleachTint = { value: new THREE.Color(opts.sunBleach.tint ?? '#d8d2c6') };
+    uniforms.uScBleachRough = {
+      value: THREE.MathUtils.clamp(opts.sunBleach.roughnessBoost ?? 0.12, 0.0, 0.45),
+    };
+  }
+
+  if (opts.rainStreaks) {
+    uniforms.uScRainStr = {
+      value: THREE.MathUtils.clamp(opts.rainStreaks.strength ?? 0.22, 0.0, 0.65),
+    };
+    uniforms.uScRainScale = { value: Math.max(0.2, opts.rainStreaks.scale ?? 2.6) };
+    uniforms.uScRainTint = { value: new THREE.Color(opts.rainStreaks.tint ?? '#4b3d30') };
   }
 
   if (hasSpecularAA) {
@@ -422,6 +571,46 @@ varying vec3 vScWorldNormal;`,
     if (hasCavityAo) {
       fragDecls.push('uniform float uScCavityUnderside;');
     }
+    if (hasGroundContactAo) {
+      fragDecls.push(
+        'uniform float uScGroundAoY;',
+        'uniform float uScGroundAoHeight;',
+        'uniform float uScGroundAoStrength;',
+      );
+    }
+    if (hasEdgeWear) {
+      fragDecls.push(
+        'uniform float uScEdgeWearStrength;',
+        'uniform float uScEdgeWearRoughRed;',
+        'uniform vec3 uScEdgeWearTint;',
+      );
+    }
+    if (hasDistanceDetail) {
+      fragDecls.push(
+        'uniform float uScDetNear;',
+        'uniform float uScDetFar;',
+        'uniform float uScDetScale;',
+        'uniform float uScDetAlbedoStr;',
+        'uniform float uScDetNormStr;',
+        'uniform float uScDetRoughStr;',
+      );
+      if (hasDedicatedDetailMap) fragDecls.push('uniform sampler2D uScDetMap;');
+      if (hasDedicatedDetailNormal) fragDecls.push('uniform sampler2D uScDetNormalMap;');
+    }
+    if (hasSunBleach) {
+      fragDecls.push(
+        'uniform float uScBleachStr;',
+        'uniform vec3 uScBleachTint;',
+        'uniform float uScBleachRough;',
+      );
+    }
+    if (hasRainStreaks) {
+      fragDecls.push(
+        'uniform float uScRainStr;',
+        'uniform float uScRainScale;',
+        'uniform vec3 uScRainTint;',
+      );
+    }
     if (hasSpecularAA) {
       fragDecls.push(
         'uniform float uScSpecAaStrength;',
@@ -430,7 +619,16 @@ varying vec3 vScWorldNormal;`,
       );
     }
 
-    if (hasHeightBand || hasSlopeBlend || hasMacro || hasFarWeathering) {
+    if (
+      hasHeightBand ||
+      hasSlopeBlend ||
+      hasMacro ||
+      hasFarWeathering ||
+      hasEdgeWear ||
+      hasDistanceDetail ||
+      hasSunBleach ||
+      hasRainStreaks
+    ) {
       fragDecls.push(WEATHERING_GLSL_NOISE);
     }
     if (hasTriplanar) {
@@ -442,8 +640,9 @@ varying vec3 vScWorldNormal;`,
       fragDecls.join('\n'),
     );
 
-    const cavityAoGlsl = hasCavityAo
-      ? /* glsl */ `
+    const cavityAoGlsl =
+      (hasCavityAo
+        ? /* glsl */ `
 {
   float scCavUnder = smoothstep( 0.05, -0.75, normalize( vScWorldNormal ).y );
   float scCavFactor = clamp( 1.0 - scCavUnder * uScCavityUnderside, 0.22, 1.0 );
@@ -452,7 +651,19 @@ varying vec3 vScWorldNormal;`,
     reflectedLight.indirectSpecular *= mix( 1.0, scCavFactor, 0.65 );
   #endif
 }`
-      : '';
+        : '') +
+      (hasGroundContactAo
+        ? /* glsl */ `
+{
+  float scGroundDist = max( vScWorldPos.y - uScGroundAoY, 0.0 );
+  float scGroundMask = 1.0 - smoothstep( 0.0, uScGroundAoHeight, scGroundDist );
+  float scGroundAo = 1.0 - scGroundMask * scGroundMask * uScGroundAoStrength;
+  reflectedLight.indirectDiffuse *= scGroundAo;
+  #if defined( USE_ENVMAP ) && defined( STANDARD )
+    reflectedLight.indirectSpecular *= mix( 1.0, scGroundAo, 0.72 );
+  #endif
+}`
+        : '');
 
     // --- Fragment Triplanar Texture Sampling ---
     if (hasTriplanar) {
@@ -611,7 +822,7 @@ varying vec3 vScWorldNormal;`,
       );
     }
 
-    if (!hasTriplanar && hasCavityAo) {
+    if (!hasTriplanar && (hasCavityAo || hasGroundContactAo)) {
       shader.fragmentShader = shader.fragmentShader.replace(
         '#include <aomap_fragment>',
         `#include <aomap_fragment>${cavityAoGlsl}`,
@@ -628,7 +839,7 @@ varying vec3 vScWorldNormal;`,
 
     if (hasMacro) {
       colorInject.push(/* glsl */ `
-float scMacroVal = scFbm3( vScWorldPos * uScMacroScale );
+float scMacroVal = scFbm3Fast( vScWorldPos * uScMacroScale );
 float scMacroDelta = ( scMacroVal - 0.5 ) * 2.0;
 diffuseColor.rgb *= clamp( 1.0 + scMacroDelta * uScMacroStrength, 0.25, 1.75 );`);
       roughInject.push(/* glsl */ `
@@ -639,14 +850,78 @@ roughnessFactor = clamp( roughnessFactor + scMacroDelta * uScMacroRoughJitter, 0
       colorInject.push(/* glsl */ `
 float scFarCamDist = length( cameraPosition - vScWorldPos );
 float scFarDistWeight = mix( 0.35, 1.0, smoothstep( 12.0, 68.0, scFarCamDist ) );
-float scFarOctA = scFbm3( vScWorldPos * uScFarScale );
-float scFarOctB = scFbm3( vScWorldPos * ( uScFarScale * 2.75 ) + vec3( 31.4, 17.2, 43.9 ) );
-float scFarBlend = clamp( scFarOctA * 0.62 + scFarOctB * 0.38, 0.0, 1.0 );
+float scFarOctA = scFbm3Fast( vScWorldPos * uScFarScale );
+float scFarOctB = scNoise3( vScWorldPos * ( uScFarScale * 2.75 ) + vec3( 31.4, 17.2, 43.9 ) );
+float scFarBlend = clamp( scFarOctA * 0.64 + scFarOctB * 0.36, 0.0, 1.0 );
 vec3 scFarPatina = mix( uScFarCoolTint, uScFarWarmTint, scFarBlend );
 float scFarLumaMod = clamp( 1.0 + ( scFarBlend - 0.5 ) * 1.15 * uScFarStrength * scFarDistWeight, 0.55, 1.45 );
 diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * ( scFarPatina / max( dot( scFarPatina, vec3( 0.2126, 0.7152, 0.0722 ) ), 0.15 ) ), uScFarStrength * 0.55 * scFarDistWeight ) * scFarLumaMod;`);
       roughInject.push(/* glsl */ `
 roughnessFactor = clamp( roughnessFactor + ( 0.5 - scFarBlend ) * uScFarStrength * 0.42 * scFarDistWeight, 0.06, 1.0 );`);
+    }
+
+    if (hasEdgeWear) {
+      colorInject.push(/* glsl */ `
+float scEdgeCurv = clamp( length( fwidth( vScWorldNormal ) ) * 2.4, 0.0, 1.0 );
+float scEdgeNoise = scNoise3( vScWorldPos * 3.2 );
+float scEdgeMask = smoothstep( 0.16, 0.72, scEdgeCurv * ( 0.6 + 0.8 * scEdgeNoise ) );
+diffuseColor.rgb = mix( diffuseColor.rgb, uScEdgeWearTint, scEdgeMask * uScEdgeWearStrength );`);
+      roughInject.push(/* glsl */ `
+roughnessFactor = clamp( roughnessFactor - scEdgeMask * uScEdgeWearRoughRed, 0.12, 1.0 );`);
+    }
+
+    if (hasSunBleach) {
+      colorInject.push(/* glsl */ `
+float scBleachUp = smoothstep( 0.42, 0.92, normalize( vScWorldNormal ).y );
+float scBleachN = 0.55 + 0.45 * scNoise3( vScWorldPos * 1.15 + vec3( 5.2, 1.7, 8.9 ) );
+float scBleachMask = scBleachUp * scBleachN * uScBleachStr;
+diffuseColor.rgb = mix( diffuseColor.rgb, uScBleachTint, scBleachMask );`);
+      roughInject.push(/* glsl */ `
+roughnessFactor = clamp( roughnessFactor + scBleachMask * uScBleachRough, 0.08, 1.0 );`);
+    }
+
+    if (hasRainStreaks) {
+      colorInject.push(/* glsl */ `
+float scRainVert = 1.0 - smoothstep( 0.35, 0.75, abs( normalize( vScWorldNormal ).y ) );
+vec3 scRainP = vec3( vScWorldPos.x * uScRainScale, vScWorldPos.y * ( uScRainScale * 0.16 ), vScWorldPos.z * uScRainScale );
+float scRainF = scFbm3Fast( scRainP );
+float scRainMask = smoothstep( 0.54, 0.84, scRainF ) * scRainVert * uScRainStr;
+diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * uScRainTint * 1.4, scRainMask );`);
+      roughInject.push(/* glsl */ `
+roughnessFactor = clamp( roughnessFactor - scRainMask * 0.12, 0.15, 1.0 );`);
+    }
+
+    if (hasDistanceDetail) {
+      // Compute dFdx/dFdy OUTSIDE the distance branch and sample with textureGrad()
+      // (eliminates GPU quad-derivative seams at branch boundaries while skipping texture fetches at far distance!)
+      const detAssignGlsl = hasDedicatedDetailMap
+        ? `scDetRgb = textureGrad( uScDetMap, scDetUv, scDetDx, scDetDy ).rgb;`
+        : `#ifdef USE_MAP
+    scDetRgb = textureGrad( map, scDetUv, scDetDx, scDetDy ).rgb;
+  #else
+    scDetRgb = vec3( scNoise3( vScWorldPos * ( uScDetScale * 4.0 ) ) );
+  #endif`;
+      colorInject.push(/* glsl */ `
+float scDetCamDist = length( cameraPosition - vScWorldPos );
+float scDetW = 1.0 - smoothstep( uScDetNear, uScDetFar, scDetCamDist );
+float scDetLumaDelta = 0.0;
+vec2 scDetUv = ( vScWorldPos.xz + vScWorldPos.xy ) * ( uScDetScale * 0.35 );
+#ifdef USE_MAP
+  scDetUv = vMapUv * uScDetScale;
+#endif
+vec2 scDetDx = dFdx( scDetUv );
+vec2 scDetDy = dFdy( scDetUv );
+if ( scDetW > 0.004 ) {
+  vec3 scDetRgb = vec3( 0.5 );
+  ${detAssignGlsl}
+  float scDetLum = dot( scDetRgb, vec3( 0.2126, 0.7152, 0.0722 ) );
+  scDetLumaDelta = ( scDetLum - 0.5 ) * 2.0;
+  diffuseColor.rgb *= clamp( 1.0 + scDetLumaDelta * uScDetAlbedoStr * scDetW, 0.55, 1.45 );
+}`);
+      roughInject.push(/* glsl */ `
+if ( scDetW > 0.004 ) {
+  roughnessFactor = clamp( roughnessFactor - scDetLumaDelta * uScDetRoughStr * scDetW, 0.06, 1.0 );
+}`);
     }
 
     if (hasSlopeBlend) {
@@ -714,6 +989,23 @@ float scAaFilter = clamp( ( scFootprintFactor * 0.65 + scGrazing * scGrazing * 0
 ${roughFloorGlsl}
 float scBaseSpecVar = scAaFilter * scAaFilter * 0.06 * uScSpecAaStrength;
 roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scBaseSpecVar ), scRoughFloor, 1.0 );`);
+    }
+
+    if (hasDistanceDetail && !hasTriplanar) {
+      const detNormSample = hasDedicatedDetailNormal
+        ? `vec3 scDetN = textureGrad( uScDetNormalMap, scDetNormUv, scDetNormDx, scDetNormDy ).xyz * 2.0 - 1.0;`
+        : `vec3 scDetN = textureGrad( normalMap, scDetNormUv, scDetNormDx, scDetNormDy ).xyz * 2.0 - 1.0;`;
+      shader.fragmentShader = shader.fragmentShader.replace(
+        'normal = normalize( tbn * mapN );',
+        /* glsl */ `vec2 scDetNormUv = vNormalMapUv * uScDetScale;
+  vec2 scDetNormDx = dFdx( scDetNormUv );
+  vec2 scDetNormDy = dFdy( scDetNormUv );
+  if ( scDetW > 0.004 && uScDetNormStr > 0.001 ) {
+    ${detNormSample}
+    mapN.xy += scDetN.xy * ( uScDetNormStr * scDetW );
+  }
+  normal = normalize( tbn * mapN );`,
+      );
     }
 
     if (colorInject.length > 1) {

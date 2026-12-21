@@ -865,4 +865,57 @@ describe('stageblock external asset & PBR fetchers', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('eztree searches 15 presets and generates normalized PBR GLB + manifest headlessly with --seed & --height', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-eztree-test-'));
+    try {
+      const searchRes = await searchAssets({
+        source: 'eztree',
+        query: 'coastal oak',
+        type: 'model',
+        limit: 5,
+      });
+      assert.equal(searchRes.status, 'OK');
+      assert.equal(searchRes.source, 'eztree');
+      assert.ok(searchRes.candidates.length >= 3);
+      assert.equal(searchRes.candidates[0].id, 'oak-medium');
+      assert.equal(searchRes.candidates[0].license, 'MIT');
+
+      // Rejects non-model asset types cleanly
+      await assert.rejects(
+        searchAssets({ source: 'eztree', query: 'oak', type: 'texture' }),
+        /does not support --type texture/i,
+      );
+
+      // Generates & ingests a real Meshopt-compressed PBR GLB grounded at y=0 at exact height
+      const fetchRes = await fetchExternalAsset({
+        source: 'eztree',
+        query: 'Oak Small',
+        type: 'model',
+        height: 6.2,
+        seed: 777,
+        name: 'coastal_oak_test',
+        outDir: path.join(tmpDir, 'assets'),
+      });
+      assert.equal(fetchRes.status, 'OK');
+      assert.equal(fetchRes.source, 'eztree');
+      assert.equal(fetchRes.manifest.id, 'coastal_oak_test');
+      assert.equal(fetchRes.manifest.source, 'eztree');
+      assert.equal(fetchRes.manifest.license, 'MIT');
+      assert.ok(fetchRes.manifest.files.glb, 'expected glb in manifest');
+      assert.ok((fetchRes.manifest.metrics.triangles ?? 0) > 500, 'expected non-trivial tree geometry');
+      assert.ok(fetchRes.manifest.bounds, 'expected normalized bounds');
+      assert.ok(Math.abs(fetchRes.manifest.bounds.min[1]) < 0.05, 'expected tree grounded at y=0');
+      assert.ok(
+        Math.abs(fetchRes.manifest.bounds.size[1] - 6.2) < 0.15,
+        `expected tree height ~6.2m, got ${fetchRes.manifest.bounds.size[1]}`,
+      );
+
+      const glbPath = path.join(path.dirname(fetchRes.manifestPath), fetchRes.manifest.files.glb!);
+      const stat = await fs.stat(glbPath);
+      assert.ok(stat.size > 20_000, 'expected real textured GLB payload');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

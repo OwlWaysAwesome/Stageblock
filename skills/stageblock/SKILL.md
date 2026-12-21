@@ -66,10 +66,10 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect --
 | Stage | Focus | Exit Check |
 |---|---|---|
 | **1. Greybox & Proportions** | True meter-scale massing, splatmap/carved terrain (`terrain.ts`), hero silhouette hierarchy, camera framing (`fov: 38..40`), `blueprint.json` invariants verified in `sheet.png` ortho views. | Zero floating/overlaps, proportions match reference. |
-| **2. Hero Silhouettes & Assets** | Replace every primitive box/sphere placeholder on hero & midground objects with procedural `geo.ts` builders (arches, moldings, RMF spline sweeps, CSG booleans, branching trees), Image-to-3D (`generate-model`), external assets (`search`, `fetch --source`), or packed PBR/decals/cutouts (`ingest`, `pack-pbr`, `pack-card`, `ingest-splat`). | Silhouettes read unmistakably in `clay` panel of `sheet.png`. |
-| **3. Materials, Lighting & Atmosphere** | Wire physical PBR maps (`loadPbrMaterial({ profile, physical })`), `createMaterialRecipe(...)`, `applySurfaceWeathering`, `createPhysicalSky` with `clouds`, `createCascadedShadows` (`csm.ts`), interior IBL probes (`probes.ts`), and `water.ts` (`reflective-pool`, `open-sea`, `spline-river`, `waterfall`). | Crisp shadows across distances, local interior reflections, volumetric depth. |
-| **4. Micro-Storytelling & World Life** | Populate foreground/midground/background layers (`scatter()`, foliage, trim details, animated rivers/waterfalls, `createParticleSystem` `fireflies`/`spray`/`leaves`/`mist`, ground contact clues). | `eye-level.png` and `closeup.png` look rich and inhabited, never barren. |
-| **5. Adversarial Critique & Polish** | Tune `dof` + `lut` + `optical` post stack and fix the top 3 weakest defects visible across ALL 6 PNGs (`hero.png`, `orbit-left.png`, `orbit-right.png`, `eye-level.png`, `closeup.png`, `sheet.png`) + `compare.png`. Repeat until **every** rubric item is **≥ 9/10**. | `status === "OK"`, 0 console/page errors, all 10 scores ≥ 9/10. |
+| **2. Hero Silhouettes & Assets** | Never ship raw `BoxGeometry` on hero structures — use `createBeveledBoxGeometry`, `createStructuralBeamGeometry` (`i-beam`/`h-beam`/`c-channel`/`w-beam`), `geo.ts` arches/moldings/sweeps/CSG, Image-to-3D (`generate-model`), or fetched GLBs. Ground columns/props with `groundContactAo` or `createContactShadowDecal`. | Silhouettes and chamfered rims read unmistakably in `clay` panel of `sheet.png`. |
+| **3. Materials, Lighting & Atmosphere** | **One Lighting Truth**: NEVER stack a second `HemisphereLight` on top of `createPhysicalSky`/`createCoupledRig` (washes out shadow contrast). Wire `sky.skyTexture` directly into `createWater({ skyTexture: sky.skyTexture })` for live cloud & sunset reflections + GGX sun glitter. Use architectural recipes (`weathered-concrete`, `painted-steel`, `galvanized-metal`, `aged-timber`, `wet-asphalt`, `rusted-iron`) or `loadPbrMaterial` + `applySurfaceWeathering({ groundContactAo, edgeWear })`. | Strong warm-key vs cool-shadow contrast (`p95 - p5 >= 0.35`), sparkling coupled water, crisp clouds. |
+| **4. Micro-Storytelling & Organic Life** | Use `createProceduralGrassField()` (single-draw-call 3D curved backlit grass/weeds with root AO & shadows) for foreground/midground grass and coastal weeds — NEVER paste unshadowed flat billboard stickers in the foreground. Keep `castShadow: false` on small ground foliage cards (`receiveShadow: true`). Add subtle GPU particles (`fx.ts`). | `eye-level.png` and `closeup.png` feel genuinely photographic and grounded, never pasted-on. |
+| **5. Adversarial Reference Diff & Retina Perf Polish** | Run `stageblock inspect --dpr 2 --ref .stageblock/reference.png` and brutally diff `compare.png` on **5 axes**: (1) Camera focal length & composition match (`framingMode: 'architectural'` when base crops naturally), (2) Key-to-shadow contrast & color-temp split, (3) Hero material value/hue (e.g. pale slate steel vs brown rust), (4) Sky crispness & water glitter, (5) Foreground 3D organic grounding. Verify `passes <= 12`, `avgFps >= 55` at Retina DPR, and `warnings: []`. | `status === "OK"`, 0 warnings/errors, Retina 60 FPS, all 10 rubric scores ≥ 9/10. |
 
 ### The 10-Dimension Elite Critique Rubric (Score Honestly — Be Brutal)
 1. **Silhouette & Massing Hierarchy** — Distinct primary, secondary, and tertiary forms; readable even in flat clay.
@@ -96,15 +96,36 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect --
 | `showcase` | **20 MB** | 2048 px | 1024 px | 35,000 tris / 2048 px | `uastc` (`zstd`) |
 | `cinema` | **60 MB** | 2048 px (4096 WebP) | 1024 px | 100,000 tris / 2048 px KTX2 | `uastc` (`zstd`) |
 
-1. **Tier 1 — External CC0 & Licensed Asset Fetchers (`search`, `fetch --source`):**
-   - Sources: `polyhaven` (default; `hdri`, `texture`, `model`), `ambientcg` (`texture`, `hdri`, CC0), `sketchfab` (`model`, requires `SKETCHFAB_API_TOKEN`), `smithsonian` (`model`, uses `SMITHSONIAN_API_KEY` or `DEMO_KEY`).
+### Mandatory Texturing Rule — Image Generator First (Nano Banana 3) for EVERY Surface
+**Every visible surface created in Stageblock — hero architecture, terrain, roads, boulders, benches, railings, curbs, furniture, AND small props, no matter how big or small — MUST be textured using an image generator (preferably Nano Banana 3 / `gemini-nano-banana-3`):**
+1. **Primary Path (Always Try First):**
+   - If you have an agent image-generator tool (e.g. `image-generator` / Nano Banana 3), generate a flat-lit, orthographic, weathered albedo texture for **each material** and compile it via:
+     ```bash
+     stageblock pack-pbr --albedo ./raw/surface.png --auto-height --delight --seam-mode toroidal --profile showcase --name my_surface --out public/assets --json
+     ```
+   - Or call the built-in Nano Banana 3 CLI/MCP command directly (uses `GEMINI_API_KEY` + `gemini-nano-banana-3` by default, with automatic fallback to `gemini-nano-banana-2.1` / `gemini-3.1-flash-image` / `gemini-2.5-flash-image`):
+     ```bash
+     stageblock generate-pbr "weathered coastal cedar planks with hairline grain splits and salt scuffs" --name bench_wood --profile showcase --out public/assets --json
+     ```
+   - Pair every generated PBR texture with **`distanceDetail` (`textureGrad`)** in `applySurfaceWeathering()` so close-ups reveal crisp micro-grain while far surfaces stay lightweight and alias-free.
+2. **Strict Fallback (ONLY When No Image Model Is Available):**
+   - If `generate-pbr` returns `status: "UNAVAILABLE"` (`fallback: "shader"`) or no image generator tool is available (or rate-limited), fall back cleanly to Stageblock's **procedural architectural shaders** (`createMaterialRecipe(...)` + `applySurfaceWeathering({ macroVariation, edgeWear, rainStreaks, sunBleach, groundContactAo })`) — NEVER leave flat untextured solid colors on any visible mesh (`lens.ts` flags untextured props down to `0.45 m`!).
+
+1. **Tier 1 — Asset Sources (`generate-pbr`, `fetch --source`, `search`):**
+   - **Textures (Strict Order):** (1) **Nano Banana latest** (`image-generator` + `pack-pbr --auto-height --delight --seam-mode toroidal`, or `stageblock generate-pbr`), (2) Stageblock procedural architectural PBR shaders (`createMaterialRecipe` + `applySurfaceWeathering`) when no image model is available, (3) optional CC0 2K scans via `polyhaven` / `ambientcg` when specifically matching a real-world photogrammetry scan.
+   - **Trees & Bushes (Default First-Choice):** **`eztree`** (`eztree.dev` / `@dgreenheck/ez-tree`, MIT, keyless, offline-ready, 15 presets: Oak/Ash/Aspen/Pine Small/Medium/Large + Bush 1–3, supports `--seed <n>` & `--height <m>`).
+   - **HDRIs & 3D Models:** `polyhaven` (`hdri`, `model`), `sketchfab` (`model`, requires `SKETCHFAB_API_TOKEN`), `smithsonian` (`model`, uses `SMITHSONIAN_API_KEY` or `DEMO_KEY`).
    ```bash
-   stageblock search "marble" --source ambientcg --type texture --limit 5 --json
+   # Nano Banana PBR texture generation (strict default for all surfaces, big or small):
+   stageblock generate-pbr "cracked weathered Japanese concrete platform deck with moss seams" --name concrete_deck --profile showcase --out public/assets --json
+   # Realistic 3D trees & bushes (eztree.dev -> normalized PBR GLB + manifest):
+   stageblock search "oak" --source eztree --type model --json
+   stageblock fetch "Oak Medium" --source eztree --type model --height 8.5 --seed 101 --name coastal_oak --out public/assets --json
+   # HDRIs & 3D props:
    stageblock fetch "golden sunset" --type hdri --res 1k --out public/assets --json
-   stageblock fetch "terracotta" --source ambientcg --type texture --res 1k --profile showcase --ktx2 --out public/assets --json
    stageblock fetch "boulder" --type model --max-tris 4000 --height 1.8 --profile showcase --ktx2 --out public/assets --json
    ```
-   - On `NO_MATCH`, switch immediately to Tier 2 (`generate-model`, `pack-pbr`, `geo.ts`).
+   - **Trees Rule:** Whenever a scene needs realistic trees or bushes, **always fetch them from `--source eztree` first** (use 2–3 `--seed` variants and instance them with `createInstancedTreeFromModel()`), which automatically upgrades the EZ-Tree canopy with mip-sharpened alpha coverage, chlorophyll backlit SSS, waxy leaf cuticle sheen, wind flutter, and dappled cutout shadows!
 2. **Tier 2 — Image-to-3D (`generate-model`), Delit PBR, KTX2 Texture Compression (`compress-ktx2`, `pack-pbr`, `pack-card`, `ingest`):**
    - Default output format remains `'webp'` unless `--format ktx2` or `--ktx2` is passed.
    - `compress-ktx2` converts standalone PNG/JPEG/WebP textures or `.glb` embedded textures (`KHR_texture_basisu`) offline via Basis Universal (`ktx2-encoder`, capped at 2048 px / 12 Mpix):
@@ -126,14 +147,15 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect --
 ## 4. Complete v1.0 CLI, MCP Server & Stage Kit (`19` Blocks) Cheat Sheet
 
 ### CLI (`stageblock`)
-- `stageblock mcp` — Start standard stdio JSON-RPC 2.0 MCP server exposing **8 tools** with structured JSON + inline PNG screenshot blocks:
-  - `create_project`, `search_assets`, `generate_3d_model`, `compile_pbr`, `inspect_views`, `audit_scene`, `compare_reference`, `record_video`.
+- `stageblock mcp` — Start standard stdio JSON-RPC 2.0 MCP server exposing **9 tools** with structured JSON + inline PNG screenshot blocks:
+  - `create_project`, `search_assets`, `generate_3d_model`, `generate_pbr`, `compile_pbr`, `inspect_views`, `audit_scene`, `compare_reference`, `record_video`.
+- `stageblock generate-pbr <prompt> [--out <dir>] [--name <id>] [--model gemini-nano-banana-3] [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--seam-mode toroidal|masonry|none] [--json]` — Generates a seamless weathered PBR set via Nano Banana 3 + `pack-pbr` (`status: "UNAVAILABLE", fallback: "shader"` when no image model is configured).
 - `stageblock fetch-geo --lat <deg> --lon <deg> [--radius 250] [--out public/assets/geo] [--name <id>] [--provider auto|osm|google-3dtiles|cesium-ion] [--dem-provider terrarium|open-elevation|flat] [--zoom 14] [--grid-size 65] [--json]` — Fetches real-world OSM buildings/roads/water + DEM elevation grid (`.geo.json` + `.manifest.json`), falling back cleanly to keyless OSM + Terrarium DEM when `GOOGLE_3D_TILES_API_KEY` / `CESIUM_ION_TOKEN` are absent.
 - `stageblock create <dir> [--template minimal|stylized|architectural] [--profile web|showcase|cinema] [--no-skill] [--force] [--json]`
 - `stageblock init [--dir <path>] [--profile web|showcase|cinema] [--install-skill] [--json]`
 - `stageblock add <stage|rig|sky|csm|probes|terrain|tiles|fx|portal|weathering|water|foliage|assets|materials|splats|lens|geo|webgpu|index...> [--all] [--dir <path>] [--json]`
-- `stageblock search <query> [--source polyhaven|ambientcg|sketchfab|smithsonian] [--type hdri|texture|model] [--limit <n>] [--timeout-ms <n>] [--json]`
-- `stageblock fetch <query> [--source polyhaven|ambientcg|sketchfab|smithsonian] [--type hdri|texture|model] [--res 1k|2k] [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc] [--out <dir>] [--max-tris <n>] [--height <m>] [--mood <preset>] [--max-download-mb <n>] [--search-only] [--limit <n>] [--json]`
+- `stageblock search <query> [--source polyhaven|ambientcg|sketchfab|smithsonian|eztree] [--type hdri|texture|model] [--limit <n>] [--timeout-ms <n>] [--json]`
+- `stageblock fetch <query> [--source polyhaven|ambientcg|sketchfab|smithsonian|eztree] [--type hdri|texture|model] [--name <id>] [--seed <n>] [--res 1k|2k] [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc] [--out <dir>] [--max-tris <n>] [--height <m>] [--mood <preset>] [--max-download-mb <n>] [--search-only] [--limit <n>] [--json]`
 - `stageblock generate-model <image> --provider meshy|tripo|hunyuan3d [--out <dir>] [--name <id>] [--height <m>] [--max-tris <n>] [--max-tex <px>] [--mood <preset>] [--prompt <text>] [--keep-raw] [--json]`
 - `stageblock ingest <input.glb|.gltf> [--out <dir>] [--name <id>] [--height <m>] [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc] [--max-tris <n>] [--max-tex <px>] [--mood <preset>] [--node <name>] [--largest-mesh] [--unlock-border] [--json]`
 - `stageblock pack-pbr --albedo <file> (--height <file> | --auto-height | --estimate-normals | --decal) [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc] [--delight] [--estimate-normals] [--decal] [--alpha <file>] [--alpha-test <n>] [--chroma-key <hex>] [--inference-url <url>] [--inference-mode auto|remote|local] [--seam-mode toroidal|masonry|none] [--max-kb <n>] [--mood <preset>] [--json]`
@@ -144,86 +166,68 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect --
 - `stageblock inspect --url <url> [--out .stageblock/inspect] [--size 1280x720] [--views hero,orbit-left,orbit-right,eye-level,closeup,sheet] [--ref <image>] [--wait-ms 1500] [--json]`
 - `stageblock record --url <url> --duration <sec> [--fps 30] [--size 1920x1080] [--loop-overlap 0.6] [--audio <wav>] [--out output.mp4] [--json]`
 
-### Key v0.9 Stage Kit APIs (`./stageblock/*`)
+### Key Stage Kit APIs (`./stageblock/*` — v2.0 Lean & Cinematic Pipeline)
 ```ts
-// stage.ts — WebGL2 MSAA + AgX + GTAO + Linear-HDR DepthOfFieldPass + Bloom + OutputPass + LutPass + OpticalFinish + KTX2Loader
+// stage.ts — Single fused CinemaGradePass (Sanitize + AgX + 3D LUT + Optical) + 0.5x Bloom + maxDpr 1.5 + adaptive governor
 const stage = createStage({
-  container, fov: 40, exposure: 1.0, msaaSamples: 4, gtao: true, gtaoScale: 0.5,
-  dof: { enabled: true, focusDistance: 16, focusRange: 10, aperture: 0.01, maxBlur: 0.006, samples: 12 },
-  bloom: true, bloomThreshold: 1.15, bloomStrength: 0.22,
-  lut: { preset: 'kodak-warm', intensity: 0.55 }, // 'neutral' | 'kodak-warm' | 'cinema-teal-orange' | 'fuji-vivid' | 'noir-matte' | 'pastel-pixar' | cubeUrl
-  optical: { grain: 0.012, vignette: 0.16, chroma: 0.0008, saturation: 1.08, contrast: 1.04, warmth: 0.02 },
+  container, fov: 40, exposure: 1.05, quality: 'balanced', // maxDpr: 1.5, msaaSamples: 4, gtao: false outdoors
+  bloom: true, bloomScale: 0.5, bloomThreshold: 1.15, bloomStrength: 0.22,
+  lut: { preset: 'kodak-warm', intensity: 0.25 },
+  optical: { grain: 0.01, vignette: 0.14, chroma: 0.0005, saturation: 1.04, contrast: 1.04 },
   ktx2TranscoderPath: './basis/',
   shadows: true,
 });
-// Runtime DOF / LUT controls: stage.setDofFocus(heroRoot); stage.setDofEnabled(true); stage.setLut('cinema-teal-orange', 0.7);
 
-// sky.ts — Rayleigh/Mie/Ozone Time-of-Day + Volumetric/Stylized Clouds + aerial mist
+// sky.ts — Pre-baked 1024x512 HDR equirectangular sky (~8Hz clouds, >20x faster) + crisp 0.53° solar disc + cirrus
 const sky = createPhysicalSky(stage, {
-  time: 0.71, mistStartDist: 48, mistEndDist: 165,
-  clouds: { enabled: true, style: 'volumetric', coverage: 0.48, density: 1.2, windSpeed: 0.02, silverLining: 0.75 },
+  time: 0.72, mistStartDist: 60, mistEndDist: 280,
+  clouds: { enabled: true, style: 'volumetric', coverage: 0.48, density: 1.35, windSpeed: 0.015, silverLining: 0.9 },
 });
 // Animate clouds in onTick: sky.update(dt, elapsed);
 
-// csm.ts — 1..4 Cascade Directional Shadows (mirrors/mutes sky.sunLight, chains existing onBeforeCompile hooks)
+// csm.ts — 2 cascades for medium scenes (maxFar <= 100), 3 for vast landscapes (auto-dedupes per frame)
 const csm = createCascadedShadows(stage, {
-  sourceLight: sky.sunLight, cascades: 3, maxFar: 110, mode: 'practical', shadowMapSize: 2048, fade: true,
+  sourceLight: sky.sunLight, maxFar: 95, mode: 'practical', shadowMapSize: 2048, fade: true,
 });
 
-// terrain.ts — Procedural heightfield + 4-layer splatmap (base, cliff triplanar, highland, carved path) + spline carving
-const terrain = createTerrain({
-  size: [110, 110], segments: [112, 112],
-  carves: [{ points: riverPts, width: 4.0, depth: 1.5, mode: 'carve', profile: 'u-channel', splatChannel: 3 }],
-});
-const y = terrain.sampleHeight(x, z); // Fast deterministic grounding for water, trees, props, pavilion
-
-// water.ts — reflective-pool | open-sea | spline-river | waterfall (coupled with sky.mistUniforms)
-const river = createSplineRiver({
-  points: riverPts, width: (t) => 3.0 + t, flowSpeed: 1.4,
-  fogUniforms: sky.mistUniforms, fogParsFragment: sky.mistParsFragment, fogFragment: sky.mistFragment,
-});
-const waterfall = createWaterfall({
-  top: cliffLip, bottom: plungeCenter, width: 3.0, plungePool: { radius: 3.6, foamIntensity: 1.1 },
+// water.ts — Wire sky.skyTexture for live HDR cloud/sunset reflections + dual-lobe GGX sun glitter!
+const sea = createWater({
+  mode: 'open-sea', waterLevel: -8.5, size: [960, 960],
+  skyTexture: sky.skyTexture, sunDirection: sky.sunDirection, sunColor: sky.sunLight.color,
+  glitterStrength: 1.15, roughness: 0.12,
   fogUniforms: sky.mistUniforms, fogParsFragment: sky.mistParsFragment, fogFragment: sky.mistFragment,
 });
 
-// probes.ts — Interior IBL CubeCamera + PMREM reflection & irradiance probes (box/sphere volume blending)
-const probes = createProbeController(stage, {
-  probes: [{ id: 'interior', position: [0, 3.0, 0], resolution: 128, volume: { kind: 'sphere', center: [0, 3, 0], radius: 6 } }],
-  interiorBounceLight: warmHemiLight,
+// foliage.ts — True 3D curved backlit grass/weeds (with sunlight specular sheen) + airy sunlit branching trees with dappled cutout shadows!
+const weeds = createProceduralGrassField({
+  instances: clumpMatrices, bladesPerClump: 7, bladeHeight: 0.52,
+  baseColor: '#26301a', tipColor: '#b5a358', sunDirection: sky.sunDirection, sunColor: sky.sunLight.color,
+  translucency: 0.85, sunSpecular: 0.48, windStrength: 0.055,
 });
-probes.bindObject(interiorGroup, 'interior');
+const trees = createSunlitCanopyTree({
+  leafTexture, instances: treeMatrices, height: 6.2, leafClusters: 76,
+  sunDirection: sky.sunDirection, sunColor: sky.sunLight.color, translucency: 0.85,
+});
+const shafts = createSunShafts(sky, { anchors: [[-6, 6, 4], [-14, 7, 5]], opacity: 0.10 });
 
-// fx.ts — Single-draw-call GPU InstancedBufferGeometry particles
-// Presets: 'fireflies' | 'dust-motes' | 'leaves' | 'embers' | 'mist' | 'spray' | 'rain' | 'snow' | 'butterflies'
-// Shapes: 'box' | 'sphere' | 'disc' | 'spline'
-const spray = createParticleSystem({ preset: 'spray', count: 140, shape: { kind: 'disc', center: plungeCenter, radius: 2.6 } });
-const fireflies = createParticleSystem({ preset: 'fireflies', count: 120, shape: { kind: 'spline', points: riverPts, radius: 2.2 } });
-
-// assets.ts — Profile-aware PBR/Card/GLB loading + KTX2Loader auto-wiring
-const settings = getQualityProfileSettings('showcase'); // { budgetMB: 20, maxTexSize: 2048, ... }
-const marble = await loadPbrMaterial('/assets/marble/marble.manifest.json', {
-  profile: 'showcase', ktx2Loader: stage.ktx2Loader, physical: { clearcoat: 0.3 },
+// geo.ts & materials.ts — Real-world worn/imperfect geometry (never CAD-perfect sharp public props!) + distance-scaled PBR micro-detail!
+const rawSlat = createBeveledBoxGeometry(1.98, 0.032, 0.072, 0.005, 1);
+const wornSlat = applyRealWorldWear(rawSlat, { edgeChip: 0.004, plankWarp: 0.005, surfaceUndulation: 0.002 });
+const beamGeo = createStructuralBeamGeometry({ profile: 'i-beam', length: 8.4, height: 0.16, width: 0.10 });
+const contactAo = createContactShadowDecal({ width: 1.4, depth: 0.9, shape: 'rounded-rect', opacity: 0.45 });
+// Prefer photorealistic AI-generated (Nano Banana) flat-lit orthographic albedo textures compiled via `stageblock pack-pbr --auto-height --seam-mode toroidal`,
+// enhanced with distance-scaled micro-detail (crisp pores/splinters up close, zero extra texture fetches at far distance):
+const steelMat = createMaterialRecipe('painted-steel', { color: '#cbd0d3' });
+applySurfaceWeathering(steelMat, {
+  groundContactAo: { groundY: 1.05, height: 0.45 },
+  edgeWear: { strength: 0.22 },
+  rainStreaks: { strength: 0.20 },
+  sunBleach: { strength: 0.14 },
+  distanceDetail: { nearDist: 4.5, farDist: 22, scale: 4.2, albedoStrength: 0.16, normalStrength: 0.45 },
 });
 
-// geo.ts, materials.ts, lens.ts — Procedural architecture/trees, physical recipes, Director Lens
-const arch = createArch({ style: 'semicircular', span: 3.6, height: 3.5, depth: 0.45, thickness: 0.34 });
-const oakTree = createBranchingTree({ style: 'oak', seed: 42, height: 6.5, levels: 3 });
-attachDirectorLens(stage, { heroRoot });
-
-// tiles.ts — Real-world GIS context (offline geo.manifest.json or live keyless OSM + Terrarium DEM)
-const geoCtx = await loadGeoContext({ url: './assets/geo/civic_plaza.manifest.json' });
-stage.scene.add(geoCtx.root);
-geoCtx.groundObject(heroRoot, 0, 0, 0.08);
-
-// webgpu.ts — Opt-in WebGPU + TSL (?renderer=webgpu) with automatic WebGL2 fallback
-const { backend, stage: fwdStage } = await createForwardStage({ container, fov: 40, shadows: true });
-if (backend === 'webgpu') {
-  const tslStone = await createTslPbrMaterial({ color: '#eee6d8', slopeTint: '#8d917e', weatheringStrength: 0.35 });
-  attachWebGpuDirectorApi(fwdStage, { heroRoot });
-} else {
-  attachDirectorLens(fwdStage.webglStage!, { heroRoot });
-}
+// lens.ts — Use framingMode: 'architectural' when foreground platforms/streets intentionally crop frame edges
+attachDirectorLens(stage, { heroRoot, framingMode: 'architectural', referenceImageUrl: './.stageblock/reference.png' });
 ```
 
 ### Spatial Layout (`@stageblock/layout`)
@@ -243,6 +247,8 @@ const orbit = createObstacleSafeOrbit(stage.camera, stage.renderer.domElement, {
 
 ### Performance & Hygiene Guardrails
 - Keep default `/` canvas **100% chrome-free** (all diagnostics stay under `?lens=*`).
-- Keep draw calls `< 600` (`< 100` indoors via `portal.ts` culling) and assets within the chosen `--profile` budget (`web: 4 MB`, `showcase: 20 MB`, `cinema: 60 MB`).
-- Tag cutaway/discard meshes with `userData.stageblock.excludeFromGtao = true` (also automatically hidden during `DepthOfFieldPass` depth prepass).
+- Keep render passes `<= 12`, draw calls `<= 250` (hard budget `600`; `< 100` indoors via `portal.ts`), and `gpuRenderMs <= 14 ms` at Retina DPR (`stageblock inspect` audits at `dpr=2` by default).
+- **Zero Untextured / Low-Poly Props (Big or Small)**: Every visible surface in Stageblock — hero structures, roads, boulders, embankments, benches, posts, furniture, and small props — MUST be textured with Nano Banana latest (`generate-pbr` / `image-generator` + `pack-pbr --auto-height --delight --seam-mode toroidal`) + `distanceDetail` (`textureGrad`), falling back to procedural architectural shaders (`createMaterialRecipe` + `applySurfaceWeathering`) ONLY when no image generator is available. Never use flat untextured colors or non-indexed `DodecahedronGeometry`/`IcosahedronGeometry` origami shards (`createSculptedRockGeometry` replaces them).
+- Never stack multiple `HemisphereLight`s or disable `receiveShadow` on foreground foliage; never spam `allowFloat: true` to bypass grounding audits.
+- Keep `gtao: false` on outdoor scenes (use `groundContactAo` + `createContactShadowDecal` instead); only enable `gtao: true` for enclosed interiors.
 - Verify `stageblock doctor --dir . --json` reports `OK` before finishing.

@@ -280,19 +280,20 @@ describe('stageblock mcp server', () => {
       const pingRes = await client.request(2, 'ping');
       assert.deepEqual(pingRes.result, {});
 
-      // 2) tools/list exposes exact 8 tools with strict typed schemas
+      // 2) tools/list exposes exact 9 tools with strict typed schemas
       const listRes = await client.request(3, 'tools/list');
       const tools = listRes.result?.tools as Array<{
         name: string;
         inputSchema: { type: string; additionalProperties: boolean; required?: string[] };
       }>;
-      assert.equal(tools.length, 8);
+      assert.equal(tools.length, 9);
       assert.deepEqual(
         tools.map((t) => t.name),
         [
           'create_project',
           'search_assets',
           'generate_3d_model',
+          'generate_pbr',
           'compile_pbr',
           'inspect_views',
           'audit_scene',
@@ -695,7 +696,7 @@ describe('stageblock mcp server', () => {
         (fallbackInit.result as { protocolVersion: string }).protocolVersion,
         '2025-03-26',
       );
-      assert.equal(MCP_TOOLS.length, 8);
+      assert.equal(MCP_TOOLS.length, 9);
     } finally {
       await mockSrv.close();
       await fs.rm(tmpDir, { recursive: true, force: true });

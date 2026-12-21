@@ -56,6 +56,8 @@ export interface InspectOptions {
   outDir?: string;
   width?: number;
   height?: number;
+  /** Device pixel ratio for live performance audit (`2` tests real Retina GPU load; default `2`). Screenshots always capture cleanly at `width x height`. */
+  perfDpr?: number;
   views?: InspectViewName[];
   refImagePath?: string;
   waitMs?: number;
@@ -226,6 +228,7 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
     : parseVideoSize(undefined);
   const width = options.width ?? 1280;
   const height = options.height ?? 720;
+  const perfDpr = Math.max(1, Math.min(3, options.perfDpr ?? 2));
   const outDir = path.resolve(options.outDir ?? '.stageblock/inspect');
   const views = options.views && options.views.length > 0 ? options.views : [...DEFAULT_INSPECT_VIEWS];
   const waitMs = Math.max(0, options.waitMs ?? 1500);
@@ -235,7 +238,8 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
   }
   await fs.mkdir(outDir, { recursive: true });
 
-  const session = await openCdpSession(options.url, width, height, options.chromePath);
+  // Open session at Retina perfDpr so live rAF audit measures realistic desktop Retina GPU load
+  const session = await openCdpSession(options.url, width, height, options.chromePath, perfDpr);
   const warnings: string[] = [];
   const captures: InspectViewCapture[] = [];
   let auditReport: Record<string, unknown> | null = null;
@@ -323,8 +327,7 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
       );
     }
 
-    // Run audit() against landing Hero state after warmup frames
-    await stepAndFlush(1.25);
+    // Run audit() against live Retina rAF stats BEFORE calling deterministic renderFrame() (which pauses rAF)
     if (hasApi) {
       auditReport = await session.evaluate<Record<string, unknown>>(
         'window.__stageblock.audit()',
@@ -332,6 +335,18 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
     } else {
       warnings.push('window.__stageblock.audit() was not found on the page.');
     }
+
+    // Switch back to 1x DPR for deterministic exact-size PNG screenshots
+    if (perfDpr !== 1) {
+      await session.send('Emulation.setDeviceMetricsOverride', {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await delay(120);
+    }
+    await stepAndFlush(1.25);
 
     let heroPngPath: string | undefined;
 

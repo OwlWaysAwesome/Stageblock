@@ -10,7 +10,13 @@ export type MaterialRecipeKind =
   | 'metallic-foil'
   | 'architectural-glass'
   | 'frosted-glass'
-  | 'polished-marble-sss';
+  | 'polished-marble-sss'
+  | 'weathered-concrete'
+  | 'painted-steel'
+  | 'galvanized-metal'
+  | 'aged-timber'
+  | 'wet-asphalt'
+  | 'rusted-iron';
 
 export interface SubsurfaceWrapOptions {
   /** Subsurface scatter tint color (defaults to a warm shifted variant of the material color). */
@@ -397,6 +403,61 @@ export function createMaterialRecipe(
         envMapIntensity: 1.0,
       },
       sss: { strength: 0.2, power: 2.8, color: '#ffe6cb' },
+    },
+    'weathered-concrete': {
+      params: {
+        color: '#aba59a',
+        roughness: 0.88,
+        metalness: 0.0,
+        envMapIntensity: 0.85,
+      },
+    },
+    'painted-steel': {
+      params: {
+        color: '#737d87',
+        roughness: 0.48,
+        metalness: 0.42,
+        clearcoat: 0.16,
+        clearcoatRoughness: 0.42,
+        envMapIntensity: 1.05,
+      },
+    },
+    'galvanized-metal': {
+      params: {
+        color: '#b9b8b2',
+        roughness: 0.46,
+        metalness: 0.68,
+        envMapIntensity: 1.15,
+      },
+    },
+    'aged-timber': {
+      params: {
+        color: '#8f7d69',
+        roughness: 0.84,
+        metalness: 0.0,
+        sheen: 0.18,
+        sheenRoughness: 0.85,
+        sheenColor: new THREE.Color('#c8bca8'),
+        envMapIntensity: 0.85,
+      },
+    },
+    'wet-asphalt': {
+      params: {
+        color: '#2c2e33',
+        roughness: 0.32,
+        metalness: 0.0,
+        clearcoat: 0.65,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 1.2,
+      },
+    },
+    'rusted-iron': {
+      params: {
+        color: '#6e4532',
+        roughness: 0.82,
+        metalness: 0.35,
+        envMapIntensity: 0.9,
+      },
     },
   };
 

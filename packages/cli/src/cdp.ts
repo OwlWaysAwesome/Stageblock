@@ -309,6 +309,7 @@ async function openPlaywrightCdpSession(
   url: string,
   width: number,
   height: number,
+  deviceScaleFactor = 1,
 ): Promise<CdpSessionAdapter | null> {
   let pw: PlaywrightLike | null = null;
 
@@ -339,7 +340,7 @@ async function openPlaywrightCdpSession(
   });
   const context = await browser.newContext({
     viewport: { width, height },
-    deviceScaleFactor: 1,
+    deviceScaleFactor,
   });
   const page = await context.newPage();
   if (typeof page.on === 'function') {
@@ -380,6 +381,7 @@ async function openNativeChromeCdpSession(
   width: number,
   height: number,
   explicitChromePath?: string,
+  deviceScaleFactor = 1,
 ): Promise<CdpSessionAdapter> {
   const chromeBin = await findChromeBinary(explicitChromePath);
   if (!chromeBin) {
@@ -457,7 +459,7 @@ async function openNativeChromeCdpSession(
   await sock.send('Emulation.setDeviceMetricsOverride', {
     width,
     height,
-    deviceScaleFactor: 1,
+    deviceScaleFactor,
     mobile: false,
   });
   await sock.send('Page.navigate', { url });
@@ -503,9 +505,10 @@ export async function openCdpSession(
   width: number,
   height: number,
   explicitChromePath?: string,
+  deviceScaleFactor = 1,
 ): Promise<CdpSessionAdapter> {
   return (
-    (await openPlaywrightCdpSession(url, width, height)) ??
-    (await openNativeChromeCdpSession(url, width, height, explicitChromePath))
+    (await openPlaywrightCdpSession(url, width, height, deviceScaleFactor)) ??
+    (await openNativeChromeCdpSession(url, width, height, explicitChromePath, deviceScaleFactor))
   );
 }

@@ -14,6 +14,7 @@ import {
 } from './fetchers/index.js';
 import { runFetchGeoCommand } from './fetchGeo.js';
 import { generateModel } from './generateModel.js';
+import { generatePbr } from './generatePbr.js';
 import { ingestAsset } from './ingest.js';
 import { ingestSplat } from './ingestSplat.js';
 import { inspectScene, parseInspectViews } from './inspect.js';
@@ -48,15 +49,22 @@ const HELP_TEXT = `stageblock v${VERSION} — CC0 & hybrid 3D asset pipeline + S
 Usage:
   stageblock create <dir> [--template minimal|stylized|architectural]
                           [--profile web|showcase|cinema] [--no-skill] [--force] [--json]
-  stageblock search <query> [--source polyhaven|ambientcg|sketchfab|smithsonian]
+  stageblock search <query> [--source polyhaven|ambientcg|sketchfab|smithsonian|eztree]
                             [--type hdri|texture|model] [--limit <n>] [--timeout-ms <n>] [--json]
-  stageblock fetch <query> [--source polyhaven|ambientcg|sketchfab|smithsonian]
+  stageblock fetch <query> [--source polyhaven|ambientcg|sketchfab|smithsonian|eztree]
                            [--type hdri|texture|model] [--res 1k|2k] [--out <dir>]
+                           [--name <id>] [--seed <n>]
                            [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc]
                            [--max-tris <n>] [--height <m>] [--mood <preset>]
                            [--max-download-mb <n>] [--timeout-ms <n>]
                            [--node <name>] [--largest-mesh] [--unlock-border]
                            [--search-only] [--limit <n>] [--json]
+  stageblock generate-pbr <prompt> [--out <dir>] [--name <id>] [--model gemini-nano-banana-3]
+                          [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc]
+                          [--size <px>] [--seam-mode toroidal|masonry|none]
+                          [--normal-strength <n>] [--roughness-min <n>] [--roughness-max <n>]
+                          [--metalness <n>] [--decal] [--chroma-key <hex>]
+                          [--mood <preset>] [--max-kb <n>] [--keep-raw] [--json]
   stageblock generate-model <image> --provider meshy|tripo|hunyuan3d
                             [--out <dir>] [--name <id>] [--height <m>]
                             [--max-tris <n>] [--max-tex <px>] [--mood <preset>]
@@ -94,7 +102,7 @@ Usage:
   stageblock init [--dir <path>] [--profile web|showcase|cinema] [--install-skill] [--registry <dir>] [--json]
   stageblock add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
   stageblock doctor [--dir <path>] [--profile web|showcase|cinema] [--assets <dir>] [--max-assets-mb <n>] [--registry <dir>] [--json]
-  stageblock inspect --url <url> [--out <dir>] [--size 1280x720]
+  stageblock inspect --url <url> [--out <dir>] [--size 1280x720] [--dpr 2]
                      [--views hero,orbit-left,orbit-right,eye-level,closeup,sheet]
                      [--ref <image>] [--wait-ms 1500] [--chrome <path>] [--json]
   stageblock record --url <url> --duration <sec> [--fps 30] [--size 1920x1080]
@@ -214,6 +222,8 @@ function formatSourceLabel(source?: FetchSource): string {
       return 'Sketchfab';
     case 'smithsonian':
       return 'Smithsonian';
+    case 'eztree':
+      return 'EZ-Tree (eztree.dev)';
     default:
       return source ?? 'Poly Haven';
   }
@@ -269,7 +279,7 @@ async function main(): Promise<void> {
       const query = positionals.slice(1).join(' ').trim();
       if (!query) {
         throw new Error(
-          'Missing <query>. Usage: stageblock search <query> [--source polyhaven|ambientcg|sketchfab|smithsonian] [--type hdri|texture|model] [--limit <n>]',
+          'Missing <query>. Usage: stageblock search <query> [--source polyhaven|ambientcg|sketchfab|smithsonian|eztree] [--type hdri|texture|model] [--limit <n>]',
         );
       }
       const source = parseFetchSource(getStringFlag(flags, 'source'));
@@ -300,7 +310,7 @@ async function main(): Promise<void> {
       const query = positionals.slice(1).join(' ').trim();
       if (!query) {
         throw new Error(
-          'Missing <query>. Usage: stageblock fetch <query> [--source polyhaven|ambientcg|sketchfab|smithsonian] [--type hdri|texture|model]',
+          'Missing <query>. Usage: stageblock fetch <query> [--source polyhaven|ambientcg|sketchfab|smithsonian|eztree] [--type hdri|texture|model]',
         );
       }
       const source = parseFetchSource(getStringFlag(flags, 'source'));
@@ -340,6 +350,8 @@ async function main(): Promise<void> {
       const nodeName = getStringFlag(flags, 'node');
       const largestMesh = getBoolFlag(flags, 'largest-mesh');
       const unlockBorder = getBoolFlag(flags, 'unlock-border');
+      const assetName = getStringFlag(flags, 'name');
+      const seed = getNumberFlag(flags, 'seed');
 
       const result = await fetchExternalAsset({
         source,
@@ -360,6 +372,8 @@ async function main(): Promise<void> {
         largestMesh,
         unlockBorder,
         cacheDir,
+        ...(assetName ? { name: assetName } : {}),
+        ...(seed !== undefined ? { seed } : {}),
       });
 
       if (json) {
@@ -403,6 +417,77 @@ async function main(): Promise<void> {
       for (const w of result.warnings ?? []) {
         console.log(`  Warning:  ${w}`);
       }
+      return;
+    }
+
+    if (command === 'generate-pbr') {
+      const prompt = positionals.slice(1).join(' ').trim();
+      if (!prompt) {
+        throw new Error(
+          'Missing <prompt>. Usage: stageblock generate-pbr "<surface description>" [--name <id>] [--out <dir>] [--profile showcase]',
+        );
+      }
+      const outDir = getStringFlag(flags, 'out') ?? './assets';
+      const name = getStringFlag(flags, 'name');
+      const model = getStringFlag(flags, 'model');
+      const size = getNumberFlag(flags, 'size');
+      const profile = parseProfile(getStringFlag(flags, 'profile'));
+      const format = parseTextureFormat(getStringFlag(flags, 'format'));
+      const ktx2 = getBoolFlag(flags, 'ktx2');
+      const codec = parseKtx2Codec(getStringFlag(flags, 'codec'));
+      const seamMode = parseSeamMode(getStringFlag(flags, 'seam-mode'));
+      const normalStrength = getNumberFlag(flags, 'normal-strength');
+      const roughnessMin = getNonNegativeNumberFlag(flags, 'roughness-min');
+      const roughnessMax = getNonNegativeNumberFlag(flags, 'roughness-max');
+      const metalness = getNonNegativeNumberFlag(flags, 'metalness');
+      const mood = parseMood(getStringFlag(flags, 'mood'));
+      const maxKb = getNumberFlag(flags, 'max-kb');
+      const decal = getBoolFlag(flags, 'decal');
+      const chromaKey = getStringFlag(flags, 'chroma-key');
+      const inferenceMode = parseInferenceMode(getStringFlag(flags, 'inference-mode'));
+      const keepRaw = getBoolFlag(flags, 'keep-raw');
+      const timeoutMs = getNumberFlag(flags, 'timeout-ms');
+
+      const result = await generatePbr({
+        prompt,
+        outDir,
+        name,
+        model,
+        size,
+        profile,
+        format,
+        ktx2,
+        codec,
+        seamMode,
+        normalStrength,
+        roughnessMin,
+        roughnessMax,
+        metalness,
+        mood,
+        maxKb,
+        decal,
+        chromaKey,
+        inferenceMode,
+        keepRaw,
+        timeoutMs,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      if (result.status === 'UNAVAILABLE') {
+        console.log(`UNAVAILABLE (${result.model}): ${result.reason}`);
+        console.log(`  Fallback: ${result.fallback} — ${result.recommendation}`);
+        return;
+      }
+
+      console.log(
+        `Generated & compiled Nano Banana PBR "${result.manifest.id}" (${result.model}) -> ${result.outputDir}`,
+      );
+      console.log(`  Manifest: ${result.manifestPath}`);
+      console.log(`  Size:     ${formatBytes(result.manifest.metrics.totalBytes)} (${result.manifest.metrics.resolution ?? '1k'})`);
       return;
     }
 
@@ -914,6 +999,7 @@ async function main(): Promise<void> {
       }
       const outDir = getStringFlag(flags, 'out');
       const { width, height } = parseVideoSize(getStringFlag(flags, 'size') ?? '1280x720');
+      const perfDpr = getNumberFlag(flags, 'dpr');
       const views = parseInspectViews(getStringFlag(flags, 'views'));
       const refImagePath = getStringFlag(flags, 'ref');
       const waitMs = getNonNegativeNumberFlag(flags, 'wait-ms');
@@ -924,6 +1010,7 @@ async function main(): Promise<void> {
         outDir,
         width,
         height,
+        ...(perfDpr !== undefined ? { perfDpr } : {}),
         views,
         refImagePath,
         waitMs,

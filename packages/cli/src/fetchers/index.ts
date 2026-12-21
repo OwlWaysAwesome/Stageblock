@@ -6,6 +6,7 @@ import {
   type FetchSource,
 } from '../types.js';
 import { ambientcgAdapter } from './ambientcg.js';
+import { eztreeAdapter } from './eztree.js';
 import { sketchfabAdapter } from './sketchfab.js';
 import { smithsonianAdapter } from './smithsonian.js';
 import type {
@@ -30,6 +31,7 @@ export {
   ambientcgAdapter,
   sketchfabAdapter,
   smithsonianAdapter,
+  eztreeAdapter,
 };
 
 const adapterRegistry = new Map<FetchSource, AssetFetcherAdapter>([
@@ -37,6 +39,7 @@ const adapterRegistry = new Map<FetchSource, AssetFetcherAdapter>([
   ['ambientcg', ambientcgAdapter],
   ['sketchfab', sketchfabAdapter],
   ['smithsonian', smithsonianAdapter],
+  ['eztree', eztreeAdapter],
 ]);
 
 export function registerFetcherAdapter(adapter: AssetFetcherAdapter): void {

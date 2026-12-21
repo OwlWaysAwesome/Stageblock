@@ -30,8 +30,14 @@ export interface DirectorLensOptions {
   interiorSection?: boolean;
   /** Performance budget warning threshold for per-frame draw calls (default: 600). */
   maxDrawCalls?: number;
+  /** Performance budget warning threshold for per-frame render passes (default: 12). */
+  maxPasses?: number;
+  /** Performance budget warning threshold for WebGL2 GPU frame time in ms (default: 14.0). */
+  maxGpuMs?: number;
   /** Performance budget warning threshold for steady-state average FPS (default: 55). */
   minAvgFps?: number;
+  /** Framing audit mode: `'object'` checks all 8 hero corners; `'architectural'` allows intentional foreground/base cropping (default `'object'`). */
+  framingMode?: 'object' | 'architectural';
 }
 
 export interface BoxSummary {
@@ -145,6 +151,8 @@ const FLOATING_GAP_THRESHOLD = 0.02;
 const OVERLAP_DEPTH_THRESHOLD = 0.03;
 // Shared performance budget defaults matching stage.ts (kept local so lens.ts works standalone)
 const DEFAULT_MAX_DRAW_CALLS = 600;
+const DEFAULT_MAX_PASSES = 12;
+const DEFAULT_MAX_GPU_MS = 14.0;
 const DEFAULT_MIN_AVG_FPS = 55;
 
 const ROLE_COLORS: Record<string, number> = {
@@ -432,7 +440,10 @@ export function attachDirectorLens(
   const referenceImageUrl: string | undefined =
     parseQueryRefUrl() ?? opts?.referenceImageUrl;
   const maxDrawCalls: number = opts?.maxDrawCalls ?? DEFAULT_MAX_DRAW_CALLS;
+  const maxPasses: number = opts?.maxPasses ?? DEFAULT_MAX_PASSES;
+  const maxGpuMs: number = opts?.maxGpuMs ?? DEFAULT_MAX_GPU_MS;
   const minAvgFps: number = opts?.minAvgFps ?? DEFAULT_MIN_AVG_FPS;
+  const framingMode: 'object' | 'architectural' = opts?.framingMode ?? 'object';
   let activeMode: LensMode | null = null;
   let disposed = false;
 
@@ -531,10 +542,115 @@ export function attachDirectorLens(
     if (stats.drawCalls > maxDrawCalls) {
       warnings.push(`High draw calls: ${stats.drawCalls} > ${maxDrawCalls} budget`);
     }
+    if (stats.passes > maxPasses) {
+      warnings.push(`High render passes: ${stats.passes} > ${maxPasses} budget (avoid stacking GTAO/extra full-res passes)`);
+    }
+    if (stats.gpuRenderMs !== null && stats.gpuRenderMs > maxGpuMs) {
+      warnings.push(`High GPU frame time: ${stats.gpuRenderMs.toFixed(1)}ms > ${maxGpuMs}ms budget`);
+    }
     if (stats.avgFps > 0 && stats.avgFps < minAvgFps) {
       warnings.push(`Low steady FPS: ${stats.avgFps.toFixed(1)} < ${minAvgFps} target`);
     }
     return warnings;
+  }
+
+  function computeSceneCraftWarnings(exposure: ExposureAudit): string[] {
+    const craftWarnings: string[] = [];
+
+    // 1. Dynamic range check: catch washed-out / muddy over-filled lighting
+    const contrastSpread = exposure.p95 - exposure.p5;
+    if (contrastSpread < 0.28) {
+      craftWarnings.push(
+        `Low dynamic range contrast (p95-p5=${contrastSpread.toFixed(2)} < 0.28): shadows look flat/washed-out; reduce ambient/hemi fill or increase key contrast`,
+      );
+    }
+
+    // 2. Stacked HemisphereLights check (a classic cause of washed-out shadow contrast)
+    let activeHemiLights = 0;
+    stage.scene.traverse((obj) => {
+      if (
+        (obj as THREE.HemisphereLight).isHemisphereLight &&
+        isChainVisible(obj) &&
+        (obj as THREE.HemisphereLight).intensity > 0.05
+      ) {
+        activeHemiLights++;
+      }
+    });
+    if (activeHemiLights >= 2) {
+      craftWarnings.push(
+        `Multiple active HemisphereLights (${activeHemiLights}): stacked ambient fills wash out shadows; tune the single sky/rig hemiLight instead`,
+      );
+    }
+
+    // 3. Audit-gaming check: flag scenes that mark >50% of hero/prop objects allowFloat
+    const entities = collectAuditedEntities();
+    let checkedProps = 0;
+    let allowFloatCount = 0;
+    for (let i = 0; i < entities.length; i++) {
+      const role = entities[i].meta?.role;
+      if (role === 'hero' || role === 'prop') {
+        checkedProps++;
+        if (entities[i].meta?.allowFloat === true) allowFloatCount++;
+      }
+    }
+    if (checkedProps >= 6 && allowFloatCount / checkedProps > 0.55) {
+      craftWarnings.push(
+        `High allowFloat ratio (${allowFloatCount}/${checkedProps} hero/prop meshes): verify objects are physically grounded rather than suppressing floating checks`,
+      );
+    }
+
+    // 4. Anti-plastic check: catch ANY visible non-metallic mesh (>= 0.45m, big or small) lacking PBR texture maps
+    //    AND lacking Stageblock procedural weathering shader injection (strict image-generator-first / shader-fallback rule)
+    const untexturedMeshes: string[] = [];
+    for (let i = 0; i < entities.length; i++) {
+      const ent = entities[i];
+      const role = ent.meta?.role;
+      if (role === 'atmosphere' || role === 'water' || role === 'foliage') continue;
+      const diag = ent.box.getSize(tmpBoxSize).length();
+      if (diag < 0.45) continue;
+      let anyUntexturedPlastic = false;
+      for (let m = 0; m < ent.meshes.length; m++) {
+        const mesh = ent.meshes[m];
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (let k = 0; k < mats.length; k++) {
+          const mat = mats[k] as THREE.MeshStandardMaterial | undefined;
+          if (!mat || !mat.isMeshStandardMaterial) continue;
+          // Ignore distant horizon silhouettes (> 90m from camera), mirrors/metals, glass/transmissive, or emissive lights
+          const dist = ent.box.getCenter(tmpCenter).distanceTo(stage.camera.position);
+          const phys = mat as THREE.MeshPhysicalMaterial;
+          if (
+            dist > 90 ||
+            mat.metalness > 0.7 ||
+            mat.emissiveIntensity > 0.5 ||
+            (phys.isMeshPhysicalMaterial && phys.transmission > 0.2)
+          ) {
+            continue;
+          }
+          const hasTexture = Boolean(mat.map || mat.normalMap || mat.bumpMap || mat.roughnessMap);
+          const hasProceduralWeathering = Boolean(
+            mat.userData?.stageblockWeathering ||
+              (typeof mat.customProgramCacheKey === 'function' &&
+                mat.customProgramCacheKey().includes('stageblock')),
+          );
+          if (!hasTexture && !hasProceduralWeathering) {
+            anyUntexturedPlastic = true;
+            break;
+          }
+        }
+        if (anyUntexturedPlastic) break;
+      }
+      if (anyUntexturedPlastic) {
+        untexturedMeshes.push(ent.name);
+      }
+    }
+    if (untexturedMeshes.length > 0) {
+      const preview = untexturedMeshes.slice(0, 4).join(', ');
+      craftWarnings.push(
+        `Untextured flat plastic mesh(es) detected (${preview}): generate PBR textures via Nano Banana (stageblock generate-pbr / pack-pbr) + distanceDetail, or apply procedural weathering shaders if no image model is available`,
+      );
+    }
+
+    return craftWarnings;
   }
 
   function ensureBlitResources(): void {
@@ -1368,6 +1484,11 @@ export function attachDirectorLens(
       }
     }
 
+    if (framingMode === 'architectural' && coveragePct >= 18) {
+      clipped.delete('bottom');
+      clipped.delete('near');
+    }
+
     return {
       visibleCornerRatio: roundNum(visibleCount / 8, 3),
       viewportCoveragePct: roundNum(Math.max(0, Math.min(100, coveragePct)), 1),
@@ -1383,7 +1504,9 @@ export function attachDirectorLens(
 
     const { floating, overlaps } = runSpatialChecks();
     const framing = runFramingAudit();
-    const warnings = computePerfWarnings(perfSnapshot);
+    const perfWarnings = computePerfWarnings(perfSnapshot);
+    const craftWarnings = computeSceneCraftWarnings(exposure);
+    const warnings = [...perfWarnings, ...craftWarnings];
     const pass =
       floating.length === 0 &&
       overlaps.length === 0 &&
@@ -1401,7 +1524,7 @@ export function attachDirectorLens(
       framing,
       perf: {
         ...perfSnapshot,
-        budgetWarnings: [...warnings],
+        budgetWarnings: [...perfWarnings],
       },
       warnings,
     };
@@ -1590,10 +1713,15 @@ export function attachDirectorLens(
       perfWarnings.length > 0
         ? ` <span style="opacity:0.45">|</span> <span style="color:#fbbf24" title="${perfWarnings.join(' ; ')}">${perfWarnings.length} perf warn</span>`
         : '';
+    const gpuHtml =
+      s.gpuRenderMs !== null
+        ? ` <span style="opacity:0.45">|</span> GPU ${s.gpuRenderMs.toFixed(1)}ms`
+        : '';
     hudMetricsSpan.innerHTML =
       `<span>${s.avgFps.toFixed(1)} FPS</span>` +
       ` <span style="opacity:0.45">|</span> rAF ${s.rafFrameMs.toFixed(1)}ms` +
       ` <span style="opacity:0.45">|</span> CPU ${s.cpuRenderMs.toFixed(1)}ms` +
+      gpuHtml +
       ` <span style="opacity:0.45">|</span> ${s.drawCalls} calls (${s.passes} passes)` +
       ` <span style="opacity:0.45">|</span> ${formatTris(s.triangles)} tris` +
       ` <span style="opacity:0.45">|</span> <span style="color:${auditColor}">Audit: ${cachedFloatCount} float, ${cachedOverlapCount} overlap</span>` +

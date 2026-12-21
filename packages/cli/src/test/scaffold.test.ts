@@ -79,13 +79,13 @@ describe('stageblock init & add', () => {
       const copiedSkill = await fs.readFile(initRes.installedSkillPath, 'utf8');
       assert.equal(copiedSkill, skillContent);
 
-      // Verify stageblock.json bumped to 1.0.0, package.json gets semver range ^1.0.0, and vite.config.ts auto-emitted
+      // Verify stageblock.json bumped to 2.0.0, package.json gets semver range ^2.0.0, and vite.config.ts auto-emitted
       const cfg = JSON.parse(await fs.readFile(initRes.configPath, 'utf8')) as { version: string; profile?: string };
-      assert.equal(cfg.version, '1.0.0');
+      assert.equal(cfg.version, '2.0.0');
       assert.equal(cfg.profile, 'web');
       const projectPkgRaw = await fs.readFile(path.join(projectDir, 'package.json'), 'utf8');
       const projectPkg = JSON.parse(projectPkgRaw) as { dependencies?: Record<string, string> };
-      assert.equal(projectPkg.dependencies?.['@stageblock/layout'], '^1.0.0');
+      assert.equal(projectPkg.dependencies?.['@stageblock/layout'], '^2.0.0');
       assert.ok(!projectPkgRaw.includes('file:'), 'stageblock init must never write a file: path for @stageblock/layout');
       assert.equal(initRes.viteConfigPath, path.join(projectDir, 'vite.config.ts'));
       assert.equal(initRes.warnings, undefined);
@@ -327,7 +327,7 @@ describe('stageblock init & add', () => {
         version: string;
         profile: string;
       };
-      assert.equal(sbCfg.version, '1.0.0');
+      assert.equal(sbCfg.version, '2.0.0');
       assert.equal(sbCfg.profile, 'showcase');
 
       // Refuses overwrite without --force
