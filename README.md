@@ -18,7 +18,10 @@ Instead of raw primitives and slow cold-rebuild loops, Stageblock pairs a **25-m
 Create a ready-to-run Vite + TypeScript + Three.js project in one command:
 
 ```bash
-npx stageblock create ./my-world --template stylized --profile showcase
+# Specific custom world (zero predefined starter meshes — build only what fits the world):
+npx stageblock create ./my-world --world "cyberpunk rain alley" --profile showcase
+# Or start with a generic demo scene (adds predefined template meshes):
+npx stageblock create ./my-demo --template stylized --profile showcase
 cd my-world
 npm install
 npm run dev

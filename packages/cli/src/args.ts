@@ -16,6 +16,8 @@ const BOOLEAN_FLAGS = new Set([
   'flip-y',
   'force',
   'no-skill',
+  'blank',
+  'no-starter-meshes',
   'keep-raw',
   'search-only',
   'delight',

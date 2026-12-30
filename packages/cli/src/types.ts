@@ -384,13 +384,15 @@ export interface DoctorResult {
   };
 }
 
-export type CreateTemplate = 'minimal' | 'stylized' | 'architectural';
+export type CreateTemplate = 'blank' | 'minimal' | 'stylized' | 'architectural';
 
 export interface CreateProjectResult {
   status: 'OK';
   projectDir: string;
   template: CreateTemplate;
   profile: QualityProfile;
+  includeStarterMeshes: boolean;
+  world?: string;
   blocksDir: string;
   configPath: string;
   viteConfigPath: string;

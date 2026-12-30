@@ -188,15 +188,26 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'create_project',
     description:
-      'Scaffold a complete standalone Stageblock Vite + TypeScript 3D project with Stage Kit blocks, Basis transcoder, and SKILL.md.',
+      'Scaffold a complete standalone Stageblock Vite + TypeScript 3D project with Stage Kit blocks, Basis transcoder, and SKILL.md. Pass `world` (or `template: "blank"` / `includeStarterMeshes: false`) whenever building a specific kind of world so predefined template meshes are NOT injected.',
     inputSchema: {
       type: 'object',
       properties: {
         dir: { type: 'string', description: 'Target directory path for the new Stageblock project.' },
         template: {
           type: 'string',
-          enum: ['minimal', 'stylized', 'architectural'],
-          description: 'Starter scene template.',
+          enum: ['blank', 'minimal', 'stylized', 'architectural'],
+          description:
+            'Starter scene template. Defaults to "blank" when `world` is specified, or "minimal" when no specific world kind is requested.',
+        },
+        world: {
+          type: 'string',
+          description:
+            'Explicit world kind/theme requested by the user (e.g. "cyberpunk neon alley", "mars outpost"). When set, predefined starter meshes are automatically omitted.',
+        },
+        includeStarterMeshes: {
+          type: 'boolean',
+          description:
+            'Whether to inject predefined template meshes into src/main.ts. Defaults to false when `world` is set or `template` is "blank", and true only when no specific world kind is requested.',
         },
         profile: {
           type: 'string',
@@ -1253,10 +1264,13 @@ async function executeToolCall(
   if (name === 'create_project') {
     const dir = getReqString(args, 'dir');
     const template = getOptEnum<CreateTemplate>(args, 'template', [
+      'blank',
       'minimal',
       'stylized',
       'architectural',
     ]);
+    const world = getOptString(args, 'world');
+    const includeStarterMeshes = getOptBool(args, 'includeStarterMeshes');
     const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
     const installSkill = getOptBool(args, 'installSkill');
     const force = getOptBool(args, 'force');
@@ -1264,6 +1278,8 @@ async function executeToolCall(
     const result = await createProject({
       dir,
       template,
+      world,
+      includeStarterMeshes,
       profile,
       installSkill: installSkill ?? true,
       force,

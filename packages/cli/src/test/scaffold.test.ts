@@ -463,4 +463,109 @@ describe('stageblock init & add', () => {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('omits predefined starter meshes when --world, --blank, or --no-starter-meshes is specified, and keeps them only when no world kind is requested', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-world-intent-'));
+    try {
+      // 1) Explicit --world omits predefined meshes even if --template stylized is passed
+      const cyberDir = path.join(tmpRoot, 'cyber-alley');
+      const { stdout: cyberOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'create',
+        cyberDir,
+        '--world',
+        'cyberpunk rain alley',
+        '--template',
+        'stylized',
+        '--profile',
+        'showcase',
+        '--json',
+      ]);
+      const cyberRes = JSON.parse(cyberOut) as {
+        status: string;
+        template: string;
+        world?: string;
+        includeStarterMeshes: boolean;
+      };
+      assert.equal(cyberRes.status, 'OK');
+      assert.equal(cyberRes.world, 'cyberpunk rain alley');
+      assert.equal(cyberRes.includeStarterMeshes, false);
+
+      const cyberMain = await fs.readFile(path.join(cyberDir, 'src', 'main.ts'), 'utf8');
+      assert.ok(cyberMain.includes('World intent: cyberpunk rain alley'));
+      assert.ok(!cyberMain.includes('glazed-candy'));
+      assert.ok(!cyberMain.includes('frosting'));
+      assert.ok(!cyberMain.includes('hero_gem'));
+      assert.ok(!cyberMain.includes('hero_block'));
+      assert.ok(!cyberMain.includes('monument_core'));
+      assert.ok(cyberMain.includes('bloom: false'));
+      assert.ok(cyberMain.includes('gtao: false'));
+
+      const cyberCfg = JSON.parse(await fs.readFile(path.join(cyberDir, 'stageblock.json'), 'utf8')) as {
+        world?: string;
+        includeStarterMeshes?: boolean;
+      };
+      assert.equal(cyberCfg.world, 'cyberpunk rain alley');
+      assert.equal(cyberCfg.includeStarterMeshes, false);
+
+      // 2) --world without --template defaults template to 'blank'
+      const marsDir = path.join(tmpRoot, 'mars-base');
+      const { stdout: marsOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'create',
+        marsDir,
+        '--world',
+        'mars research outpost',
+        '--json',
+      ]);
+      const marsRes = JSON.parse(marsOut) as { template: string; includeStarterMeshes: boolean };
+      assert.equal(marsRes.template, 'blank');
+      assert.equal(marsRes.includeStarterMeshes, false);
+
+      // 3) --blank and --no-starter-meshes omit predefined meshes
+      const blankDir = path.join(tmpRoot, 'blank-world');
+      const { stdout: blankOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'create',
+        blankDir,
+        '--blank',
+        '--json',
+      ]);
+      const blankRes = JSON.parse(blankOut) as { template: string; includeStarterMeshes: boolean };
+      assert.equal(blankRes.template, 'blank');
+      assert.equal(blankRes.includeStarterMeshes, false);
+
+      const noMeshDir = path.join(tmpRoot, 'arch-no-meshes');
+      const { stdout: noMeshOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'create',
+        noMeshDir,
+        '--template',
+        'architectural',
+        '--no-starter-meshes',
+        '--json',
+      ]);
+      const noMeshRes = JSON.parse(noMeshOut) as { includeStarterMeshes: boolean };
+      assert.equal(noMeshRes.includeStarterMeshes, false);
+      const noMeshMain = await fs.readFile(path.join(noMeshDir, 'src', 'main.ts'), 'utf8');
+      assert.ok(!noMeshMain.includes('monument_core'));
+      assert.ok(!noMeshMain.includes('polished-marble-sss'));
+
+      // 4) No explicit world kind -> includes predefined starter meshes
+      const genericDir = path.join(tmpRoot, 'generic-demo');
+      const { stdout: genericOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'create',
+        genericDir,
+        '--json',
+      ]);
+      const genericRes = JSON.parse(genericOut) as { template: string; includeStarterMeshes: boolean };
+      assert.equal(genericRes.template, 'minimal');
+      assert.equal(genericRes.includeStarterMeshes, true);
+      const genericMain = await fs.readFile(path.join(genericDir, 'src', 'main.ts'), 'utf8');
+      assert.ok(genericMain.includes('hero_block'));
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

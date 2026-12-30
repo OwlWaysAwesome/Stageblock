@@ -53,7 +53,8 @@ const VERSION = CLI_VERSION;
 const HELP_TEXT = `stageblock v${VERSION} — AI-native live 3D world engine + CC0 asset pipeline & Stage Kit CLI
 
 Usage:
-  stageblock create <dir> [--template minimal|stylized|architectural]
+  stageblock create <dir> [--template blank|minimal|stylized|architectural]
+                          [--world <kind>] [--blank] [--no-starter-meshes]
                           [--profile web|showcase|cinema] [--no-skill] [--force] [--json]
   stageblock search <query> [--source polyhaven|ambientcg|sketchfab|smithsonian|eztree]
                             [--type hdri|texture|model] [--limit <n>] [--timeout-ms <n>] [--json]
@@ -209,10 +210,10 @@ function parseKtx2Codec(raw?: string): Ktx2Codec | undefined {
 function parseTemplate(raw?: string): CreateTemplate | undefined {
   if (!raw) return undefined;
   const norm = raw.toLowerCase();
-  if (norm === 'minimal' || norm === 'stylized' || norm === 'architectural') {
+  if (norm === 'blank' || norm === 'minimal' || norm === 'stylized' || norm === 'architectural') {
     return norm;
   }
-  throw new Error(`Invalid --template "${raw}". Expected one of: minimal, stylized, architectural`);
+  throw new Error(`Invalid --template "${raw}". Expected one of: blank, minimal, stylized, architectural`);
 }
 
 function parseInferenceMode(raw?: string): PbrInferenceMode | undefined {
@@ -740,10 +741,15 @@ async function main(): Promise<void> {
       const dir = positionals[1] ?? getStringFlag(flags, 'dir');
       if (!dir) {
         throw new Error(
-          'Missing <dir>. Usage: stageblock create <dir> [--template minimal|stylized|architectural] [--profile web|showcase|cinema]',
+          'Missing <dir>. Usage: stageblock create <dir> [--template blank|minimal|stylized|architectural] [--world <kind>] [--blank] [--no-starter-meshes] [--profile web|showcase|cinema]',
         );
       }
-      const template = parseTemplate(getStringFlag(flags, 'template'));
+      const blankFlag = getBoolFlag(flags, 'blank');
+      const noStarterMeshesFlag = getBoolFlag(flags, 'no-starter-meshes');
+      const world = getStringFlag(flags, 'world');
+      const template = parseTemplate(getStringFlag(flags, 'template')) ?? (blankFlag ? 'blank' : undefined);
+      const includeStarterMeshes =
+        blankFlag || noStarterMeshesFlag ? false : undefined;
       const profile = parseProfile(getStringFlag(flags, 'profile'));
       const noSkill = getBoolFlag(flags, 'no-skill');
       const force = getBoolFlag(flags, 'force');
@@ -753,6 +759,8 @@ async function main(): Promise<void> {
       const result = await createProject({
         dir,
         template,
+        world,
+        includeStarterMeshes,
         profile,
         installSkill: !noSkill,
         force,
@@ -764,7 +772,12 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(result, null, 2));
         return;
       }
-      console.log(`Created Stageblock project (${result.template}, profile=${result.profile}) in ${result.projectDir}`);
+      console.log(
+        `Created Stageblock project (${result.template}, profile=${result.profile}, starterMeshes=${result.includeStarterMeshes}) in ${result.projectDir}`,
+      );
+      if (result.world) {
+        console.log(`  World:      ${result.world}`);
+      }
       console.log(`  Blocks:     ${result.addedBlocks.length} copied to ${result.blocksDir}`);
       console.log(`  Vite cfg:   ${result.viteConfigPath}`);
       if (result.installedSkillPath) {

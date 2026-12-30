@@ -494,3 +494,503 @@ export function createMaterialRecipe(
 
   return mat;
 }
+
+export type ProceduralPbrPattern =
+  | 'fbm'
+  | 'ridged'
+  | 'voronoi'
+  | 'bricks'
+  | 'tiles'
+  | 'wood'
+  | 'brushed'
+  | 'fabric';
+
+export interface ProceduralPbrMapsOptions {
+  /** Procedural tileable pattern kind (default `'fbm'`). */
+  pattern?: ProceduralPbrPattern;
+  /** Square texture resolution in pixels, clamped to `[32, 1024]` (default `256`). */
+  size?: number;
+  /** Deterministic PRNG seed (default `1337`). */
+  seed?: number;
+  /** Integer tile frequency across `[0, 1]` UV domain for seamless toroidal tiling (default `4`). */
+  scale?: number;
+  /** FBM/ridged octave count in `[1, 6]` (default `4`). */
+  octaves?: number;
+  /** Low-height / crevice albedo color (default `'#6a6660'`). */
+  colorA?: THREE.ColorRepresentation;
+  /** High-height / surface albedo color (default `'#b8b2a8'`). */
+  colorB?: THREE.ColorRepresentation;
+  /** `[minRoughness, maxRoughness]` range across surface (default `[0.45, 0.85]`). */
+  roughnessRange?: [number, number];
+  /** Sobel tangent-space normal relief strength in `[0.1, 8.0]` (default `2.2`). */
+  normalStrength?: number;
+  /** Crevice ambient occlusion darkening strength in `[0, 1]` (default `0.65`). */
+  aoStrength?: number;
+  /** UV repeat applied to all generated maps (default `1`). */
+  repeat?: number | [number, number];
+  /** Anisotropic filtering level (default `4`). */
+  anisotropy?: number;
+}
+
+export interface ProceduralPbrMapsHandle {
+  readonly pattern: ProceduralPbrPattern;
+  readonly size: number;
+  /** Seamless sRGB albedo `DataTexture`. */
+  readonly map: THREE.DataTexture;
+  /** Seamless linear tangent-space Sobel normal `DataTexture`. */
+  readonly normalMap: THREE.DataTexture;
+  /** Seamless linear roughness `DataTexture`. */
+  readonly roughnessMap: THREE.DataTexture;
+  /** Seamless linear crevice ambient occlusion `DataTexture`. */
+  readonly aoMap: THREE.DataTexture;
+  /** Seamless linear heightfield `DataTexture` (compatible with `weathering.ts` `parallax` POM). */
+  readonly heightMap: THREE.DataTexture;
+  /** Bind generated PBR maps onto any `MeshStandardMaterial` or `MeshPhysicalMaterial`. */
+  applyTo<T extends THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>(
+    material: T,
+    opts?: { normalScale?: number | [number, number]; aoMapIntensity?: number; roughness?: number },
+  ): T;
+  dispose(): void;
+}
+
+function pbrWrapInt(v: number, period: number): number {
+  const m = v % period;
+  return m < 0 ? m + period : m;
+}
+
+function pbrHash2(ix: number, iy: number, seed: number): number {
+  let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041);
+  n = (n ^ (n >>> 13)) >>> 0;
+  n = Math.imul(n, 1274126177) >>> 0;
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+}
+
+function pbrTileNoise(u: number, v: number, period: number, seed: number): number {
+  const x = u * period;
+  const y = v * period;
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+
+  const x0 = pbrWrapInt(ix, period);
+  const x1 = pbrWrapInt(ix + 1, period);
+  const y0 = pbrWrapInt(iy, period);
+  const y1 = pbrWrapInt(iy + 1, period);
+
+  const a = pbrHash2(x0, y0, seed);
+  const b = pbrHash2(x1, y0, seed);
+  const c = pbrHash2(x0, y1, seed);
+  const d = pbrHash2(x1, y1, seed);
+
+  return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
+}
+
+function pbrTileFbm(u: number, v: number, basePeriod: number, octaves: number, seed: number): number {
+  let sum = 0;
+  let amp = 0.5;
+  let norm = 0;
+  let period = Math.max(1, Math.round(basePeriod));
+  for (let o = 0; o < octaves; o++) {
+    sum += pbrTileNoise(u, v, period, seed + o * 97) * amp;
+    norm += amp;
+    period *= 2;
+    amp *= 0.5;
+  }
+  return norm > 0 ? sum / norm : 0.5;
+}
+
+function pbrTileRidged(u: number, v: number, basePeriod: number, octaves: number, seed: number): number {
+  let sum = 0;
+  let amp = 0.5;
+  let norm = 0;
+  let period = Math.max(1, Math.round(basePeriod));
+  for (let o = 0; o < octaves; o++) {
+    const n = pbrTileNoise(u, v, period, seed + o * 131);
+    const r = 1 - Math.abs(n * 2 - 1);
+    sum += r * r * amp;
+    norm += amp;
+    period *= 2;
+    amp *= 0.5;
+  }
+  return norm > 0 ? sum / norm : 0.5;
+}
+
+function pbrTileVoronoi(u: number, v: number, cells: number, seed: number): { edge: number; cellId: number } {
+  const gx = u * cells;
+  const gy = v * cells;
+  const ix = Math.floor(gx);
+  const iy = Math.floor(gy);
+  let d1 = 1e9;
+  let d2 = 1e9;
+  let bestId = 0;
+
+  for (let oy = -1; oy <= 1; oy++) {
+    for (let ox = -1; ox <= 1; ox++) {
+      const cx = pbrWrapInt(ix + ox, cells);
+      const cy = pbrWrapInt(iy + oy, cells);
+      const jx = pbrHash2(cx, cy, seed + 17) * 0.8 + 0.1;
+      const jy = pbrHash2(cx, cy, seed + 53) * 0.8 + 0.1;
+      const px = ix + ox + jx;
+      const py = iy + oy + jy;
+      const dx = px - gx;
+      const dy = py - gy;
+      const dist = Math.hypot(dx, dy);
+      if (dist < d1) {
+        d2 = d1;
+        d1 = dist;
+        bestId = pbrHash2(cx, cy, seed + 109);
+      } else if (dist < d2) {
+        d2 = dist;
+      }
+    }
+  }
+  const edge = THREE.MathUtils.clamp((d2 - d1) * 2.2, 0, 1);
+  return { edge, cellId: bestId };
+}
+
+function configureProceduralTexture(
+  tex: THREE.DataTexture,
+  repeatX: number,
+  repeatY: number,
+  anisotropy: number,
+  srgb: boolean,
+): THREE.DataTexture {
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  tex.anisotropy = anisotropy;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Synthesizes deterministic, 100% seamless toroidal tileable PBR texture maps
+ * (`map`, `normalMap`, `roughnessMap`, `aoMap`, `heightMap`) on CPU `DataTexture`s with
+ * zero external dependencies or API keys — ideal for any custom world vibe offline or as
+ * relief/micro-detail maps alongside `applySurfaceWeathering({ parallax, puddles })`.
+ */
+export function createProceduralPbrMaps(
+  opts: ProceduralPbrMapsOptions = {},
+): ProceduralPbrMapsHandle {
+  const pattern: ProceduralPbrPattern = opts.pattern ?? 'fbm';
+  const size = THREE.MathUtils.clamp(Math.round(opts.size ?? 256), 32, 1024);
+  const seed = Math.round(opts.seed ?? 1337);
+  const scale = Math.max(1, Math.round(opts.scale ?? 4));
+  const octaves = THREE.MathUtils.clamp(Math.round(opts.octaves ?? 4), 1, 6);
+  const colorA = new THREE.Color(opts.colorA ?? '#6a6660');
+  const colorB = new THREE.Color(opts.colorB ?? '#b8b2a8');
+  const roughMin = THREE.MathUtils.clamp(opts.roughnessRange?.[0] ?? 0.45, 0.04, 1.0);
+  const roughMax = THREE.MathUtils.clamp(opts.roughnessRange?.[1] ?? 0.85, roughMin, 1.0);
+  const normalStrength = THREE.MathUtils.clamp(opts.normalStrength ?? 2.2, 0.1, 8.0);
+  const aoStrength = THREE.MathUtils.clamp(opts.aoStrength ?? 0.65, 0, 1);
+  const anisotropy = Math.max(1, Math.round(opts.anisotropy ?? 4));
+  const [repeatX, repeatY] = Array.isArray(opts.repeat)
+    ? [opts.repeat[0], opts.repeat[1]]
+    : [opts.repeat ?? 1, opts.repeat ?? 1];
+
+  const pixelCount = size * size;
+  const heights = new Float32Array(pixelCount);
+  const tintFactor = new Float32Array(pixelCount);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const idx = y * size + x;
+      let h = 0.5;
+      let tint = 0.5;
+
+      switch (pattern) {
+        case 'ridged': {
+          h = pbrTileRidged(u, v, scale, octaves, seed);
+          tint = h;
+          break;
+        }
+        case 'voronoi': {
+          const { edge, cellId } = pbrTileVoronoi(u, v, scale, seed);
+          const grain = pbrTileFbm(u, v, scale * 2, Math.min(3, octaves), seed + 401);
+          const bevel = THREE.MathUtils.smoothstep(edge, 0.02, 0.28);
+          h = THREE.MathUtils.clamp(bevel * (0.72 + grain * 0.28), 0, 1);
+          tint = THREE.MathUtils.clamp(bevel * (0.35 + cellId * 0.5 + grain * 0.15), 0, 1);
+          break;
+        }
+        case 'bricks': {
+          const rows = Math.max(2, scale * 2);
+          const cols = Math.max(1, scale);
+          const rowF = v * rows;
+          const rowIdx = Math.floor(rowF);
+          const rowLocal = rowF - rowIdx;
+          const stagger = (rowIdx & 1) === 1 ? 0.5 : 0.0;
+          const colF = (u * cols + stagger) % cols;
+          const colIdx = Math.floor(colF);
+          const colLocal = colF - colIdx;
+          const mortarY = 0.08;
+          const mortarX = 0.04;
+          const maskY =
+            THREE.MathUtils.smoothstep(rowLocal, 0, mortarY) *
+            (1 - THREE.MathUtils.smoothstep(rowLocal, 1 - mortarY, 1));
+          const maskX =
+            THREE.MathUtils.smoothstep(colLocal, 0, mortarX) *
+            (1 - THREE.MathUtils.smoothstep(colLocal, 1 - mortarX, 1));
+          const brickMask = maskX * maskY;
+          const brickVar = pbrHash2(colIdx, pbrWrapInt(rowIdx, rows), seed + 77);
+          const surfaceGrain = pbrTileFbm(u, v, scale * 3, Math.min(3, octaves), seed + 211);
+          h = THREE.MathUtils.clamp(0.12 + brickMask * (0.68 + surfaceGrain * 0.2), 0, 1);
+          tint = THREE.MathUtils.clamp(
+            0.15 * (1 - brickMask) + brickMask * (0.35 + brickVar * 0.45 + surfaceGrain * 0.2),
+            0,
+            1,
+          );
+          break;
+        }
+        case 'tiles': {
+          const grid = Math.max(1, scale);
+          const gx = u * grid;
+          const gy = v * grid;
+          const ix = Math.floor(gx);
+          const iy = Math.floor(gy);
+          const fx = gx - ix;
+          const fy = gy - iy;
+          const seam = 0.045;
+          const mx =
+            THREE.MathUtils.smoothstep(fx, 0, seam) *
+            (1 - THREE.MathUtils.smoothstep(fx, 1 - seam, 1));
+          const my =
+            THREE.MathUtils.smoothstep(fy, 0, seam) *
+            (1 - THREE.MathUtils.smoothstep(fy, 1 - seam, 1));
+          const tileMask = mx * my;
+          const tileVar = pbrHash2(ix, iy, seed + 307);
+          const micro = pbrTileFbm(u, v, grid * 2, Math.min(3, octaves), seed + 523);
+          h = THREE.MathUtils.clamp(0.14 + tileMask * (0.72 + micro * 0.14), 0, 1);
+          tint = THREE.MathUtils.clamp(
+            0.1 * (1 - tileMask) + tileMask * (0.4 + tileVar * 0.38 + micro * 0.22),
+            0,
+            1,
+          );
+          break;
+        }
+        case 'wood': {
+          const planks = Math.max(1, scale);
+          const px = u * planks;
+          const plankIdx = Math.floor(px);
+          const plankLocal = px - plankIdx;
+          const seam =
+            THREE.MathUtils.smoothstep(plankLocal, 0, 0.03) *
+            (1 - THREE.MathUtils.smoothstep(plankLocal, 0.97, 1));
+          const warp = pbrTileFbm(u, v, scale, Math.min(3, octaves), seed + 61) * 0.65;
+          const rings = 0.5 + 0.5 * Math.sin((u * scale * 6 + warp * 4.5 + plankIdx * 1.7) * Math.PI * 2);
+          const fiber = pbrTileNoise(u, v, scale * 8, seed + 173);
+          const plankVar = pbrHash2(plankIdx, 0, seed + 911);
+          h = THREE.MathUtils.clamp(0.15 + seam * (0.45 + rings * 0.25 + fiber * 0.15), 0, 1);
+          tint = THREE.MathUtils.clamp(
+            0.12 * (1 - seam) + seam * (0.28 + rings * 0.36 + plankVar * 0.24 + fiber * 0.12),
+            0,
+            1,
+          );
+          break;
+        }
+        case 'brushed': {
+          const streak = pbrTileFbm(u, v, scale, Math.min(3, octaves), seed + 29);
+          const fine = pbrTileNoise(u, v, Math.min(size / 2, scale * 16), seed + 443);
+          const aniso = pbrTileNoise(u * 0.25, v, Math.max(4, scale * 8), seed + 677);
+          h = THREE.MathUtils.clamp(0.32 + aniso * 0.45 + fine * 0.15 + streak * 0.08, 0, 1);
+          tint = THREE.MathUtils.clamp(0.25 + aniso * 0.5 + streak * 0.25, 0, 1);
+          break;
+        }
+        case 'fabric': {
+          const threads = Math.max(4, scale * 4);
+          const wx = Math.sin(u * threads * Math.PI * 2);
+          const wy = Math.sin(v * threads * Math.PI * 2);
+          const overUnder = Math.sin((u * threads + v * threads) * Math.PI) >= 0 ? 1 : 0;
+          const weave = overUnder ? 0.5 + 0.5 * wx : 0.5 + 0.5 * wy;
+          const fuzz = pbrTileNoise(u, v, Math.min(size / 2, threads * 2), seed + 809);
+          h = THREE.MathUtils.clamp(0.2 + weave * 0.65 + fuzz * 0.15, 0, 1);
+          tint = THREE.MathUtils.clamp(0.25 + weave * 0.55 + fuzz * 0.2, 0, 1);
+          break;
+        }
+        case 'fbm':
+        default: {
+          h = pbrTileFbm(u, v, scale, octaves, seed);
+          tint = h;
+          break;
+        }
+      }
+
+      heights[idx] = h;
+      tintFactor[idx] = tint;
+    }
+  }
+
+  const albedoData = new Uint8Array(pixelCount * 4);
+  const normalData = new Uint8Array(pixelCount * 4);
+  const roughData = new Uint8Array(pixelCount * 4);
+  const aoData = new Uint8Array(pixelCount * 4);
+  const heightData = new Uint8Array(pixelCount * 4);
+
+  const tmpColor = new THREE.Color();
+  const sampleH = (sx: number, sy: number): number =>
+    heights[pbrWrapInt(sy, size) * size + pbrWrapInt(sx, size)];
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const idx = y * size + x;
+      const p4 = idx * 4;
+      const h = heights[idx];
+      const t = tintFactor[idx];
+
+      // 1. Albedo (sRGB byte values)
+      tmpColor.copy(colorA).lerp(colorB, t);
+      albedoData[p4] = Math.round(THREE.MathUtils.clamp(tmpColor.r, 0, 1) * 255);
+      albedoData[p4 + 1] = Math.round(THREE.MathUtils.clamp(tmpColor.g, 0, 1) * 255);
+      albedoData[p4 + 2] = Math.round(THREE.MathUtils.clamp(tmpColor.b, 0, 1) * 255);
+      albedoData[p4 + 3] = 255;
+
+      // 2. Sobel tangent-space normal map (toroidal wrap -> zero seam artifacts)
+      const tl = sampleH(x - 1, y - 1);
+      const tc = sampleH(x, y - 1);
+      const tr = sampleH(x + 1, y - 1);
+      const ml = sampleH(x - 1, y);
+      const mr = sampleH(x + 1, y);
+      const bl = sampleH(x - 1, y + 1);
+      const bc = sampleH(x, y + 1);
+      const br = sampleH(x + 1, y + 1);
+
+      const dX = (tr + 2 * mr + br - (tl + 2 * ml + bl)) * normalStrength;
+      const dY = (bl + 2 * bc + br - (tl + 2 * tc + tr)) * normalStrength;
+      const invLen = 1 / Math.hypot(-dX, -dY, 1.0);
+      const nx = -dX * invLen;
+      const ny = -dY * invLen;
+      const nz = invLen;
+
+      normalData[p4] = Math.round((nx * 0.5 + 0.5) * 255);
+      normalData[p4 + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      normalData[p4 + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      normalData[p4 + 3] = 255;
+
+      // 3. Roughness map (crevices rougher, raised worn spots smoother)
+      const rVal = THREE.MathUtils.lerp(roughMax, roughMin, h);
+      const rByte = Math.round(THREE.MathUtils.clamp(rVal, 0, 1) * 255);
+      roughData[p4] = rByte;
+      roughData[p4 + 1] = rByte;
+      roughData[p4 + 2] = rByte;
+      roughData[p4 + 3] = 255;
+
+      // 4. Crevice Ambient Occlusion (local concavity vs 3x3 neighborhood average)
+      const localAvg = (tl + tc + tr + ml + mr + bl + bc + br) / 8;
+      const cavity = THREE.MathUtils.clamp((localAvg - h) * 3.5 + (1 - h) * 0.35, 0, 1);
+      const aoVal = THREE.MathUtils.clamp(1 - cavity * aoStrength, 0.15, 1);
+      const aoByte = Math.round(aoVal * 255);
+      aoData[p4] = aoByte;
+      aoData[p4 + 1] = aoByte;
+      aoData[p4 + 2] = aoByte;
+      aoData[p4 + 3] = 255;
+
+      // 5. Height map
+      const hByte = Math.round(THREE.MathUtils.clamp(h, 0, 1) * 255);
+      heightData[p4] = hByte;
+      heightData[p4 + 1] = hByte;
+      heightData[p4 + 2] = hByte;
+      heightData[p4 + 3] = 255;
+    }
+  }
+
+  const map = configureProceduralTexture(
+    new THREE.DataTexture(albedoData, size, size, THREE.RGBAFormat),
+    repeatX,
+    repeatY,
+    anisotropy,
+    true,
+  );
+  map.name = `stageblock_proc_${pattern}_albedo`;
+
+  const normalMap = configureProceduralTexture(
+    new THREE.DataTexture(normalData, size, size, THREE.RGBAFormat),
+    repeatX,
+    repeatY,
+    anisotropy,
+    false,
+  );
+  normalMap.name = `stageblock_proc_${pattern}_normal`;
+
+  const roughnessMap = configureProceduralTexture(
+    new THREE.DataTexture(roughData, size, size, THREE.RGBAFormat),
+    repeatX,
+    repeatY,
+    anisotropy,
+    false,
+  );
+  roughnessMap.name = `stageblock_proc_${pattern}_roughness`;
+
+  const aoMap = configureProceduralTexture(
+    new THREE.DataTexture(aoData, size, size, THREE.RGBAFormat),
+    repeatX,
+    repeatY,
+    anisotropy,
+    false,
+  );
+  aoMap.name = `stageblock_proc_${pattern}_ao`;
+
+  const heightMap = configureProceduralTexture(
+    new THREE.DataTexture(heightData, size, size, THREE.RGBAFormat),
+    repeatX,
+    repeatY,
+    anisotropy,
+    false,
+  );
+  heightMap.name = `stageblock_proc_${pattern}_height`;
+
+  let disposed = false;
+
+  return {
+    pattern,
+    size,
+    map,
+    normalMap,
+    roughnessMap,
+    aoMap,
+    heightMap,
+    applyTo<T extends THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>(
+      material: T,
+      applyOpts: { normalScale?: number | [number, number]; aoMapIntensity?: number; roughness?: number } = {},
+    ): T {
+      material.map = map;
+      material.normalMap = normalMap;
+      material.roughnessMap = roughnessMap;
+      material.aoMap = aoMap;
+      // Ensure aoMap reads from uv0 by default so procedural geometries work without uv1
+      if ('channel' in aoMap) {
+        (aoMap as THREE.Texture & { channel: number }).channel = 0;
+      }
+      material.roughness = applyOpts.roughness ?? 1.0;
+      if (applyOpts.normalScale !== undefined) {
+        if (Array.isArray(applyOpts.normalScale)) {
+          material.normalScale.set(applyOpts.normalScale[0], applyOpts.normalScale[1]);
+        } else {
+          material.normalScale.set(applyOpts.normalScale, applyOpts.normalScale);
+        }
+      }
+      if (applyOpts.aoMapIntensity !== undefined) {
+        material.aoMapIntensity = applyOpts.aoMapIntensity;
+      }
+      material.needsUpdate = true;
+      return material;
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      map.dispose();
+      normalMap.dispose();
+      roughnessMap.dispose();
+      aoMap.dispose();
+      heightMap.dispose();
+    },
+  };
+}
+

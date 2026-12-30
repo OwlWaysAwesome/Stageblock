@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 import type { StageHandle } from './stage';
 
 export type ProbeVolumeSpec =
@@ -1450,3 +1451,266 @@ export function createIrradianceGrid(
     dispose,
   };
 }
+
+export interface PlanarReflectorOptions {
+  /** Plane dimensions `[width, height]` in meters or circular `{ radius }` (default `[16, 16]`). */
+  size?: [number, number] | { radius: number };
+  /** Optional custom planar geometry in local XY (`+Z` normal). Overrides `size`. */
+  geometry?: THREE.BufferGeometry;
+  /** `'horizontal'` rotates plane onto world XZ (`+Y` normal, e.g. floor/plaza); `'vertical'` keeps `+Z` normal (e.g. wall mirror). Default `'horizontal'`. */
+  orientation?: 'horizontal' | 'vertical';
+  /** World-space position of the reflector center (default `[0, 0, 0]`). */
+  position?: THREE.Vector3 | [number, number, number];
+  /** Underlying surface color blended beneath Fresnel reflections (default `'#1c2026'`). */
+  baseColor?: THREE.ColorRepresentation;
+  /** Reflection color tint multiplier (default `'#ffffff'`). */
+  tint?: THREE.ColorRepresentation;
+  /** Peak reflection strength `[0..1]` (default `0.78`; `1.0` for pure mirror, `0.35..0.6` for polished stone). */
+  reflectivity?: number;
+  /** Fresnel grazing exponent `[0..6]` (`0` = angle-independent mirror, default `2.2`). */
+  fresnelPower?: number;
+  /** Minimum facing-angle reflection floor `[0..1]` (`1.0` = pure mirror, default `0.18`). */
+  fresnelBias?: number;
+  /** Reflection blur softness `[0..1]` simulating satin/semi-gloss floor roughness (default `0.08`). */
+  roughness?: number;
+  /** Surface opacity `[0..1]` (default `1.0`; use `< 1.0` for transparent glossy/wet glaze overlays). */
+  opacity?: number;
+  /** Viewport-relative reflection texture scale clamped `[128, 1024]` (default `0.5`). */
+  reflectionScale?: number;
+  /** Explicit square reflection texture size in pixels (overrides `reflectionScale`). */
+  reflectionTextureSize?: number;
+  /** Layer indices (`1..31`) disabled on the virtual reflection camera to omit heavy distant meshes. */
+  reflectionExcludeLayers?: number[];
+  /** Planar clip bias to avoid reflection acne (default `0.003`). */
+  clipBias?: number;
+  /** Optional mesh name (default `'stageblock_planar_reflector'`). */
+  name?: string;
+}
+
+export interface PlanarReflectorHandle {
+  readonly mesh: THREE.Mesh;
+  setReflectivity(value: number): void;
+  setRoughness(value: number): void;
+  setOpacity(value: number): void;
+  dispose(): void;
+}
+
+/**
+ * General-purpose planar reflection surface (`Reflector`) decoupled from water waves/foam —
+ * ideal for polished marble/terrazzo floors, wall mirrors, rain-slicked plazas, and ice.
+ * Automatically skips reflection rendering during `?lens=sheet`, GTAO, depth/normal G-buffer,
+ * and orthographic camera passes.
+ */
+export function createPlanarReflector(opts: PlanarReflectorOptions = {}): PlanarReflectorHandle {
+  const orientation = opts.orientation ?? 'horizontal';
+  const ownsGeometry = !opts.geometry;
+  let geometry: THREE.BufferGeometry;
+  if (opts.geometry) {
+    geometry = opts.geometry;
+  } else if (opts.size && !Array.isArray(opts.size) && 'radius' in opts.size) {
+    geometry = new THREE.CircleGeometry(Math.max(0.1, opts.size.radius), 48);
+  } else {
+    const [w, h] = Array.isArray(opts.size) ? opts.size : [16, 16];
+    geometry = new THREE.PlaneGeometry(Math.max(0.1, w), Math.max(0.1, h));
+  }
+
+  const hasExplicitSize = opts.reflectionTextureSize !== undefined;
+  const reflectionScale = THREE.MathUtils.clamp(opts.reflectionScale ?? 0.5, 0.15, 1.0);
+  const initialBaseW =
+    typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1024;
+  const initialBaseH =
+    typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 1024;
+  const initialW = hasExplicitSize
+    ? Math.max(128, Math.round(opts.reflectionTextureSize!))
+    : THREE.MathUtils.clamp(Math.round(initialBaseW * reflectionScale), 128, 1024);
+  const initialH = hasExplicitSize
+    ? Math.max(128, Math.round(opts.reflectionTextureSize!))
+    : THREE.MathUtils.clamp(Math.round(initialBaseH * reflectionScale), 128, 1024);
+
+  const excludeLayers = (opts.reflectionExcludeLayers ?? []).filter(
+    (l) => Number.isInteger(l) && l >= 1 && l <= 31,
+  );
+
+  const baseColor = new THREE.Color(opts.baseColor ?? '#1c2026');
+  const tint = new THREE.Color(opts.tint ?? '#ffffff');
+  const reflectivity = THREE.MathUtils.clamp(opts.reflectivity ?? 0.78, 0, 1);
+  const fresnelPower = THREE.MathUtils.clamp(opts.fresnelPower ?? 2.2, 0, 6);
+  const fresnelBias = THREE.MathUtils.clamp(opts.fresnelBias ?? 0.18, 0, 1);
+  const roughness = THREE.MathUtils.clamp(opts.roughness ?? 0.08, 0, 1);
+  const opacity = THREE.MathUtils.clamp(opts.opacity ?? 1.0, 0, 1);
+
+  const planarShader = {
+    name: 'StageblockPlanarReflectorShader',
+    uniforms: {
+      color: { value: tint },
+      tDiffuse: { value: null as THREE.Texture | null },
+      textureMatrix: { value: new THREE.Matrix4() },
+      uBaseColor: { value: baseColor },
+      uReflectivity: { value: reflectivity },
+      uFresnelPower: { value: fresnelPower },
+      uFresnelBias: { value: fresnelBias },
+      uRoughness: { value: roughness },
+      uOpacity: { value: opacity },
+      uTexelSize: { value: new THREE.Vector2(1 / initialW, 1 / initialH) },
+    },
+    vertexShader: /* glsl */ `
+      uniform mat4 textureMatrix;
+      varying vec4 vUv;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vUv = textureMatrix * vec4( position, 1.0 );
+        vec4 wp = modelMatrix * vec4( position, 1.0 );
+        vWorldPos = wp.xyz;
+        vWorldNormal = normalize( mat3( modelMatrix ) * normal );
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 color;
+      uniform sampler2D tDiffuse;
+      uniform vec3 uBaseColor;
+      uniform float uReflectivity;
+      uniform float uFresnelPower;
+      uniform float uFresnelBias;
+      uniform float uRoughness;
+      uniform float uOpacity;
+      uniform vec2 uTexelSize;
+
+      varying vec4 vUv;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      vec3 samplePlanarSafe( vec2 uv ) {
+        return max( texture2D( tDiffuse, clamp( uv, vec2( 0.002 ), vec2( 0.998 ) ) ).rgb, vec3( 0.0 ) );
+      }
+
+      void main() {
+        vec2 projUv = vUv.xy / max( abs( vUv.w ), 0.0001 );
+        vec3 reflCol = samplePlanarSafe( projUv );
+
+        // Optional 5-tap softness kernel for satin/semi-gloss reflective floors
+        if ( uRoughness > 0.015 ) {
+          vec2 blurR = uTexelSize * ( uRoughness * 14.0 );
+          vec3 blurSum = reflCol * 0.36;
+          blurSum += samplePlanarSafe( projUv + vec2( blurR.x, blurR.y ) ) * 0.16;
+          blurSum += samplePlanarSafe( projUv + vec2( -blurR.x, blurR.y ) ) * 0.16;
+          blurSum += samplePlanarSafe( projUv + vec2( blurR.x, -blurR.y ) ) * 0.16;
+          blurSum += samplePlanarSafe( projUv + vec2( -blurR.x, -blurR.y ) ) * 0.16;
+          reflCol = blurSum;
+        }
+
+        reflCol *= color;
+
+        vec3 V = normalize( cameraPosition - vWorldPos );
+        vec3 N = normalize( vWorldNormal );
+        float ndv = clamp( abs( dot( N, V ) ), 0.0, 1.0 );
+        float fresnel = uFresnelPower <= 0.001
+          ? 1.0
+          : clamp( uFresnelBias + ( 1.0 - uFresnelBias ) * pow( 1.0 - ndv, uFresnelPower ), 0.0, 1.0 );
+        float mixW = clamp( fresnel * uReflectivity, 0.0, 1.0 );
+
+        vec3 finalRgb = mix( uBaseColor, reflCol, mixW );
+        gl_FragColor = vec4( finalRgb, uOpacity );
+        #include <colorspace_fragment>
+      }
+    `,
+  };
+
+  const reflector = new Reflector(geometry, {
+    clipBias: opts.clipBias ?? 0.003,
+    textureWidth: initialW,
+    textureHeight: initialH,
+    color: tint,
+    shader: planarShader,
+  });
+
+  const mat = reflector.material as THREE.ShaderMaterial;
+  mat.transparent = opacity < 0.999;
+  mat.depthWrite = opacity >= 0.999;
+
+  const rawOnBeforeRender = reflector.onBeforeRender;
+  const tmpCanvasSize = new THREE.Vector2();
+  let curRtW = initialW;
+  let curRtH = initialH;
+
+  reflector.onBeforeRender = function (
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    geom: THREE.BufferGeometry,
+    material: THREE.Material,
+    group: THREE.Group,
+  ) {
+    if (scene.overrideMaterial) return;
+    if (!(camera as THREE.PerspectiveCamera).isPerspectiveCamera) return;
+    if (scene.userData?.stageblock?.skipPlanarReflections) return;
+
+    if (!hasExplicitSize) {
+      renderer.getSize(tmpCanvasSize);
+      const targetW = THREE.MathUtils.clamp(Math.round(tmpCanvasSize.x * reflectionScale), 128, 1024);
+      const targetH = THREE.MathUtils.clamp(Math.round(tmpCanvasSize.y * reflectionScale), 128, 1024);
+      if (targetW !== curRtW || targetH !== curRtH) {
+        curRtW = targetW;
+        curRtH = targetH;
+        reflector.getRenderTarget().setSize(curRtW, curRtH);
+        (mat.uniforms.uTexelSize.value as THREE.Vector2).set(1 / curRtW, 1 / curRtH);
+      }
+    }
+
+    const reflCompat = reflector as Reflector & {
+      camera?: THREE.PerspectiveCamera;
+    };
+    if (excludeLayers.length > 0 && reflCompat.camera) {
+      for (const layer of excludeLayers) {
+        reflCompat.camera.layers.disable(layer);
+      }
+    }
+
+    rawOnBeforeRender.call(this, renderer, scene, camera, geom, material, group);
+  };
+
+  if (orientation === 'horizontal') {
+    reflector.rotation.x = -Math.PI / 2;
+  }
+  if (opts.position) {
+    reflector.position.copy(toVector3(opts.position));
+  }
+  reflector.name = opts.name ?? 'stageblock_planar_reflector';
+  reflector.frustumCulled = true;
+  reflector.receiveShadow = false;
+  reflector.castShadow = false;
+  reflector.userData.stageblock = {
+    role: 'prop',
+    excludeFromGtao: true,
+    excludeFromProbes: true,
+  };
+
+  let disposed = false;
+
+  return {
+    mesh: reflector,
+    setReflectivity(value: number): void {
+      mat.uniforms.uReflectivity.value = THREE.MathUtils.clamp(value, 0, 1);
+    },
+    setRoughness(value: number): void {
+      mat.uniforms.uRoughness.value = THREE.MathUtils.clamp(value, 0, 1);
+    },
+    setOpacity(value: number): void {
+      const clamped = THREE.MathUtils.clamp(value, 0, 1);
+      mat.uniforms.uOpacity.value = clamped;
+      mat.transparent = clamped < 0.999;
+      mat.depthWrite = clamped >= 0.999;
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      reflector.dispose();
+      if (ownsGeometry) {
+        geometry.dispose();
+      }
+    },
+  };
+}
+

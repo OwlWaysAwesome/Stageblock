@@ -61,6 +61,8 @@ export interface InitOptions {
   registryDir?: string;
   skillPath?: string;
   profile?: QualityProfile;
+  world?: string;
+  includeStarterMeshes?: boolean;
 }
 
 export interface InitResult {
@@ -80,6 +82,10 @@ export interface CreateProjectOptions {
   dir: string;
   template?: CreateTemplate;
   profile?: QualityProfile;
+  /** Explicit world theme/kind requested by the user. When provided, predefined starter meshes are omitted unless `includeStarterMeshes: true` is explicitly passed. */
+  world?: string;
+  /** Whether to populate `src/main.ts` with predefined starter meshes. Defaults to `false` when `world` is provided or `template === 'blank'`, and `true` otherwise. */
+  includeStarterMeshes?: boolean;
   installSkill?: boolean;
   force?: boolean;
   registryDir?: string;
@@ -115,6 +121,8 @@ interface StageblockConfig {
   version: string;
   blocksDir: string;
   profile?: QualityProfile;
+  world?: string;
+  includeStarterMeshes?: boolean;
   installedBlocks: string[];
 }
 
@@ -205,6 +213,8 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
   const available = await discoverBlocks(registryDir);
   let existingBlocks: string[] = [];
   let existingProfile: QualityProfile | undefined;
+  let existingWorld: string | undefined;
+  let existingIncludeStarterMeshes: boolean | undefined;
   if (await exists(configPath)) {
     try {
       const parsed = JSON.parse(await fs.readFile(configPath, 'utf8')) as Partial<StageblockConfig>;
@@ -214,16 +224,29 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
       if (parsed.profile) {
         existingProfile = parsed.profile;
       }
+      if (typeof parsed.world === 'string' && parsed.world.trim().length > 0) {
+        existingWorld = parsed.world.trim();
+      }
+      if (typeof parsed.includeStarterMeshes === 'boolean') {
+        existingIncludeStarterMeshes = parsed.includeStarterMeshes;
+      }
     } catch {
       // overwrite malformed config
     }
   }
 
   const profile: QualityProfile = options.profile ?? existingProfile ?? 'web';
+  const world = options.world?.trim() || existingWorld;
+  const includeStarterMeshes =
+    options.includeStarterMeshes !== undefined
+      ? options.includeStarterMeshes
+      : existingIncludeStarterMeshes;
   const config: StageblockConfig = {
     version: CLI_VERSION,
     blocksDir: 'src/stageblock',
     profile,
+    ...(world ? { world } : {}),
+    ...(includeStarterMeshes !== undefined ? { includeStarterMeshes } : {}),
     installedBlocks: existingBlocks,
   };
   await fs.writeFile(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
@@ -388,6 +411,12 @@ export async function addBlocks(options: AddOptions): Promise<AddResult> {
         version: parsed.version ?? CLI_VERSION,
         blocksDir: parsed.blocksDir ?? 'src/stageblock',
         ...(parsed.profile ? { profile: parsed.profile } : {}),
+        ...(typeof parsed.world === 'string' && parsed.world.trim().length > 0
+          ? { world: parsed.world.trim() }
+          : {}),
+        ...(typeof parsed.includeStarterMeshes === 'boolean'
+          ? { includeStarterMeshes: parsed.includeStarterMeshes }
+          : {}),
         installedBlocks: Array.from(merged),
       };
       await fs.writeFile(configPath, JSON.stringify(updated, null, 2) + '\n', 'utf8');
@@ -462,7 +491,65 @@ const STARTER_TSCONFIG = `{
 }
 `;
 
-function buildStarterMainTs(template: CreateTemplate): string {
+function buildBlankMainTs(world?: string): string {
+  const safeWorld = world ? world.replace(/[\r\n]+/g, ' ').trim() : '';
+  const worldBanner = safeWorld
+    ? `// World intent: ${safeWorld}\n`
+    : '// Clean, vibe-agnostic Stageblock canvas (no predefined starter meshes).\n';
+  return `${worldBanner}// Add ONLY the lighting, geometry, materials, and visual effects this world actually needs.
+// See .agents/skills/stageblock/SKILL.md for the step-by-step selective visual pipeline.
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import {
+  attachDirectorLens,
+  createStage,
+} from './stageblock/index';
+
+const container = document.getElementById('app') ?? document.body;
+
+const stage = createStage({
+  container,
+  fov: 38,
+  exposure: 1.0,
+  msaaSamples: 4,
+  gtao: false,
+  bloom: false,
+  optical: false,
+  shadows: true,
+  ktx2TranscoderPath: './basis/',
+});
+
+// Populate heroRoot and stage.scene with meshes, PBR textures, and lighting tailored to this world.
+const heroRoot = new THREE.Group();
+heroRoot.name = 'hero_root';
+heroRoot.userData.stageblock = { role: 'hero' };
+stage.scene.add(heroRoot);
+
+stage.camera.position.set(6.0, 3.2, 8.0);
+const controls = new OrbitControls(stage.camera, stage.renderer.domElement);
+controls.target.set(0, 1.0, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.update();
+
+stage.onTick(() => {
+  controls.update();
+});
+
+attachDirectorLens(stage, { heroRoot });
+stage.start();
+`;
+}
+
+function buildStarterMainTs(
+  template: CreateTemplate,
+  includeStarterMeshes: boolean,
+  world?: string,
+): string {
+  if (!includeStarterMeshes || template === 'blank') {
+    return buildBlankMainTs(world);
+  }
+
   if (template === 'stylized') {
     return `import * as THREE from 'three';
 import {
@@ -485,8 +572,7 @@ const stage = createStage({
   fov: 38,
   exposure: 1.0,
   msaaSamples: 4,
-  gtao: true,
-  gtaoScale: 0.5,
+  gtao: false,
   bloom: true,
   bloomThreshold: 1.15,
   bloomStrength: 0.24,
@@ -568,8 +654,7 @@ const stage = createStage({
   fov: 38,
   exposure: 1.0,
   msaaSamples: 4,
-  gtao: true,
-  gtaoScale: 0.5,
+  gtao: false,
   bloom: true,
   bloomThreshold: 1.15,
   bloomStrength: 0.2,
@@ -649,8 +734,7 @@ const stage = createStage({
   fov: 38,
   exposure: 1.0,
   msaaSamples: 4,
-  gtao: true,
-  gtaoScale: 0.5,
+  gtao: false,
   bloom: true,
   bloomThreshold: 1.15,
   bloomStrength: 0.22,
@@ -701,7 +785,12 @@ stage.start();
 
 export async function createProject(options: CreateProjectOptions): Promise<CreateProjectResult> {
   const projectDir = path.resolve(options.dir);
-  const template: CreateTemplate = options.template ?? 'minimal';
+  const world = options.world?.trim() || undefined;
+  const template: CreateTemplate = options.template ?? (world ? 'blank' : 'minimal');
+  const includeStarterMeshes =
+    options.includeStarterMeshes !== undefined
+      ? options.includeStarterMeshes
+      : !world && template !== 'blank';
   const profile: QualityProfile = options.profile ?? 'web';
   const installSkill = options.installSkill !== false;
   const force = Boolean(options.force);
@@ -748,7 +837,11 @@ export async function createProject(options: CreateProjectOptions): Promise<Crea
     fs.writeFile(pkgPath, JSON.stringify(pkgJson, null, 2) + '\n', 'utf8'),
     fs.writeFile(path.join(projectDir, 'tsconfig.json'), STARTER_TSCONFIG, 'utf8'),
     fs.writeFile(path.join(projectDir, 'index.html'), STARTER_INDEX_HTML, 'utf8'),
-    fs.writeFile(path.join(projectDir, 'src', 'main.ts'), buildStarterMainTs(template), 'utf8'),
+    fs.writeFile(
+      path.join(projectDir, 'src', 'main.ts'),
+      buildStarterMainTs(template, includeStarterMeshes, world),
+      'utf8',
+    ),
     fs.writeFile(path.join(projectDir, 'vite.config.ts'), DEFAULT_VITE_CONFIG, 'utf8'),
   ]);
 
@@ -756,6 +849,8 @@ export async function createProject(options: CreateProjectOptions): Promise<Crea
     dir: projectDir,
     installSkill,
     profile,
+    world,
+    includeStarterMeshes,
     registryDir: options.registryDir,
     skillPath: options.skillPath,
   });
@@ -772,6 +867,8 @@ export async function createProject(options: CreateProjectOptions): Promise<Crea
     projectDir,
     template,
     profile,
+    includeStarterMeshes,
+    ...(world ? { world } : {}),
     blocksDir: addRes.blocksDir,
     configPath: initRes.configPath,
     viteConfigPath: initRes.viteConfigPath ?? path.join(projectDir, 'vite.config.ts'),

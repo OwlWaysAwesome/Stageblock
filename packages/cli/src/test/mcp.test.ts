@@ -451,6 +451,32 @@ describe('stageblock mcp server', () => {
       assert.equal(errStructured.status, 'ERROR');
       assert.ok(errStructured.error?.includes('heroImagePath'));
 
+      // 3b) MCP create_project with explicit world kind omits predefined starter meshes
+      const customWorldDir = path.join(tmpDir, 'underwater-temple');
+      const customResp = await client.request(6, 'tools/call', {
+        name: 'create_project',
+        arguments: {
+          dir: customWorldDir,
+          world: 'underwater coral temple',
+          profile: 'showcase',
+          installSkill: true,
+        },
+      });
+      const customStruct = customResp.result?.structuredContent as {
+        status: string;
+        template: string;
+        world?: string;
+        includeStarterMeshes: boolean;
+      };
+      assert.equal(customStruct.status, 'OK');
+      assert.equal(customStruct.template, 'blank');
+      assert.equal(customStruct.world, 'underwater coral temple');
+      assert.equal(customStruct.includeStarterMeshes, false);
+      const customMain = await fs.readFile(path.join(customWorldDir, 'src', 'main.ts'), 'utf8');
+      assert.ok(customMain.includes('World intent: underwater coral temple'));
+      assert.ok(!customMain.includes('hero_block'));
+      assert.ok(!customMain.includes('glazed-candy'));
+
       const closed = await client.close();
       assert.equal(closed.code, 0);
 
@@ -489,9 +515,11 @@ describe('stageblock mcp server', () => {
       assert.ok(createMsg, 'Expected create_project response even after immediate stdin EOF');
       const createStruct = createMsg.result?.structuredContent as {
         status: string;
+        includeStarterMeshes: boolean;
         addedBlocks: string[];
       };
       assert.equal(createStruct.status, 'OK');
+      assert.equal(createStruct.includeStarterMeshes, true);
       assert.equal(createStruct.addedBlocks.length, 25);
       await fs.access(path.join(projDir, 'stageblock.json'));
       for (const f of ['shaderHook.ts', 'scene.ts', 'audio.ts', 'sequencer.ts', 'world.ts', 'viewer.ts', 'tiles.ts', 'webgpu.ts']) {
