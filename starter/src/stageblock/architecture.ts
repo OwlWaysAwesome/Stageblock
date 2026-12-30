@@ -178,6 +178,24 @@ export interface WallWithOpeningsOptions {
  * doors with jambs/lintels, and arched passages) plus optional baseboard and crown cornice.
  * Base rests at `y = 0`, wall spans `[-width/2, +width/2]` along X and `[-thickness/2, +thickness/2]` along Z.
  */
+function scaleCylindricalUVs(
+  geometry: THREE.BufferGeometry,
+  circumference: number,
+  height: number,
+  uvScale = 0.5,
+): THREE.BufferGeometry {
+  const uv = geometry.getAttribute('uv');
+  if (uv) {
+    const su = Math.max(0.1, circumference * uvScale);
+    const sv = Math.max(0.1, height * uvScale);
+    for (let i = 0; i < uv.count; i++) {
+      uv.setXY(i, uv.getX(i) * su, uv.getY(i) * sv);
+    }
+    uv.needsUpdate = true;
+  }
+  return geometry;
+}
+
 export function createWallWithOpenings(opts: WallWithOpeningsOptions): ArchitecturePartHandle {
   const group = new THREE.Group();
   group.name = opts.name ?? 'parametric_wall';
@@ -199,6 +217,7 @@ export function createWallWithOpenings(opts: WallWithOpeningsOptions): Architect
       metalness: 0.05,
       transparent: true,
       opacity: 0.34,
+      side: THREE.DoubleSide,
     },
     owned,
   );
@@ -233,6 +252,7 @@ export function createWallWithOpenings(opts: WallWithOpeningsOptions): Architect
       hole.lineTo(right, y0);
       hole.lineTo(right, springY);
       hole.absarc(cx, springY, archR, 0, Math.PI, false);
+      hole.lineTo(left, springY);
       hole.lineTo(left, y0);
     } else {
       hole.moveTo(left, y0);
@@ -329,13 +349,35 @@ export function createWallWithOpenings(opts: WallWithOpeningsOptions): Architect
     }
   }
 
-  // Optional baseboard & crown cornice
+  // Optional baseboard (segmented around floor-level doors/arches so doorways remain unobstructed) & crown cornice
   if (opts.baseboard) {
     const bbH = Math.min(0.14, h * 0.08);
-    const bbGeo = applyWorldBoxUVs(new THREE.BoxGeometry(w, bbH, t + 0.04), uvScale);
-    const bb = configureMesh(new THREE.Mesh(bbGeo, trimMat), `${group.name}_baseboard`);
-    bb.position.set(0, bbH / 2, 0);
-    group.add(bb);
+    const cutouts = validOpenings
+      .filter((op) => op.y0 <= bbH + 0.01)
+      .map((op) => [op.x - op.clampedW / 2, op.x + op.clampedW / 2] as [number, number])
+      .sort((a, b) => a[0] - b[0]);
+
+    const segments: Array<[number, number]> = [];
+    let cursor = -hw;
+    for (const [cStart, cEnd] of cutouts) {
+      if (cStart > cursor + 0.02) {
+        segments.push([cursor, Math.min(hw, cStart)]);
+      }
+      cursor = Math.max(cursor, cEnd);
+    }
+    if (hw > cursor + 0.02) {
+      segments.push([cursor, hw]);
+    }
+
+    for (let s = 0; s < segments.length; s++) {
+      const [x0, x1] = segments[s];
+      const segW = x1 - x0;
+      const bbGeo = applyWorldBoxUVs(new THREE.BoxGeometry(segW, bbH, t + 0.04), uvScale);
+      const segName = segments.length === 1 ? `${group.name}_baseboard` : `${group.name}_baseboard_${s}`;
+      const bb = configureMesh(new THREE.Mesh(bbGeo, trimMat), segName);
+      bb.position.set((x0 + x1) * 0.5, bbH / 2, 0);
+      group.add(bb);
+    }
   }
   if (opts.cornice) {
     const cH = Math.min(0.18, h * 0.09);
@@ -537,7 +579,12 @@ export function createStaircase(opts: StaircaseOptions): ArchitecturePartHandle 
     const dAngle = totalAngle / steps;
 
     // Central spine column
-    const colGeo = applyWorldBoxUVs(new THREE.CylinderGeometry(innerR, innerR, height + railH, 18), uvScale);
+    const colGeo = scaleCylindricalUVs(
+      new THREE.CylinderGeometry(innerR, innerR, height + railH, 18),
+      Math.PI * 2 * innerR,
+      height + railH,
+      uvScale,
+    );
     const col = configureMesh(new THREE.Mesh(colGeo, railMat), `${group.name}_column`);
     col.position.set(0, (height + railH) / 2, 0);
     group.add(col);
@@ -695,21 +742,22 @@ export function createColumn(opts: ColumnOptions): ArchitecturePartHandle {
   const capH = style === 'minimal' ? r * 0.4 : r * 1.1;
   const shaftH = Math.max(0.2, h - plinthH - capH);
 
-  // Plinth base
-  const plinthGeo = applyWorldBoxUVs(new THREE.BoxGeometry(r * 2.55, plinthH * 0.65, r * 2.55), uvScale);
+  // Plinth base (full plinthH for 'minimal' so shaft sits flush with zero air gap)
+  const plinthBoxH = style === 'minimal' ? plinthH : plinthH * 0.65;
+  const plinthGeo = applyWorldBoxUVs(new THREE.BoxGeometry(r * 2.55, plinthBoxH, r * 2.55), uvScale);
   const plinth = configureMesh(new THREE.Mesh(plinthGeo, mat), `${group.name}_plinth`);
-  plinth.position.y = (plinthH * 0.65) / 2;
+  plinth.position.y = plinthBoxH / 2;
   group.add(plinth);
 
   if (style !== 'minimal') {
     const torusGeo = new THREE.TorusGeometry(r * 1.08, r * 0.18, 10, 28);
     torusGeo.rotateX(Math.PI / 2);
     const torus = configureMesh(new THREE.Mesh(torusGeo, mat), `${group.name}_base_torus`);
-    torus.position.y = plinthH * 0.65 + r * 0.14;
+    torus.position.y = plinthBoxH + r * 0.14;
     group.add(torus);
   }
 
-  // Shaft (fluted or smooth)
+  // Shaft (fluted or smooth, preserving seamless cylindrical UVs scaled to world meters)
   const radSegs = flutes > 0 ? flutes * 4 : 24;
   const shaftGeo = new THREE.CylinderGeometry(r * taper, r, shaftH, radSegs, 12);
   if (flutes > 0) {
@@ -731,20 +779,25 @@ export function createColumn(opts: ColumnOptions): ArchitecturePartHandle {
     }
     shaftGeo.computeVertexNormals();
   }
-  applyWorldBoxUVs(shaftGeo, uvScale);
+  scaleCylindricalUVs(shaftGeo, Math.PI * 2 * r, shaftH, uvScale);
   const shaft = configureMesh(new THREE.Mesh(shaftGeo, mat), `${group.name}_shaft`);
   shaft.position.y = plinthH + shaftH / 2;
   group.add(shaft);
 
-  // Capital
+  // Capital (zero air gap for all styles: doric uses echinus+abacus; modern & minimal span full capH)
   const topY = plinthH + shaftH;
   if (style === 'doric') {
-    const echGeo = applyWorldBoxUVs(new THREE.CylinderGeometry(r * 1.28, r * taper, capH * 0.55, 24), uvScale);
+    const echGeo = scaleCylindricalUVs(
+      new THREE.CylinderGeometry(r * 1.28, r * taper, capH * 0.55, 24),
+      Math.PI * 2 * r * 1.14,
+      capH * 0.55,
+      uvScale,
+    );
     const ech = configureMesh(new THREE.Mesh(echGeo, mat), `${group.name}_echinus`);
     ech.position.y = topY + capH * 0.275;
     group.add(ech);
   }
-  const abacusH = style === 'minimal' ? capH : capH * 0.45;
+  const abacusH = style === 'doric' ? capH * 0.45 : capH;
   const abacusGeo = applyWorldBoxUVs(new THREE.BoxGeometry(r * 2.6, abacusH, r * 2.6), uvScale);
   const abacus = configureMesh(new THREE.Mesh(abacusGeo, mat), `${group.name}_abacus`);
   abacus.position.y = h - abacusH / 2;
@@ -934,7 +987,6 @@ const CSG_COPLANAR = 0;
 const CSG_FRONT = 1;
 const CSG_BACK = 2;
 const CSG_SPANNING = 3;
-const CSG_MAX_DEPTH = 48;
 
 class CsgVertex {
   pos: THREE.Vector3;
@@ -956,9 +1008,12 @@ class CsgVertex {
   }
 
   interpolate(other: CsgVertex, t: number): CsgVertex {
+    const n = this.normal.clone().lerp(other.normal, t);
+    if (n.lengthSq() > 1e-10) n.normalize();
+    else n.copy(this.normal);
     return new CsgVertex(
       this.pos.clone().lerp(other.pos, t),
-      this.normal.clone().lerp(other.normal, t).normalize(),
+      n,
       this.uv.clone().lerp(other.uv, t),
     );
   }
@@ -1039,13 +1094,12 @@ class CsgPlane {
             }
           }
         }
+        // Inherit the parent polygon's exact plane so narrow split slivers never lose or flip their normal
         if (f.length >= 3) {
-          const p = CsgPolygon.create(f);
-          if (p) front.push(p);
+          front.push(new CsgPolygon(f, polygon.plane.clone()));
         }
         if (b.length >= 3) {
-          const p = CsgPolygon.create(b);
-          if (p) back.push(p);
+          back.push(new CsgPolygon(b, polygon.plane.clone()));
         }
         break;
       }
@@ -1084,82 +1138,161 @@ class CsgPolygon {
   }
 }
 
+function chooseBalancedSplitPlane(polygons: CsgPolygon[]): CsgPlane {
+  const n = polygons.length;
+  if (n <= 4) return polygons[0].plane.clone();
+
+  // Sample up to 12 candidate planes across the set to build a balanced shallow BSP even for curved spheres/cylinders
+  const sampleCount = Math.min(12, n);
+  const stride = Math.max(1, Math.floor(n / sampleCount));
+  let bestPlane = polygons[0].plane;
+  let bestScore = Infinity;
+
+  for (let s = 0; s < sampleCount; s++) {
+    const candidate = polygons[(s * stride) % n].plane;
+    let frontCount = 0;
+    let backCount = 0;
+    let spanCount = 0;
+    const evalStride = n > 64 ? Math.max(1, Math.floor(n / 64)) : 1;
+    for (let i = 0; i < n; i += evalStride) {
+      const verts = polygons[i].vertices;
+      let hasF = false;
+      let hasB = false;
+      for (let k = 0; k < verts.length; k++) {
+        const d = candidate.normal.dot(verts[k].pos) - candidate.w;
+        if (d > CSG_EPS) hasF = true;
+        else if (d < -CSG_EPS) hasB = true;
+        if (hasF && hasB) break;
+      }
+      if (hasF && hasB) spanCount++;
+      else if (hasF) frontCount++;
+      else if (hasB) backCount++;
+    }
+    const score = Math.abs(frontCount - backCount) + spanCount * 1.5;
+    if (score < bestScore) {
+      bestScore = score;
+      bestPlane = candidate;
+    }
+  }
+  return bestPlane.clone();
+}
+
 class CsgNode {
   plane: CsgPlane | null = null;
   front: CsgNode | null = null;
   back: CsgNode | null = null;
   polygons: CsgPolygon[] = [];
 
-  constructor(polygons?: CsgPolygon[], depth = 0) {
+  constructor(polygons?: CsgPolygon[]) {
     if (polygons && polygons.length > 0) {
-      this.build(polygons, depth);
+      this.build(polygons);
     }
   }
 
   clone(): CsgNode {
-    const node = new CsgNode();
-    node.plane = this.plane ? this.plane.clone() : null;
-    node.front = this.front ? this.front.clone() : null;
-    node.back = this.back ? this.back.clone() : null;
-    node.polygons = this.polygons.map((p) => p.clone());
-    return node;
+    const root = new CsgNode();
+    const stack: Array<{ src: CsgNode; dst: CsgNode }> = [{ src: this, dst: root }];
+    while (stack.length > 0) {
+      const { src, dst } = stack.pop()!;
+      dst.plane = src.plane ? src.plane.clone() : null;
+      dst.polygons = src.polygons.map((p) => p.clone());
+      if (src.front) {
+        dst.front = new CsgNode();
+        stack.push({ src: src.front, dst: dst.front });
+      }
+      if (src.back) {
+        dst.back = new CsgNode();
+        stack.push({ src: src.back, dst: dst.back });
+      }
+    }
+    return root;
   }
 
   invert(): void {
-    for (const p of this.polygons) p.flip();
-    if (this.plane) this.plane.flip();
-    if (this.front) this.front.invert();
-    if (this.back) this.back.invert();
-    const tmp = this.front;
-    this.front = this.back;
-    this.back = tmp;
+    const stack: CsgNode[] = [this];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      for (const p of cur.polygons) p.flip();
+      if (cur.plane) cur.plane.flip();
+      const tmp = cur.front;
+      cur.front = cur.back;
+      cur.back = tmp;
+      if (cur.front) stack.push(cur.front);
+      if (cur.back) stack.push(cur.back);
+    }
   }
 
   clipPolygons(polygons: CsgPolygon[]): CsgPolygon[] {
-    if (!this.plane) return polygons.slice();
-    let front: CsgPolygon[] = [];
-    let back: CsgPolygon[] = [];
-    for (const p of polygons) {
-      this.plane.splitPolygon(p, front, back, front, back);
+    if (!this.plane || polygons.length === 0) return polygons.slice();
+    const result: CsgPolygon[] = [];
+    const stack: Array<{ node: CsgNode; polys: CsgPolygon[] }> = [{ node: this, polys: polygons }];
+    while (stack.length > 0) {
+      const { node, polys } = stack.pop()!;
+      if (!node.plane || polys.length === 0) {
+        for (const p of polys) result.push(p);
+        continue;
+      }
+      const front: CsgPolygon[] = [];
+      const back: CsgPolygon[] = [];
+      for (const p of polys) {
+        node.plane.splitPolygon(p, front, back, front, back);
+      }
+      if (front.length > 0) {
+        if (node.front) stack.push({ node: node.front, polys: front });
+        else for (const p of front) result.push(p);
+      }
+      if (back.length > 0 && node.back) {
+        stack.push({ node: node.back, polys: back });
+      }
     }
-    if (this.front) front = this.front.clipPolygons(front);
-    if (this.back) back = this.back.clipPolygons(back);
-    else back = [];
-    return front.concat(back);
+    return result;
   }
 
   clipTo(bsp: CsgNode): void {
-    this.polygons = bsp.clipPolygons(this.polygons);
-    if (this.front) this.front.clipTo(bsp);
-    if (this.back) this.back.clipTo(bsp);
+    const stack: CsgNode[] = [this];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      cur.polygons = bsp.clipPolygons(cur.polygons);
+      if (cur.front) stack.push(cur.front);
+      if (cur.back) stack.push(cur.back);
+    }
   }
 
   allPolygons(): CsgPolygon[] {
-    let polys = this.polygons.slice();
-    if (this.front) polys = polys.concat(this.front.allPolygons());
-    if (this.back) polys = polys.concat(this.back.allPolygons());
+    const polys: CsgPolygon[] = [];
+    const stack: CsgNode[] = [this];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      for (const p of cur.polygons) polys.push(p);
+      if (cur.back) stack.push(cur.back);
+      if (cur.front) stack.push(cur.front);
+    }
     return polys;
   }
 
-  build(polygons: CsgPolygon[], depth = 0): void {
+  build(polygons: CsgPolygon[]): void {
     if (polygons.length === 0) return;
-    if (!this.plane) this.plane = polygons[0].plane.clone();
-    if (depth >= CSG_MAX_DEPTH) {
-      this.polygons.push(...polygons);
-      return;
-    }
-    const front: CsgPolygon[] = [];
-    const back: CsgPolygon[] = [];
-    for (const p of polygons) {
-      this.plane.splitPolygon(p, this.polygons, this.polygons, front, back);
-    }
-    if (front.length > 0) {
-      if (!this.front) this.front = new CsgNode();
-      this.front.build(front, depth + 1);
-    }
-    if (back.length > 0) {
-      if (!this.back) this.back = new CsgNode();
-      this.back.build(back, depth + 1);
+    // Iterative balanced BSP build — no arbitrary depth truncation that shears curved solids
+    const stack: Array<{ node: CsgNode; polys: CsgPolygon[] }> = [{ node: this, polys: polygons }];
+    while (stack.length > 0) {
+      const { node, polys } = stack.pop()!;
+      if (polys.length === 0) continue;
+      if (!node.plane) {
+        node.plane = chooseBalancedSplitPlane(polys);
+      }
+      const front: CsgPolygon[] = [];
+      const back: CsgPolygon[] = [];
+      for (const p of polys) {
+        node.plane.splitPolygon(p, node.polygons, node.polygons, front, back);
+      }
+      if (back.length > 0) {
+        if (!node.back) node.back = new CsgNode();
+        stack.push({ node: node.back, polys: back });
+      }
+      if (front.length > 0) {
+        if (!node.front) node.front = new CsgNode();
+        stack.push({ node: node.front, polys: front });
+      }
     }
   }
 }
@@ -1168,9 +1301,12 @@ function geometryToCsgPolygons(source: THREE.BufferGeometry | THREE.Mesh): CsgPo
   const isMesh = (source as THREE.Mesh).isMesh === true;
   const rawGeo = isMesh ? (source as THREE.Mesh).geometry : (source as THREE.BufferGeometry);
   const geo = rawGeo.index ? rawGeo.toNonIndexed() : rawGeo.clone();
+  let flipWinding = false;
   if (isMesh) {
-    (source as THREE.Mesh).updateMatrixWorld(true);
-    geo.applyMatrix4((source as THREE.Mesh).matrixWorld);
+    const mesh = source as THREE.Mesh;
+    mesh.updateMatrixWorld(true);
+    flipWinding = mesh.matrixWorld.determinant() < 0;
+    geo.applyMatrix4(mesh.matrixWorld);
   }
   if (!geo.getAttribute('normal')) {
     geo.computeVertexNormals();
@@ -1181,13 +1317,17 @@ function geometryToCsgPolygons(source: THREE.BufferGeometry | THREE.Mesh): CsgPo
   const polys: CsgPolygon[] = [];
 
   for (let i = 0; i + 2 < pos.count; i += 3) {
+    const order = flipWinding ? [0, 2, 1] : [0, 1, 2];
     const verts: CsgVertex[] = [];
-    for (let k = 0; k < 3; k++) {
+    for (const k of order) {
       const idx = i + k;
+      const nVec = new THREE.Vector3(norm.getX(idx), norm.getY(idx), norm.getZ(idx));
+      if (nVec.lengthSq() > 1e-10) nVec.normalize();
+      if (flipWinding) nVec.negate();
       verts.push(
         new CsgVertex(
           new THREE.Vector3(pos.getX(idx), pos.getY(idx), pos.getZ(idx)),
-          new THREE.Vector3(norm.getX(idx), norm.getY(idx), norm.getZ(idx)).normalize(),
+          nVec,
           uv ? new THREE.Vector2(uv.getX(idx), uv.getY(idx)) : new THREE.Vector2(0, 0),
         ),
       );

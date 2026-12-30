@@ -114,12 +114,23 @@ export function autoGroundFloatingEntities(
   tolerance = 0.02,
 ): GroundedFixEntry[] {
   scene.updateMatrixWorld(true);
-  const allSupportMeshes: THREE.Mesh[] = [];
+  const taggedSupportMeshes: THREE.Mesh[] = [];
+  const allFallbackMeshes: THREE.Mesh[] = [];
   scene.traverse((n) => {
-    if ((n as THREE.Mesh).isMesh && isSupportCandidate(n)) {
-      allSupportMeshes.push(n as THREE.Mesh);
+    if (!(n as THREE.Mesh).isMesh || !isSupportCandidate(n)) return;
+    allFallbackMeshes.push(n as THREE.Mesh);
+    // Walk ancestors so meshes nested inside a terrain/support Group also count as explicit supports
+    let cur: THREE.Object3D | null = n;
+    while (cur) {
+      const role = (cur.userData?.stageblock as { role?: string } | undefined)?.role;
+      if (role === 'terrain' || role === 'support') {
+        taggedSupportMeshes.push(n as THREE.Mesh);
+        break;
+      }
+      cur = cur.parent;
     }
   });
+  const allSupportMeshes = taggedSupportMeshes.length > 0 ? taggedSupportMeshes : allFallbackMeshes;
 
   const raycaster = new THREE.Raycaster();
   const down = new THREE.Vector3(0, -1, 0);

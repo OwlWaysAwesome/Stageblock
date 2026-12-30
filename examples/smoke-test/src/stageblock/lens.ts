@@ -168,6 +168,9 @@ export interface SceneGraphSummary {
     near: number;
     far: number;
   };
+  stage?: {
+    exposure: number;
+  };
   stats: StageStats;
   materials: SceneGraphMaterialSummary[];
 }
@@ -3179,6 +3182,9 @@ export function attachDirectorLens(
         fov: roundNum(stage.camera.fov, 2),
         near: roundNum(stage.camera.near, 4),
         far: roundNum(stage.camera.far, 2),
+      },
+      stage: {
+        exposure: roundNum(stage.renderer.toneMappingExposure, 4),
       },
       stats: { ...stage.stats },
       materials: Array.from(materialMap.values()),

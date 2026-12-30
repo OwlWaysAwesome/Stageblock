@@ -194,11 +194,43 @@ class LoopbackCdpSocket {
     this.socket.write(Buffer.concat([header, masked]));
   }
 
+  private fragOpcode: number | null = null;
+  private fragChunks: Buffer[] = [];
+
+  private handleTextPayload(payload: Buffer): void {
+    try {
+      const msg = JSON.parse(payload.toString('utf8')) as {
+        id?: number;
+        method?: string;
+        params?: Record<string, unknown>;
+        result?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
+        const entry = this.pending.get(msg.id)!;
+        this.pending.delete(msg.id);
+        if (msg.error) {
+          entry.reject(new Error(`CDP error: ${msg.error.message ?? JSON.stringify(msg.error)}`));
+        } else {
+          entry.resolve(msg.result ?? {});
+        }
+      } else if (typeof msg.method === 'string') {
+        const params = msg.params ?? {};
+        for (const listener of this.eventListeners) {
+          listener(msg.method, params);
+        }
+      }
+    } catch {
+      // ignore malformed non-JSON frame
+    }
+  }
+
   private onData(chunk: Buffer): void {
     this.buffer = Buffer.concat([this.buffer, chunk]);
     while (this.buffer.length >= 2) {
       const b0 = this.buffer[0];
       const b1 = this.buffer[1];
+      const isFin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const isMasked = (b1 & 0x80) !== 0;
       let payloadLen = b1 & 0x7f;
@@ -217,7 +249,9 @@ class LoopbackCdpSocket {
       const maskLen = isMasked ? 4 : 0;
       if (this.buffer.length < offset + maskLen + payloadLen) return;
 
-      const payload = this.buffer.subarray(offset + maskLen, offset + maskLen + payloadLen);
+      const payload = Buffer.from(
+        this.buffer.subarray(offset + maskLen, offset + maskLen + payloadLen),
+      );
       if (isMasked) {
         const mask = this.buffer.subarray(offset, offset + 4);
         for (let i = 0; i < payload.length; i++) {
@@ -226,6 +260,7 @@ class LoopbackCdpSocket {
       }
       this.buffer = this.buffer.subarray(offset + maskLen + payloadLen);
 
+      // Control frames (may appear interleaved between fragmented data frames)
       if (opcode === 0x8) {
         this.close();
         return;
@@ -235,43 +270,59 @@ class LoopbackCdpSocket {
         this.sendFrame(payload.toString('utf8'), 0xa);
         continue;
       }
-      if (opcode === 0x1) {
-        try {
-          const msg = JSON.parse(payload.toString('utf8')) as {
-            id?: number;
-            method?: string;
-            params?: Record<string, unknown>;
-            result?: Record<string, unknown>;
-            error?: { message?: string };
-          };
-          if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
-            const entry = this.pending.get(msg.id)!;
-            this.pending.delete(msg.id);
-            if (msg.error) {
-              entry.reject(new Error(`CDP error: ${msg.error.message ?? JSON.stringify(msg.error)}`));
-            } else {
-              entry.resolve(msg.result ?? {});
-            }
-          } else if (typeof msg.method === 'string') {
-            const params = msg.params ?? {};
-            for (const listener of this.eventListeners) {
-              listener(msg.method, params);
-            }
+      if (opcode === 0xa) {
+        continue;
+      }
+
+      // Data frames (text 0x1, binary 0x2, or continuation 0x0)
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (isFin) {
+          this.fragOpcode = null;
+          this.fragChunks = [];
+          if (opcode === 0x1) {
+            this.handleTextPayload(payload);
           }
-        } catch {
-          // ignore malformed non-JSON frame
+        } else {
+          this.fragOpcode = opcode;
+          this.fragChunks = [payload];
+        }
+      } else if (opcode === 0x0 && this.fragOpcode !== null) {
+        this.fragChunks.push(payload);
+        if (isFin) {
+          const full = Buffer.concat(this.fragChunks);
+          const origOpcode = this.fragOpcode;
+          this.fragOpcode = null;
+          this.fragChunks = [];
+          if (origOpcode === 0x1) {
+            this.handleTextPayload(full);
+          }
         }
       }
     }
   }
 
-  send(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  send(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<Record<string, unknown>> {
     if (this.closed) {
       return Promise.reject(new Error('CDP WebSocket is closed'));
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject(new Error(`CDP request "${method}" timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
       this.sendFrame(JSON.stringify({ id, method, params }));
     });
   }
@@ -279,12 +330,32 @@ class LoopbackCdpSocket {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    const closeErr = new Error('CDP WebSocket closed');
+    for (const [, entry] of this.pending) {
+      entry.reject(closeErr);
+    }
+    this.pending.clear();
     try {
       this.socket.destroy();
     } catch {
       // ignore
     }
   }
+}
+
+function extractCdpEvaluateValue<T>(res: Record<string, unknown>): T {
+  const exc = res.exceptionDetails as
+    | { text?: string; exception?: { description?: string; value?: unknown } }
+    | undefined;
+  if (exc) {
+    const desc =
+      exc.exception?.description ??
+      (typeof exc.exception?.value === 'string' ? exc.exception.value : undefined) ??
+      exc.text ??
+      'Runtime.evaluate threw an exception';
+    throw new Error(`Browser evaluation error: ${desc}`);
+  }
+  return (res.result as { value?: T } | undefined)?.value as T;
 }
 
 interface PlaywrightLike {
@@ -368,7 +439,7 @@ async function openPlaywrightCdpSession(
         awaitPromise: true,
         returnByValue: true,
       });
-      return (res.result as { value?: T } | undefined)?.value as T;
+      return extractCdpEvaluateValue<T>(res);
     },
     close: async () => {
       await browser.close();
@@ -413,6 +484,8 @@ async function openNativeChromeCdpSession(
   const chromeProc: ChildProcess = spawn(chromeBin, chromeArgs, {
     stdio: ['ignore', 'ignore', 'pipe'],
   });
+  // Drain stderr continuously so Chrome never deadlocks on a full 64KB OS pipe buffer
+  chromeProc.stderr?.resume();
 
   let wsDebuggerUrl: string | null = null;
   const deadline = Date.now() + 15_000;
@@ -488,13 +561,15 @@ async function openNativeChromeCdpSession(
         awaitPromise: true,
         returnByValue: true,
       });
-      return (res.result as { value?: T } | undefined)?.value as T;
+      return extractCdpEvaluateValue<T>(res);
     },
     close: async () => {
       sock.close();
       chromeProc.kill('SIGTERM');
       await delay(150);
-      if (!chromeProc.killed) chromeProc.kill('SIGKILL');
+      if (chromeProc.exitCode === null && chromeProc.signalCode === null) {
+        chromeProc.kill('SIGKILL');
+      }
       await fs.rm(userDataDir, { recursive: true, force: true });
     },
   };

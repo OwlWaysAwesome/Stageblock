@@ -400,7 +400,7 @@ export async function computePerceptualDiffMetrics(
 
   const [heroBuf, refBuf] = await Promise.all([
     sharp(heroPath)
-      .resize(width, height, { fit: 'cover', position: 'centre' })
+      .resize(width, height, { fit: 'contain', background: BG_DARK })
       .removeAlpha()
       .toColorspace('srgb')
       .raw()
@@ -478,7 +478,7 @@ export async function composePerceptualCompare(
 
   const [heroRaw, refRaw] = await Promise.all([
     sharp(heroPngPath)
-      .resize(safePanelW, imgH, { fit: 'cover', position: 'centre' })
+      .resize(safePanelW, imgH, { fit: 'contain', background: BG_DARK })
       .removeAlpha()
       .toColorspace('srgb')
       .raw()

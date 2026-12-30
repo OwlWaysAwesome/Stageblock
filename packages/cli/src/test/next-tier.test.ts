@@ -19,6 +19,27 @@ type ModNs = Record<string, any>;
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..', '..');
 const REGISTRY_DIR = path.join(REPO_ROOT, 'registry', 'blocks');
 
+async function linkThreeModule(dir: string): Promise<void> {
+  const candidates = [
+    path.join(REPO_ROOT, 'packages', 'cli', 'node_modules', 'three'),
+    path.join(REPO_ROOT, 'node_modules', 'three'),
+    path.join(REPO_ROOT, 'packages', 'layout', 'node_modules', 'three'),
+  ];
+  let threeDir = '';
+  for (const candidate of candidates) {
+    try {
+      await fs.access(path.join(candidate, 'package.json'));
+      threeDir = candidate;
+      break;
+    } catch {
+      // try next
+    }
+  }
+  if (!threeDir) throw new Error(`Could not locate three package in: ${candidates.join(', ')}`);
+  await fs.mkdir(path.join(dir, 'node_modules'), { recursive: true });
+  await fs.symlink(threeDir, path.join(dir, 'node_modules', 'three'), 'dir');
+}
+
 async function transpileBlocks(blockNames: string[], outDir: string): Promise<void> {
   await fs.mkdir(outDir, { recursive: true });
   for (const name of blockNames) {
@@ -51,6 +72,7 @@ describe('Stageblock Next-Tier Living World Suite', () => {
 
   before(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-nexttier-'));
+    await linkThreeModule(tmpDir);
     const blocksDir = path.join(tmpDir, 'blocks');
     await transpileBlocks(
       [
@@ -144,7 +166,11 @@ describe('Stageblock Next-Tier Living World Suite', () => {
     assert.ok(puddleMat.userData.stageblockWeathering.uniforms.uScPuddleCov.value > 0.7);
     assert.equal(rainMesh.visible, true);
     assert.ok(rainOpacity > 0.5);
-    assert.equal(skyHour, 21.5);
+    assert.ok(
+      skyHour >= 0.9 && skyHour <= 1.0,
+      `expected normalized sky time in [0.9..1.0] for 21.5h, got ${skyHour}`,
+    );
+    assert.equal(st.timeOfDay, 21.5);
 
     dir.triggerLightning(1.0);
     assert.ok(lightningCount >= 1);
@@ -289,7 +315,7 @@ describe('Stageblock Next-Tier Living World Suite', () => {
       bankFactor: 0.3,
     });
     const p0 = drone.position.clone();
-    follower.update(0.5);
+    for (let i = 0; i < 5; i++) follower.update(0.1);
     assert.ok(drone.position.distanceTo(p0) > 1.5, 'PathFollower must advance object along spline');
 
     // 3. 3D Reynolds Boids flock

@@ -423,10 +423,10 @@ describe('stageblock init & add', () => {
       assert.equal(addV10Res.status, 'OK');
       assert.deepEqual(
         addV10Res.added.map((a) => a.name),
-        ['stage', 'webgpu', 'tiles'],
+        ['stage', 'lens', 'webgpu', 'tiles'],
       );
 
-      // Verify deep transitive addBlocks(['viewer']) resolves scene + webgpu + shaderHook + foliage + assets + etc.
+      // Verify deep transitive addBlocks(['viewer']) resolves scene + webgpu + shaderHook + foliage + assets + architecture + etc.
       const viewerDir = path.join(tmpRoot, 'viewer-scene');
       await fs.mkdir(viewerDir, { recursive: true });
       await fs.writeFile(
@@ -450,6 +450,7 @@ describe('stageblock init & add', () => {
         'foliage',
         'assets',
         'geo',
+        'architecture',
         'splats',
         'lens',
         'scene',

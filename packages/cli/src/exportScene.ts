@@ -809,40 +809,64 @@ async function exportHtmlFormat(
   const outPath = path.resolve(options.outPath ?? path.join(projectDir, 'dist', 'stageblock-standalone.html'));
   const distDir = path.resolve(projectDir, options.distDir ?? 'dist');
   const indexHtmlPath = path.join(distDir, 'index.html');
-  const specCandidate = options.sceneSpecPath
-    ? path.resolve(options.sceneSpecPath)
-    : path.join(projectDir, 'scene.stageblock.json');
+
+  const resolveSpecCandidate = async (): Promise<string | null> => {
+    if (options.sceneSpecPath) {
+      const fromProject = path.resolve(projectDir, options.sceneSpecPath);
+      if (await pathExists(fromProject)) return fromProject;
+      const fromCwd = path.resolve(options.sceneSpecPath);
+      if (await pathExists(fromCwd)) return fromCwd;
+      return fromProject;
+    }
+    const defaults = [
+      path.join(projectDir, 'scene.stageblock.json'),
+      path.join(projectDir, 'public', 'scene.stageblock.json'),
+      path.join(projectDir, 'src', 'scene.stageblock.json'),
+    ];
+    for (const candidate of defaults) {
+      if (await pathExists(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  const specCandidate = await resolveSpecCandidate();
 
   let html: string;
   const warnings: string[] = [];
 
-  if (await pathExists(indexHtmlPath)) {
+  if (!options.sceneSpecPath && (await pathExists(indexHtmlPath))) {
     // Inline built CSS and JS assets from dist/ into a single self-contained HTML bundle
     let raw = await fs.readFile(indexHtmlPath, 'utf8');
-    // Inline <link rel="stylesheet" href="...">
-    const linkRe = /<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi;
+    // Inline <link ... rel="stylesheet" ... href="..."> regardless of attribute order
+    const linkRe = /<link\b[^>]*\/?>/gi;
     const linkMatches = [...raw.matchAll(linkRe)];
     for (const m of linkMatches) {
-      const href = m[1].replace(/^\.\//, '').replace(/^\//, '');
+      const tag = m[0];
+      if (!/\brel=["']stylesheet["']/i.test(tag)) continue;
+      const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(tag);
+      if (!hrefMatch) continue;
+      const href = hrefMatch[1].replace(/^\.\//, '').replace(/^\//, '');
       const assetPath = path.join(distDir, href);
       if (await pathExists(assetPath)) {
-        const css = await fs.readFile(assetPath, 'utf8');
-        raw = raw.replace(m[0], `<style>\n${css}\n</style>`);
+        const css = (await fs.readFile(assetPath, 'utf8')).replace(/<\/style>/gi, '<\\/style>');
+        // Replacer function avoids String.prototype.replace interpreting $& / $' / $$ in minified bundles
+        raw = raw.replace(tag, () => `<style>\n${css}\n</style>`);
       }
     }
     // Inline <script type="module" ... src="..."></script>
-    const scriptRe = /<script\b[^>]*src=["']([^"']+)["'][^>]*><\/script>/gi;
+    const scriptRe = /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*><\/script>/gi;
     const scriptMatches = [...raw.matchAll(scriptRe)];
     for (const m of scriptMatches) {
       const src = m[1].replace(/^\.\//, '').replace(/^\//, '');
       const assetPath = path.join(distDir, src);
       if (await pathExists(assetPath)) {
         const js = (await fs.readFile(assetPath, 'utf8')).replace(/<\/script>/gi, '<\\/script>');
-        raw = raw.replace(m[0], `<script type="module">\n${js}\n</script>`);
+        // Replacer function avoids String.prototype.replace expanding `$&` in minified Rollup/Vite bundles
+        raw = raw.replace(m[0], () => `<script type="module">\n${js}\n</script>`);
       }
     }
     html = raw;
-  } else if (await pathExists(specCandidate)) {
+  } else if (specCandidate && (await pathExists(specCandidate))) {
     // Standalone zero-build HTML viewer embedding declarative scene.stageblock.json
     const specJson = await fs.readFile(specCandidate, 'utf8');
     const safeJson = specJson.replace(/<\/script>/gi, '<\\/script>');

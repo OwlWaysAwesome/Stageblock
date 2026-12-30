@@ -542,6 +542,7 @@ export {
 
 export {
   createWeatherDirector,
+  hourToSkyTime,
   type WeatherDirectorHandle,
   type WeatherDirectorOptions,
   type WeatherParticleRef,

@@ -4,14 +4,39 @@ import type { StageHandle } from './stage';
 export type WeatherPreset = 'clear' | 'overcast' | 'fog' | 'rain' | 'storm' | 'snow';
 
 export interface WeatherSkyRef {
-  setTime?(hour: number): void;
-  setClouds?(opts: { coverage?: number; density?: number; speed?: number }): void;
+  /** Normalized sky time-of-day in `[0..1]` (`0.0` Dawn, `0.35` Midday, `0.72` Dusk, `1.0` Moonlight). */
+  setTime?(tNorm: number, opts?: { deferIbl?: boolean; immediateIbl?: boolean }): void;
+  setClouds?(opts: { coverage?: number; density?: number; windSpeed?: number; enabled?: boolean }): void;
+  sunLight?: THREE.DirectionalLight;
+  hemiLight?: THREE.HemisphereLight;
 }
 
 export interface WeatherParticleRef {
   mesh?: THREE.Object3D;
   setOpacity?(opacity: number): void;
+  setWind?(wind: THREE.Vector3 | [number, number, number]): void;
   setSpeed?(speed: number): void;
+}
+
+/**
+ * Converts a 24-hour clock hour (`0..24`) into `PhysicalSkyHandle.setTime()`'s
+ * normalized `[0..1]` arc (`0.0` Dawn ~06:00, `0.35` Midday ~12:00, `0.72` Dusk ~18:30, `1.0` Moonlight ~22:00–04:00).
+ */
+export function hourToSkyTime(hour24: number): number {
+  const h = ((hour24 % 24) + 24) % 24;
+  if (h >= 6 && h <= 12) {
+    return ((h - 6) / 6) * 0.35;
+  }
+  if (h > 12 && h <= 18.5) {
+    return 0.35 + ((h - 12) / 6.5) * (0.72 - 0.35);
+  }
+  if (h > 18.5 && h <= 22) {
+    return 0.72 + ((h - 18.5) / 3.5) * (1.0 - 0.72);
+  }
+  if (h >= 5 && h < 6) {
+    return 0.0;
+  }
+  return 1.0;
 }
 
 export interface WeatherDirectorOptions {
@@ -192,8 +217,8 @@ export function createWeatherDirector(
   const driveFog = opts?.driveVolumetricFog !== false;
 
   const baseExposure = opts?.baseExposure ?? (stage.renderer?.toneMappingExposure || 1.05);
-  const baseSunIntensity = opts?.sunLight?.intensity ?? 2.8;
-  const baseHemiIntensity = opts?.hemiLight?.intensity ?? 0.9;
+  let baseSunIntensity = opts?.sunLight?.intensity ?? 2.8;
+  let baseHemiIntensity = opts?.hemiLight?.intensity ?? 0.9;
 
   const fromParams: WeatherTargetParams = {
     cloudCoverage: WEATHER_PRESETS[initial].cloudCoverage,
@@ -224,6 +249,12 @@ export function createWeatherDirector(
   let lightningTimer = 3.5 + rand() * 5.0;
   let lightningLight: THREE.DirectionalLight | null = null;
 
+  let lastAppliedSkyTime = Number.NaN;
+  let lastAppliedCloudCov = Number.NaN;
+  let lastAppliedCloudDensity = Number.NaN;
+  let lastAppliedCloudWind = Number.NaN;
+  const tmpWindVec = new THREE.Vector3();
+
   const curFogColor = WEATHER_PRESETS[initial].fogColor.clone();
   const curScatterColor = WEATHER_PRESETS[initial].fogScatter.clone();
 
@@ -243,13 +274,35 @@ export function createWeatherDirector(
   };
 
   const applyToWorld = () => {
+    const skyOwnsSun = Boolean(opts?.sky && opts?.sunLight && opts.sky.sunLight === opts.sunLight);
+    const skyOwnsHemi = Boolean(opts?.sky && opts?.hemiLight && opts.sky.hemiLight === opts.hemiLight);
+
     if (opts?.sky) {
-      opts.sky.setTime?.(state.timeOfDay);
-      opts.sky.setClouds?.({
-        coverage: state.cloudCoverage,
-        density: curCloudDensity,
-        speed: 0.35 + state.windSpeed * 0.25,
-      });
+      const skyTime = hourToSkyTime(state.timeOfDay);
+      if (Number.isNaN(lastAppliedSkyTime) || Math.abs(skyTime - lastAppliedSkyTime) > 1e-4) {
+        opts.sky.setTime?.(skyTime, { deferIbl: true });
+        lastAppliedSkyTime = skyTime;
+        if (skyOwnsSun && opts.sunLight) baseSunIntensity = opts.sunLight.intensity;
+        if (skyOwnsHemi && opts.hemiLight) baseHemiIntensity = opts.hemiLight.intensity;
+      }
+
+      const cloudWind = THREE.MathUtils.clamp(0.012 + state.windSpeed * 0.014, 0.008, 0.12);
+      const cloudsChanged =
+        Number.isNaN(lastAppliedCloudCov) ||
+        Math.abs(state.cloudCoverage - lastAppliedCloudCov) > 2e-3 ||
+        Math.abs(curCloudDensity - lastAppliedCloudDensity) > 2e-3 ||
+        Math.abs(cloudWind - lastAppliedCloudWind) > 2e-3;
+      if (cloudsChanged) {
+        opts.sky.setClouds?.({
+          enabled: state.cloudCoverage > 0.02,
+          coverage: state.cloudCoverage,
+          density: curCloudDensity,
+          windSpeed: cloudWind,
+        });
+        lastAppliedCloudCov = state.cloudCoverage;
+        lastAppliedCloudDensity = curCloudDensity;
+        lastAppliedCloudWind = cloudWind;
+      }
     }
 
     if (driveFog) {
@@ -277,12 +330,20 @@ export function createWeatherDirector(
     if (opts?.rainParticles) {
       if (opts.rainParticles.mesh) opts.rainParticles.mesh.visible = state.rainIntensity > 0.02;
       opts.rainParticles.setOpacity?.(state.rainIntensity * 0.72);
+      if (typeof opts.rainParticles.setWind === 'function') {
+        tmpWindVec.set(state.windSpeed * 0.65, -(1.0 + state.windSpeed * 0.35), state.windSpeed * 0.25);
+        opts.rainParticles.setWind(tmpWindVec);
+      }
       opts.rainParticles.setSpeed?.(1.0 + state.windSpeed * 0.25);
     }
 
     if (opts?.snowParticles) {
       if (opts.snowParticles.mesh) opts.snowParticles.mesh.visible = state.snowIntensity > 0.02;
       opts.snowParticles.setOpacity?.(state.snowIntensity * 0.85);
+      if (typeof opts.snowParticles.setWind === 'function') {
+        tmpWindVec.set(state.windSpeed * 0.45, -0.35, state.windSpeed * 0.2);
+        opts.snowParticles.setWind(tmpWindVec);
+      }
       opts.snowParticles.setSpeed?.(0.5 + state.windSpeed * 0.15);
     }
 
@@ -391,11 +452,15 @@ export function createWeatherDirector(
     },
     setTimeOfDay(hour, transitionSec = 0) {
       fromHour = curHour;
-      targetHour = hour;
+      const normTarget = ((hour % 24) + 24) % 24;
+      let delta = normTarget - fromHour;
+      if (delta > 12) delta -= 24;
+      else if (delta < -12) delta += 24;
+      targetHour = fromHour + delta;
       hourDuration = Math.max(0, transitionSec);
       hourElapsed = hourDuration <= 0 ? 1 : 0;
       if (hourDuration <= 0) {
-        curHour = ((hour % 24) + 24) % 24;
+        curHour = normTarget;
         state.timeOfDay = curHour;
         applyToWorld();
       }
@@ -409,6 +474,7 @@ export function createWeatherDirector(
     dispose() {
       if (lightningLight) {
         lightningLight.parent?.remove(lightningLight);
+        lightningLight.dispose();
         lightningLight = null;
       }
       puddleMats.clear();

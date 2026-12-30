@@ -20,6 +20,27 @@ type ModNs = Record<string, any>;
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..', '..');
 const REGISTRY_DIR = path.join(REPO_ROOT, 'registry', 'blocks');
 
+async function linkThreeModule(dir: string): Promise<void> {
+  const candidates = [
+    path.join(REPO_ROOT, 'packages', 'cli', 'node_modules', 'three'),
+    path.join(REPO_ROOT, 'node_modules', 'three'),
+    path.join(REPO_ROOT, 'packages', 'layout', 'node_modules', 'three'),
+  ];
+  let threeDir = '';
+  for (const candidate of candidates) {
+    try {
+      await fs.access(path.join(candidate, 'package.json'));
+      threeDir = candidate;
+      break;
+    } catch {
+      // try next
+    }
+  }
+  if (!threeDir) throw new Error(`Could not locate three package in: ${candidates.join(', ')}`);
+  await fs.mkdir(path.join(dir, 'node_modules'), { recursive: true });
+  await fs.symlink(threeDir, path.join(dir, 'node_modules', 'three'), 'dir');
+}
+
 async function transpileBlocks(blockNames: string[], outDir: string): Promise<void> {
   await fs.mkdir(outDir, { recursive: true });
   for (const name of blockNames) {
@@ -53,6 +74,7 @@ describe('Stageblock 7-Pillar Expansion Suite', () => {
 
   before(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-pillars-'));
+    await linkThreeModule(tmpDir);
     const blocksDir = path.join(tmpDir, 'blocks');
     await transpileBlocks(
       [

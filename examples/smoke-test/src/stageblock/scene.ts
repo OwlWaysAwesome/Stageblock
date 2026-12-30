@@ -1,4 +1,14 @@
 import * as THREE from 'three';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import {
+  createColumn,
+  createPipeOrCable,
+  createRoof,
+  createStaircase,
+  createWallWithOpenings,
+  type ArchitecturePartHandle,
+  type WallOpeningSpec,
+} from './architecture';
 import {
   createStage,
   type DofPassOptions,
@@ -597,6 +607,57 @@ function hasRealWebGLContext(stage: StageHandle): boolean {
   }
 }
 
+function hasRealWebGpuRenderer(stage: StageHandle): boolean {
+  const s = stage as unknown as { backend?: string; renderer?: { isWebGPURenderer?: boolean } };
+  return s.backend === 'webgpu' || s.renderer?.isWebGPURenderer === true;
+}
+
+/**
+ * Synthesizes an equirectangular sRGB gradient `DataTexture` (zenith -> horizon -> ground)
+ * so WebGPU stages get real sky gradients and PBR IBL reflections without WebGL-only GLSL shaders.
+ */
+function buildEquirectSkyGradientTexture(
+  zenithHex: THREE.ColorRepresentation,
+  horizonHex: THREE.ColorRepresentation,
+  groundHex: THREE.ColorRepresentation,
+): THREE.DataTexture {
+  const w = 64;
+  const h = 32;
+  const data = new Uint8Array(w * h * 4);
+  const zenith = new THREE.Color(zenithHex);
+  const horizon = new THREE.Color(horizonHex);
+  const ground = new THREE.Color(groundHex);
+  const tmp = new THREE.Color();
+
+  for (let y = 0; y < h; y++) {
+    const elev = ((y + 0.5) / h) * 2 - 1;
+    if (elev >= 0) {
+      tmp.copy(horizon).lerp(zenith, Math.pow(elev, 0.55));
+    } else {
+      tmp.copy(horizon).lerp(ground, Math.min(1, Math.abs(elev) * 2.2));
+    }
+    tmp.convertLinearToSRGB();
+    const r = Math.round(THREE.MathUtils.clamp(tmp.r, 0, 1) * 255);
+    const g = Math.round(THREE.MathUtils.clamp(tmp.g, 0, 1) * 255);
+    const b = Math.round(THREE.MathUtils.clamp(tmp.b, 0, 1) * 255);
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      data[idx] = r;
+      data[idx + 1] = g;
+      data[idx + 2] = b;
+      data[idx + 3] = 255;
+    }
+  }
+
+  const tex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 /**
  * Creates a minimal CPU-only StageHandle shim when `buildSceneFromSpec` is called in Node
  * without a WebGL canvas so declarative specs can be built, patched, and serialized in tests.
@@ -806,6 +867,7 @@ function createHeadlessStageShim(opts: StageOptions = {}): StageHandle {
 function createHeadlessSkyProxy(
   stage: StageHandle,
   opts: PhysicalSkyOptions = {},
+  enableWebGpuEnv = false,
 ): PhysicalSkyHandle {
   let time = THREE.MathUtils.clamp(opts.time ?? 0.72, 0, 1);
   const azOffset = opts.azimuthOffsetDeg ?? 0;
@@ -817,8 +879,12 @@ function createHeadlessSkyProxy(
   const hemiLight = new THREE.HemisphereLight('#6a82b5', '#3f3228', 0.52);
   hemiLight.name = 'stageblock_physical_hemi';
 
-  const skyGeo = new THREE.SphereGeometry(opts.skyRadius ?? 380, 16, 12);
-  const skyMat = new THREE.MeshBasicMaterial({ color: '#1b3d7a', side: THREE.BackSide });
+  const skyGeo = new THREE.SphereGeometry(opts.skyRadius ?? 380, 24, 16);
+  let skyEnvTex: THREE.DataTexture | null = null;
+  const skyMat = new THREE.MeshBasicMaterial({
+    color: enableWebGpuEnv ? '#ffffff' : '#1b3d7a',
+    side: THREE.BackSide,
+  });
   const skyMesh = new THREE.Mesh(skyGeo, skyMat);
   skyMesh.name = 'stageblock_physical_sky';
   skyMesh.userData.stageblock = {
@@ -848,6 +914,22 @@ function createHeadlessSkyProxy(
     uSbMistHeightFalloff: { value: opts.mistHeightFalloff ?? 28 },
   };
 
+  function refreshWebGpuSkyEnv(t: number): void {
+    if (!enableWebGpuEnv) return;
+    const isNight = t > 0.85;
+    const isMidday = t >= 0.18 && t <= 0.58;
+    const zenith = isNight ? '#070f26' : isMidday ? '#1859bc' : '#132d68';
+    const horizon = isNight ? '#1b2b4a' : isMidday ? '#bddcf2' : '#f2a462';
+    const ground = isNight ? '#101520' : '#4a433b';
+    const nextTex = buildEquirectSkyGradientTexture(zenith, horizon, ground);
+    const prevTex = skyEnvTex;
+    skyEnvTex = nextTex;
+    skyMat.map = nextTex;
+    skyMat.needsUpdate = true;
+    stage.scene.environment = nextTex;
+    prevTex?.dispose();
+  }
+
   function updateSunFromTime(t: number): void {
     time = THREE.MathUtils.clamp(t, 0, 1);
     const elevDeg = Math.sin(time * Math.PI) * 58 + 6;
@@ -859,6 +941,7 @@ function createHeadlessSkyProxy(
       .normalize();
     sunLight.position.copy(sunDirection).multiplyScalar(110);
     (mistUniforms.uSbMistSunDir.value as THREE.Vector3).copy(sunDirection);
+    refreshWebGpuSkyEnv(time);
   }
 
   updateSunFromTime(time);
@@ -869,7 +952,9 @@ function createHeadlessSkyProxy(
     bounceLight,
     hemiLight,
     skyMesh,
-    skyTexture: null,
+    get skyTexture() {
+      return skyEnvTex;
+    },
     mistUniforms,
     cloudUniforms,
     mistParsFragment: '',
@@ -891,12 +976,16 @@ function createHeadlessSkyProxy(
         if (c.coverage !== undefined) cloudUniforms.uCloudCoverage.value = c.coverage;
       }
     },
-    bakeIbl() {},
+    bakeIbl() {
+      refreshWebGpuSkyEnv(time);
+    },
     applyAerialMist<T extends THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>(m: T): T {
       return m;
     },
     dispose() {
       stage.scene.remove(skyMesh, sunLight, sunLight.target, bounceLight, bounceLight.target, hemiLight);
+      if (skyEnvTex && stage.scene.environment === skyEnvTex) stage.scene.environment = null;
+      skyEnvTex?.dispose();
       skyGeo.dispose();
       skyMat.dispose();
       sunLight.dispose();
@@ -909,6 +998,7 @@ function createHeadlessSkyProxy(
 function createHeadlessRigProxy(
   stage: StageHandle,
   opts: CoupledRigOptions = {},
+  enableWebGpuEnv = false,
 ): CoupledRigHandle {
   const preset: RigPreset = opts.preset ?? 'golden-hour';
   const sunDirection = new THREE.Vector3(0.5, 0.4, 0.7).normalize();
@@ -918,8 +1008,11 @@ function createHeadlessRigProxy(
   const rimLight = new THREE.DirectionalLight('#ffe4c4', 0.35);
   const hemiLight = new THREE.HemisphereLight('#7fa4dc', '#3a3027', opts.hemiIntensity ?? 0.65);
   const fog = new THREE.FogExp2(opts.fogColor ?? '#d9b596', opts.fogDensity ?? 0.005);
-  const skyGeo = new THREE.SphereGeometry(opts.skyRadius ?? 300, 16, 12);
-  const skyMat = new THREE.MeshBasicMaterial({ color: '#12468f', side: THREE.BackSide });
+  const skyGeo = new THREE.SphereGeometry(opts.skyRadius ?? 300, 24, 16);
+  const skyMat = new THREE.MeshBasicMaterial({
+    color: enableWebGpuEnv ? '#ffffff' : '#12468f',
+    side: THREE.BackSide,
+  });
   const skyMesh = new THREE.Mesh(skyGeo, skyMat);
   skyMesh.name = 'stageblock_coupled_sky';
   skyMesh.userData.stageblock = {
@@ -928,6 +1021,36 @@ function createHeadlessRigProxy(
     allowOverlap: true,
     excludeFromGtao: true,
   };
+
+  let envTex: THREE.Texture | null = null;
+  let readyPromise: Promise<void> = Promise.resolve();
+  if (enableWebGpuEnv) {
+    if (opts.hdriUrl) {
+      const loader = new RGBELoader();
+      readyPromise = loader
+        .loadAsync(opts.hdriUrl)
+        .then((hdrTex) => {
+          hdrTex.mapping = THREE.EquirectangularReflectionMapping;
+          envTex = hdrTex;
+          stage.scene.environment = hdrTex;
+          skyMat.map = hdrTex;
+          skyMat.needsUpdate = true;
+        })
+        .catch(() => {
+          const fallback = buildEquirectSkyGradientTexture('#164a96', '#d8b48e', '#3a322a');
+          envTex = fallback;
+          stage.scene.environment = fallback;
+          skyMat.map = fallback;
+          skyMat.needsUpdate = true;
+        });
+    } else {
+      const gradTex = buildEquirectSkyGradientTexture('#164a96', '#d8b48e', '#3a322a');
+      envTex = gradTex;
+      stage.scene.environment = gradTex;
+      skyMat.map = gradTex;
+      skyMat.needsUpdate = true;
+    }
+  }
 
   stage.scene.fog = fog;
   stage.scene.add(
@@ -962,7 +1085,7 @@ function createHeadlessRigProxy(
     skyMesh,
     fog,
     shafts: [],
-    ready: Promise.resolve(),
+    ready: readyPromise,
     addVolumetricShaft() {
       return new THREE.Mesh();
     },
@@ -979,6 +1102,8 @@ function createHeadlessRigProxy(
         hemiLight,
       );
       if (stage.scene.fog === fog) stage.scene.fog = null;
+      if (envTex && stage.scene.environment === envTex) stage.scene.environment = null;
+      envTex?.dispose();
       skyGeo.dispose();
       skyMat.dispose();
       sunLight.dispose();
@@ -1212,24 +1337,120 @@ export async function buildSceneFromSpec(
   }
 
   const isRealGL = hasRealWebGLContext(stage);
+  const isWebGpu = hasRealWebGpuRenderer(stage);
+  const isRealGpu = isRealGL || isWebGpu;
   const ownedGeometries: THREE.BufferGeometry[] = [];
   const ownedMaterials: THREE.Material[] = [];
   const ownedProceduralPbr: ProceduralPbrMapsHandle[] = [];
   const ownedAreaLights: AreaLightHandle[] = [];
+  const ownedArchParts: ArchitecturePartHandle[] = [];
   const loadedPbrMaterials: LoadedPbrMaterial[] = [];
   const loadedModels: LoadedModel[] = [];
   const splats: GaussianSplatHandle[] = [];
   const unsubTicks: Array<() => void> = [];
+  const materials = new Map<string, THREE.Material>();
+  const entities = new Map<string, THREE.Object3D>();
 
-  // 1. Lighting / Sky / Rig
   let sky: PhysicalSkyHandle | null = null;
   let rig: CoupledRigHandle | null = null;
+  let terrain: TerrainHandle | null = null;
+  let water: WaterHandle | null = null;
+  let lens: DirectorLensHandle | null = null;
+  let disposed = false;
+
+  const cleanupResources = (): void => {
+    if (disposed) return;
+    disposed = true;
+
+    for (const unsub of unsubTicks) {
+      unsub();
+    }
+    unsubTicks.length = 0;
+
+    if (lens) {
+      lens.dispose();
+      lens = null;
+    }
+    for (const sp of splats) {
+      sp.mesh.removeFromParent();
+      sp.dispose();
+    }
+    splats.length = 0;
+
+    for (const m of loadedModels) {
+      m.object.removeFromParent();
+      m.dispose();
+    }
+    loadedModels.length = 0;
+
+    for (const obj of entities.values()) {
+      obj.removeFromParent();
+    }
+    entities.clear();
+
+    for (const part of ownedArchParts) {
+      part.group.removeFromParent();
+      part.dispose();
+    }
+    ownedArchParts.length = 0;
+
+    for (const geo of ownedGeometries) {
+      geo.dispose();
+    }
+    ownedGeometries.length = 0;
+
+    for (const pbr of loadedPbrMaterials) {
+      pbr.dispose();
+    }
+    loadedPbrMaterials.length = 0;
+
+    for (const proc of ownedProceduralPbr) {
+      proc.dispose();
+    }
+    ownedProceduralPbr.length = 0;
+
+    for (const al of ownedAreaLights) {
+      al.dispose();
+    }
+    ownedAreaLights.length = 0;
+
+    for (const mat of ownedMaterials) {
+      mat.dispose();
+    }
+    ownedMaterials.length = 0;
+    materials.clear();
+
+    if (water) {
+      water.mesh.removeFromParent();
+      water.dispose();
+      water = null;
+    }
+    if (terrain) {
+      terrain.mesh.removeFromParent();
+      terrain.dispose();
+      terrain = null;
+    }
+    if (sky) {
+      sky.dispose();
+      sky = null;
+    }
+    if (rig) {
+      rig.dispose();
+      rig = null;
+    }
+    if (ownsStage) {
+      stage.dispose();
+    }
+  };
+
+  try {
+  // 1. Lighting / Sky / Rig
   let rigAzimuthDeg = baseSpec.rig?.sunAzimuthDeg ?? 38;
   let rigElevationDeg = baseSpec.rig?.sunElevationDeg ?? 18;
 
   if (baseSpec.sky) {
     const skyOpts: PhysicalSkyOptions = { ...baseSpec.sky };
-    sky = isRealGL ? createPhysicalSky(stage, skyOpts) : createHeadlessSkyProxy(stage, skyOpts);
+    sky = isRealGL ? createPhysicalSky(stage, skyOpts) : createHeadlessSkyProxy(stage, skyOpts, isWebGpu);
     unsubTicks.push(
       stage.onTick((dt, elapsed) => {
         sky?.update(dt, elapsed);
@@ -1240,12 +1461,11 @@ export async function buildSceneFromSpec(
       ...baseSpec.rig,
       hdriUrl: baseSpec.rig.hdriUrl ? resolveUrl(baseSpec.rig.hdriUrl, opts.baseUrl) : undefined,
     };
-    rig = isRealGL ? createCoupledRig(stage, rigOpts) : createHeadlessRigProxy(stage, rigOpts);
+    rig = isRealGL ? createCoupledRig(stage, rigOpts) : createHeadlessRigProxy(stage, rigOpts, isWebGpu);
     await rig.ready;
   }
 
   // 2. Terrain
-  let terrain: TerrainHandle | null = null;
   if (baseSpec.terrain) {
     const tSpec = baseSpec.terrain;
     const layers = tSpec.layers
@@ -1282,7 +1502,6 @@ export async function buildSceneFromSpec(
   }
 
   // 3. Water
-  let water: WaterHandle | null = null;
   if (baseSpec.water) {
     const wSpec = baseSpec.water;
     const waterOpts: WaterOptions = {
@@ -1321,8 +1540,6 @@ export async function buildSceneFromSpec(
   }
 
   // 4. Named Materials
-  const materials = new Map<string, THREE.Material>();
-
   async function buildMaterial(name: string, mSpec: SceneMaterialSpec): Promise<THREE.Material> {
     let mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
 
@@ -1337,7 +1554,10 @@ export async function buildSceneFromSpec(
         side: mSpec.side ? toThreeSide(mSpec.side) : undefined,
         transparent: mSpec.transparent,
         physical:
-          mSpec.clearcoat !== undefined || mSpec.transmission !== undefined
+          mSpec.clearcoat !== undefined ||
+          mSpec.transmission !== undefined ||
+          mSpec.ior !== undefined ||
+          mSpec.thickness !== undefined
             ? {
                 clearcoat: mSpec.clearcoat,
                 clearcoatRoughness: mSpec.clearcoatRoughness,
@@ -1349,8 +1569,8 @@ export async function buildSceneFromSpec(
             : undefined,
         weathering: mSpec.weathering,
         profile: mSpec.profile,
-        ktx2Loader: isRealGL ? stage.ktx2Loader : undefined,
-        renderer: isRealGL ? stage.renderer : undefined,
+        ktx2Loader: isRealGpu ? stage.ktx2Loader : undefined,
+        renderer: isRealGpu ? stage.renderer : undefined,
       });
       loadedPbrMaterials.push(loaded);
       mat = loaded.material;
@@ -1498,7 +1718,6 @@ export async function buildSceneFromSpec(
   }
 
   // 5. Entities
-  const entities = new Map<string, THREE.Object3D>();
   if (terrain) {
     entities.set('terrain', terrain.mesh);
     if (terrain.mesh.name && terrain.mesh.name !== 'terrain') {
@@ -1651,109 +1870,131 @@ export async function buildSceneFromSpec(
       }
 
       case 'wall': {
-        const w = Math.max(0.2, numParam(p, 'width', 6));
-        const h = Math.max(0.2, numParam(p, 'height', 3.2));
-        const t = Math.max(0.04, numParam(p, 'thickness', 0.25));
-        const shape = new THREE.Shape();
-        shape.moveTo(-w / 2, 0);
-        shape.lineTo(w / 2, 0);
-        shape.lineTo(w / 2, h);
-        shape.lineTo(-w / 2, h);
-        shape.closePath();
-        const openings = Array.isArray(p?.openings) ? (p.openings as Array<Record<string, unknown>>) : [];
-        for (const op of openings) {
-          const ow = Math.min(Math.max(Number(op.width ?? 1.2), 0.15), w - 0.12);
-          const oy = THREE.MathUtils.clamp(Number(op.y ?? (op.kind === 'door' ? 0.002 : 0.95)), 0.002, Math.max(0.002, h - 0.2));
-          const oh = Math.min(Math.max(Number(op.height ?? 1.4), 0.15), h - oy - 0.05);
-          const ox = THREE.MathUtils.clamp(Number(op.x ?? 0), -w / 2 + ow / 2 + 0.04, w / 2 - ow / 2 - 0.04);
-          const hole = new THREE.Path();
-          hole.moveTo(ox - ow / 2, oy);
-          hole.lineTo(ox + ow / 2, oy);
-          hole.lineTo(ox + ow / 2, oy + oh);
-          hole.lineTo(ox - ow / 2, oy + oh);
-          hole.closePath();
-          shape.holes.push(hole);
-        }
-        const geo = new THREE.ExtrudeGeometry(shape, { depth: t, bevelEnabled: false });
-        geo.translate(0, 0, -t / 2);
-        geo.computeVertexNormals();
-        ownedGeometries.push(geo);
-        obj = new THREE.Mesh(geo, resolvedMat ?? getDefaultMaterial());
+        const openings = Array.isArray(p?.openings)
+          ? (p.openings as Array<Record<string, unknown>>).map(
+              (op): WallOpeningSpec => ({
+                kind: (op.kind === 'door' || op.kind === 'arch' ? op.kind : 'window'),
+                x: Number(op.x ?? 0),
+                y: op.y !== undefined ? Number(op.y) : undefined,
+                width: Number(op.width ?? 1.2),
+                height: Number(op.height ?? (op.kind === 'door' ? 2.1 : 1.4)),
+                frameThickness: op.frameThickness !== undefined ? Number(op.frameThickness) : undefined,
+                frameProtrusion: op.frameProtrusion !== undefined ? Number(op.frameProtrusion) : undefined,
+                sill: op.sill !== undefined ? Boolean(op.sill) : undefined,
+                mullionsX: op.mullionsX !== undefined ? Number(op.mullionsX) : undefined,
+                mullionsY: op.mullionsY !== undefined ? Number(op.mullionsY) : undefined,
+                glass: op.glass !== undefined ? Boolean(op.glass) : undefined,
+              }),
+            )
+          : undefined;
+        const part = createWallWithOpenings({
+          name: eSpec.name,
+          width: Math.max(0.2, numParam(p, 'width', 6)),
+          height: Math.max(0.2, numParam(p, 'height', 3.2)),
+          thickness: Math.max(0.04, numParam(p, 'thickness', 0.25)),
+          openings,
+          baseboard: boolParam(p, 'baseboard', false),
+          cornice: boolParam(p, 'cornice', false),
+          uvScale: p?.uvScale !== undefined ? numParam(p, 'uvScale', 0.5) : undefined,
+          material: resolvedMat,
+        });
+        ownedArchParts.push(part);
+        obj = part.group;
         break;
       }
 
       case 'staircase': {
-        const w = Math.max(0.4, numParam(p, 'width', 1.2));
-        const h = Math.max(0.3, numParam(p, 'height', 2.4));
-        const steps = Math.max(2, Math.min(60, Math.round(numParam(p, 'steps', Math.ceil(h / 0.18)))));
-        const run = Math.max(numParam(p, 'run', h * 1.45), steps * 0.22);
-        const rise = h / steps;
-        const tread = run / steps;
-        const grp = new THREE.Group();
-        const mat = resolvedMat ?? getDefaultMaterial();
-        for (let i = 0; i < steps; i++) {
-          const sh = (i + 1) * rise;
-          const sGeo = new THREE.BoxGeometry(w, sh, tread + 0.01);
-          ownedGeometries.push(sGeo);
-          const m = new THREE.Mesh(sGeo, mat);
-          m.position.set(0, sh / 2, (i + 0.5) * tread);
-          grp.add(m);
-        }
-        obj = grp;
+        const rawStyle = strParam(p, 'style');
+        const style =
+          rawStyle === 'l-shaped' || rawStyle === 'spiral' ? rawStyle : 'straight';
+        const rawHandrails = p?.handrails;
+        const handrails: 'none' | 'left' | 'right' | 'both' | undefined =
+          rawHandrails === 'none' || rawHandrails === 'left' || rawHandrails === 'right' || rawHandrails === 'both'
+            ? rawHandrails
+            : typeof rawHandrails === 'boolean'
+              ? rawHandrails
+                ? 'both'
+                : 'none'
+              : undefined;
+        const part = createStaircase({
+          name: eSpec.name,
+          style,
+          width: Math.max(0.4, numParam(p, 'width', 1.2)),
+          height: Math.max(0.3, numParam(p, 'height', 2.4)),
+          steps: p?.steps !== undefined ? numParam(p, 'steps', 12) : undefined,
+          run: p?.run !== undefined ? numParam(p, 'run', 3.5) : undefined,
+          openRisers: p?.openRisers !== undefined ? boolParam(p, 'openRisers', false) : undefined,
+          handrails,
+          innerRadius: p?.innerRadius !== undefined ? numParam(p, 'innerRadius', 0.18) : undefined,
+          spiralTurns: p?.spiralTurns !== undefined ? numParam(p, 'spiralTurns', 0.75) : undefined,
+          uvScale: p?.uvScale !== undefined ? numParam(p, 'uvScale', 0.5) : undefined,
+          material: resolvedMat,
+        });
+        ownedArchParts.push(part);
+        obj = part.group;
         break;
       }
 
       case 'column': {
-        const h = Math.max(0.5, numParam(p, 'height', 4.0));
-        const r = Math.max(0.06, numParam(p, 'radius', 0.28));
-        const grp = new THREE.Group();
-        const mat = resolvedMat ?? getDefaultMaterial();
-        const plinthH = r * 0.8;
-        const capH = r * 0.8;
-        const shaftH = Math.max(0.2, h - plinthH - capH);
-        const pGeo = new THREE.BoxGeometry(r * 2.5, plinthH, r * 2.5);
-        const sGeo = new THREE.CylinderGeometry(r * 0.88, r, shaftH, 24);
-        const cGeo = new THREE.BoxGeometry(r * 2.6, capH, r * 2.6);
-        ownedGeometries.push(pGeo, sGeo, cGeo);
-        const plinth = new THREE.Mesh(pGeo, mat);
-        plinth.position.y = plinthH / 2;
-        const shaft = new THREE.Mesh(sGeo, mat);
-        shaft.position.y = plinthH + shaftH / 2;
-        const cap = new THREE.Mesh(cGeo, mat);
-        cap.position.y = h - capH / 2;
-        grp.add(plinth, shaft, cap);
-        obj = grp;
+        const rawCap = strParam(p, 'capitalStyle');
+        const capitalStyle =
+          rawCap === 'modern' || rawCap === 'minimal' ? rawCap : 'doric';
+        const part = createColumn({
+          name: eSpec.name,
+          height: Math.max(0.5, numParam(p, 'height', 4.0)),
+          radius: Math.max(0.06, numParam(p, 'radius', 0.28)),
+          taper: p?.taper !== undefined ? numParam(p, 'taper', 0.88) : undefined,
+          flutes: p?.flutes !== undefined ? numParam(p, 'flutes', 16) : undefined,
+          capitalStyle,
+          uvScale: p?.uvScale !== undefined ? numParam(p, 'uvScale', 0.5) : undefined,
+          material: resolvedMat,
+        });
+        ownedArchParts.push(part);
+        obj = part.group;
         break;
       }
 
       case 'roof': {
-        const w = Math.max(0.4, numParam(p, 'width', 6)) + numParam(p, 'overhang', 0.35) * 2;
-        const d = Math.max(0.4, numParam(p, 'depth', 8)) + numParam(p, 'overhang', 0.35) * 2;
-        const h = Math.max(0.15, numParam(p, 'height', 2.0));
-        const shape = new THREE.Shape();
-        shape.moveTo(-w / 2, 0);
-        shape.lineTo(w / 2, 0);
-        shape.lineTo(0, h);
-        shape.closePath();
-        const geo = new THREE.ExtrudeGeometry(shape, { depth: d, bevelEnabled: false });
-        geo.translate(0, 0, -d / 2);
-        geo.computeVertexNormals();
-        ownedGeometries.push(geo);
-        obj = new THREE.Mesh(geo, resolvedMat ?? getDefaultMaterial());
+        const rawStyle = strParam(p, 'style');
+        const style = rawStyle === 'hip' || rawStyle === 'shed' ? rawStyle : 'gable';
+        const part = createRoof({
+          name: eSpec.name,
+          style,
+          width: Math.max(0.4, numParam(p, 'width', 6)),
+          depth: Math.max(0.4, numParam(p, 'depth', 8)),
+          height: Math.max(0.15, numParam(p, 'height', 2.0)),
+          overhang: p?.overhang !== undefined ? numParam(p, 'overhang', 0.35) : undefined,
+          uvScale: p?.uvScale !== undefined ? numParam(p, 'uvScale', 0.5) : undefined,
+          material: resolvedMat,
+        });
+        ownedArchParts.push(part);
+        obj = part.group;
         break;
       }
 
       case 'pipe': {
-        const rawPts = Array.isArray(p?.points)
+        const rawPts: Array<[number, number, number]> = Array.isArray(p?.points)
           ? (p.points as unknown[])
               .filter((pt): pt is [number, number, number] => Array.isArray(pt) && pt.length >= 3)
-              .map((pt) => new THREE.Vector3(Number(pt[0]), Number(pt[1]), Number(pt[2])))
-          : [new THREE.Vector3(0, 0, 0), new THREE.Vector3(2, 0, 0)];
-        const radius = Math.max(0.005, numParam(p, 'radius', 0.05));
-        const curve = new THREE.CatmullRomCurve3(rawPts.length >= 2 ? rawPts : [new THREE.Vector3(), new THREE.Vector3(1, 0, 0)]);
-        const geo = new THREE.TubeGeometry(curve, Math.max(8, rawPts.length * 10), radius, 10, false);
-        ownedGeometries.push(geo);
-        obj = new THREE.Mesh(geo, resolvedMat ?? getDefaultMaterial());
+              .map((pt) => [Number(pt[0]), Number(pt[1]), Number(pt[2])])
+          : [
+              [0, 0, 0],
+              [2, 0, 0],
+            ];
+        const part = createPipeOrCable({
+          name: eSpec.name,
+          points: rawPts.length >= 2 ? rawPts : [[0, 0, 0], [1, 0, 0]],
+          radius: Math.max(0.005, numParam(p, 'radius', 0.05)),
+          sag: p?.sag !== undefined ? numParam(p, 'sag', 0) : undefined,
+          flanges: p?.flanges !== undefined ? boolParam(p, 'flanges', false) : undefined,
+          tubularSegments:
+            p?.tubularSegments !== undefined ? numParam(p, 'tubularSegments', 32) : undefined,
+          radialSegments:
+            p?.radialSegments !== undefined ? numParam(p, 'radialSegments', 10) : undefined,
+          material: resolvedMat,
+        });
+        ownedArchParts.push(part);
+        obj = part.group;
         break;
       }
 
@@ -1764,6 +2005,8 @@ export async function buildSceneFromSpec(
           intensity: numParam(p, 'intensity', 4.5),
           width: numParam(p, 'width', 2.4),
           height: numParam(p, 'height', 1.2),
+          // Pass position BEFORE lookAt so aiming vector is computed from the true fixture location
+          position: eSpec.position,
           lookAt: vec3Param(p, 'lookAt'),
           showPanel: boolParam(p, 'showPanel', true),
           panelEmissiveIntensity: numParam(p, 'panelEmissiveIntensity', 2.4),
@@ -1802,9 +2045,9 @@ export async function buildSceneFromSpec(
           throw new Error(`Entity "${eSpec.name}" of kind "model" requires manifestUrl.`);
         }
         const loaded = await loadModel(resolveUrl(url, opts.baseUrl), {
-          gltfLoader: isRealGL ? stage.gltfLoader : undefined,
-          ktx2Loader: isRealGL ? stage.ktx2Loader : undefined,
-          renderer: isRealGL ? stage.renderer : undefined,
+          gltfLoader: isRealGpu ? stage.gltfLoader : undefined,
+          ktx2Loader: isRealGpu ? stage.ktx2Loader : undefined,
+          renderer: isRealGpu ? stage.renderer : undefined,
           name: eSpec.name,
           castShadow: eSpec.castShadow ?? true,
           receiveShadow: eSpec.receiveShadow ?? true,
@@ -1877,15 +2120,18 @@ export async function buildSceneFromSpec(
       obj.visible = eSpec.visible;
     }
 
-    const castShadow = eSpec.castShadow ?? true;
-    const receiveShadow = eSpec.receiveShadow ?? true;
-    obj.traverse((child) => {
-      const m = child as THREE.Mesh;
-      if (m.isMesh && eSpec.kind !== 'splat') {
-        m.castShadow = castShadow;
-        m.receiveShadow = receiveShadow;
-      }
-    });
+    // Preserve emissive area-light panel shadow settings (panelMesh.castShadow=false, receiveShadow=false)
+    if (eSpec.kind !== 'splat' && eSpec.kind !== 'area-light') {
+      const castShadow = eSpec.castShadow ?? true;
+      const receiveShadow = eSpec.receiveShadow ?? true;
+      obj.traverse((child) => {
+        const m = child as THREE.Mesh;
+        if (m.isMesh) {
+          m.castShadow = castShadow;
+          m.receiveShadow = receiveShadow;
+        }
+      });
+    }
 
     const existingMeta = (obj.userData.stageblock as Record<string, unknown> | undefined) ?? {};
     const nextMeta: Record<string, unknown> = { ...existingMeta };
@@ -1901,14 +2147,15 @@ export async function buildSceneFromSpec(
     parent.add(obj);
     entities.set(eSpec.name, obj);
 
+    // Push parent placement BEFORE recursing into children (pre-order) so parents settle before children
+    if (eSpec.placement) {
+      pendingPlacements.push({ obj, spec: eSpec });
+    }
+
     if (eSpec.children && eSpec.children.length > 0) {
       for (const childSpec of eSpec.children) {
         await buildEntity(childSpec, obj);
       }
-    }
-
-    if (eSpec.placement) {
-      pendingPlacements.push({ obj, spec: eSpec });
     }
 
     return obj;
@@ -1918,9 +2165,38 @@ export async function buildSceneFromSpec(
     await buildEntity(entitySpec, stage.scene);
   }
 
-  // 6. Resolve declarative placements (`on`, `embed`, `align`, `groundY`)
+  // 6. Resolve declarative placements (`on`, `embed`, `align`, `groundY`) in topological dependency order
+  const placementByName = new Map<string, { obj: THREE.Object3D; spec: SceneEntitySpec }>();
+  for (const item of pendingPlacements) {
+    placementByName.set(item.spec.name, item);
+  }
+  const orderedPlacements: Array<{ obj: THREE.Object3D; spec: SceneEntitySpec }> = [];
+  const visitState = new Map<string, 1 | 2>(); // 1=visiting, 2=visited
+  const visitPlacement = (item: { obj: THREE.Object3D; spec: SceneEntitySpec }): void => {
+    const key = item.spec.name;
+    if (visitState.get(key) === 2) return;
+    if (visitState.get(key) === 1) return; // break cycle gracefully
+    visitState.set(key, 1);
+    const pl = item.spec.placement;
+    if (pl) {
+      const deps: string[] = [];
+      if (pl.on !== undefined) deps.push(typeof pl.on === 'string' ? pl.on : pl.on.target);
+      if (pl.embed !== undefined) deps.push(pl.embed.target);
+      if (pl.align !== undefined) deps.push(pl.align.target);
+      for (const depName of deps) {
+        const depItem = placementByName.get(depName);
+        if (depItem && depItem !== item) visitPlacement(depItem);
+      }
+    }
+    visitState.set(key, 2);
+    orderedPlacements.push(item);
+  };
+  for (const item of pendingPlacements) {
+    visitPlacement(item);
+  }
+
   stage.scene.updateMatrixWorld(true);
-  for (const { obj, spec: eSpec } of pendingPlacements) {
+  for (const { obj, spec: eSpec } of orderedPlacements) {
     const place = eSpec.placement;
     if (!place) continue;
 
@@ -2070,7 +2346,6 @@ export async function buildSceneFromSpec(
   }
 
   // 8. Optional Director's Lens attachment
-  let lens: DirectorLensHandle | null = null;
   const shouldAttachLens =
     opts.attachLens !== false &&
     isRealGL &&
@@ -2122,8 +2397,6 @@ export async function buildSceneFromSpec(
     initialLutIntensity = stageSpec.lut.intensity ?? 0.5;
   }
 
-  let disposed = false;
-
   const handle: BuiltSceneHandle = {
     spec: baseSpec,
     stage,
@@ -2144,77 +2417,7 @@ export async function buildSceneFromSpec(
       return serializeSceneSpec(handle);
     },
     dispose(): void {
-      if (disposed) return;
-      disposed = true;
-
-      for (const unsub of unsubTicks) {
-        unsub();
-      }
-      unsubTicks.length = 0;
-
-      if (lens) {
-        lens.dispose();
-      }
-      for (const sp of splats) {
-        sp.mesh.removeFromParent();
-        sp.dispose();
-      }
-      splats.length = 0;
-
-      for (const m of loadedModels) {
-        m.object.removeFromParent();
-        m.dispose();
-      }
-      loadedModels.length = 0;
-
-      for (const obj of entities.values()) {
-        obj.removeFromParent();
-      }
-      entities.clear();
-
-      for (const geo of ownedGeometries) {
-        geo.dispose();
-      }
-      ownedGeometries.length = 0;
-
-      for (const pbr of loadedPbrMaterials) {
-        pbr.dispose();
-      }
-      loadedPbrMaterials.length = 0;
-
-      for (const proc of ownedProceduralPbr) {
-        proc.dispose();
-      }
-      ownedProceduralPbr.length = 0;
-
-      for (const al of ownedAreaLights) {
-        al.dispose();
-      }
-      ownedAreaLights.length = 0;
-
-      for (const mat of ownedMaterials) {
-        mat.dispose();
-      }
-      ownedMaterials.length = 0;
-      materials.clear();
-
-      if (water) {
-        water.mesh.removeFromParent();
-        water.dispose();
-      }
-      if (terrain) {
-        terrain.mesh.removeFromParent();
-        terrain.dispose();
-      }
-      if (sky) {
-        sky.dispose();
-      }
-      if (rig) {
-        rig.dispose();
-      }
-      if (ownsStage) {
-        stage.dispose();
-      }
+      cleanupResources();
     },
   };
 
@@ -2231,6 +2434,10 @@ export async function buildSceneFromSpec(
   }
 
   return handle;
+  } catch (err) {
+    cleanupResources();
+    throw err;
+  }
 }
 
 /**

@@ -223,7 +223,7 @@ export function attachDirectorStudio(
 
   const groundSelected = (sink = 0): boolean => {
     if (!selected) return false;
-    selected.updateMatrixWorld(true);
+    stage.scene.updateMatrixWorld(true);
     tmpBox.setFromObject(selected);
     if (tmpBox.isEmpty()) return false;
     tmpBox.getCenter(tmpCenter);

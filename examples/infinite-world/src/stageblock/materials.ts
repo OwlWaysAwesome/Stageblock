@@ -479,16 +479,16 @@ export function createMaterialRecipe(
   });
 
   if (opts.subsurface !== false && (opts.subsurface || base.sss)) {
-    const sssCfg = typeof opts.subsurface === 'object' ? opts.subsurface : base.sss!;
+    const sssCfg = typeof opts.subsurface === 'object' ? opts.subsurface : (base.sss ?? {});
     applySubsurfaceWrap(mat, {
       ...base.sss,
       ...sssCfg,
-      color: sssCfg.color ?? color.clone().offsetHSL(0.01, 0.14, 0.12),
+      color: sssCfg.color ?? base.sss?.color ?? color.clone().offsetHSL(0.01, 0.14, 0.12),
     });
   }
 
   if (opts.sparkle !== false && (opts.sparkle || base.sparkle)) {
-    const spCfg = typeof opts.sparkle === 'object' ? opts.sparkle : base.sparkle!;
+    const spCfg = typeof opts.sparkle === 'object' ? opts.sparkle : (base.sparkle ?? {});
     applySugarSparkle(mat, { ...base.sparkle, ...spCfg });
   }
 
@@ -845,8 +845,8 @@ export function createProceduralPbrMaps(
       const h = heights[idx];
       const t = tintFactor[idx];
 
-      // 1. Albedo (sRGB byte values)
-      tmpColor.copy(colorA).lerp(colorB, t);
+      // 1. Albedo (encode linear THREE.Color to sRGB byte values for SRGBColorSpace DataTexture)
+      tmpColor.copy(colorA).lerp(colorB, t).convertLinearToSRGB();
       albedoData[p4] = Math.round(THREE.MathUtils.clamp(tmpColor.r, 0, 1) * 255);
       albedoData[p4 + 1] = Math.round(THREE.MathUtils.clamp(tmpColor.g, 0, 1) * 255);
       albedoData[p4 + 2] = Math.round(THREE.MathUtils.clamp(tmpColor.b, 0, 1) * 255);

@@ -2,12 +2,16 @@ import * as THREE from 'three';
 
 export type WalkControllerMode = 'first-person' | 'third-person' | 'fly';
 
-/** Structural subset of `@stageblock/layout`'s `SurfaceIndex` so `controller.ts` has zero hard package dependency. */
+/** Structural subset of `@stageblock/layout`'s `SurfaceIndex` (plus legacy mock fallback) so `controller.ts` has zero hard package dependency. */
 export interface ControllerSurfaceIndexLike {
-  sampleSurfaceDown(x: number, z: number, startY?: number): { y: number; normal: THREE.Vector3 } | null;
+  sampleDown?(x: number, z: number): { y: number; normal: THREE.Vector3; hit?: boolean } | null;
+  /** Legacy alias kept for custom mock compatibility. */
+  sampleSurfaceDown?(x: number, z: number, startY?: number): { y: number; normal: THREE.Vector3 } | null;
   raycastSegment?(
-    from: THREE.Vector3,
-    to: THREE.Vector3,
+    origin: THREE.Vector3,
+    dirOrTo: THREE.Vector3,
+    maxDist?: number,
+    minDist?: number,
   ): { point: THREE.Vector3; normal: THREE.Vector3; distance: number } | null;
 }
 
@@ -84,6 +88,16 @@ function toVec3(v: THREE.Vector3 | [number, number, number]): THREE.Vector3 {
   return Array.isArray(v) ? new THREE.Vector3(v[0], v[1], v[2]) : v.clone();
 }
 
+function isDescendantOf(node: THREE.Object3D, ancestor: THREE.Object3D | undefined): boolean {
+  if (!ancestor) return false;
+  let cur: THREE.Object3D | null = node;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
+
 /**
  * Zero-WASM walkable First-Person / Third-Person / Fly controller with capsule wall sliding,
  * automatic stair step-up, slope clamping, gravity/jumping, head-bob, and click-to-walk navigation.
@@ -137,11 +151,42 @@ export function createWalkController(opts: WalkControllerOptions): WalkControlle
   const tmpRayOrigin = new THREE.Vector3();
   const tmpRayDir = new THREE.Vector3();
   const tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const tmpNormalMatrix = new THREE.Matrix3();
+
+  const querySurfaceIndexSegment = (
+    idx: ControllerSurfaceIndexLike,
+    origin: THREE.Vector3,
+    unitDir: THREE.Vector3,
+    maxDist: number,
+  ): { point: THREE.Vector3; normal: THREE.Vector3; distance: number } | null => {
+    if (!idx.raycastSegment) return null;
+    // @stageblock/layout SurfaceIndex uses raycastSegment(origin, dir, maxDist, minDist?)
+    if (typeof idx.sampleDown === 'function' || idx.raycastSegment.length >= 3) {
+      return idx.raycastSegment(origin, unitDir, maxDist, 0.01);
+    }
+    // Legacy 2-arg mock signature: raycastSegment(from, to)
+    const segEnd = origin.clone().addScaledVector(unitDir, maxDist);
+    return idx.raycastSegment(origin, segEnd);
+  };
 
   const sampleGround = (x: number, z: number, startY: number): { y: number; normalY: number } | null => {
     if (surfaceIndex) {
-      const hit = surfaceIndex.sampleSurfaceDown(x, z, startY);
-      if (hit) return { y: hit.y, normalY: hit.normal.y };
+      if (typeof surfaceIndex.raycastSegment === 'function' && (typeof surfaceIndex.sampleDown === 'function' || surfaceIndex.raycastSegment.length >= 3)) {
+        tmpRayOrigin.set(x, startY, z);
+        const hit = surfaceIndex.raycastSegment(tmpRayOrigin, downDir, 25, 0.001);
+        if (hit) {
+          return { y: hit.point.y, normalY: Math.abs(hit.normal.y) };
+        }
+      }
+      if (typeof surfaceIndex.sampleDown === 'function') {
+        const hit = surfaceIndex.sampleDown(x, z);
+        if (hit && hit.hit !== false && hit.y <= startY + 0.05) {
+          return { y: hit.y, normalY: hit.normal.y };
+        }
+      } else if (typeof surfaceIndex.sampleSurfaceDown === 'function') {
+        const hit = surfaceIndex.sampleSurfaceDown(x, z, startY);
+        if (hit) return { y: hit.y, normalY: hit.normal.y };
+      }
     }
     if (colliders.length === 0) {
       return { y: fallbackFloorY, normalY: 1 };
@@ -150,13 +195,23 @@ export function createWalkController(opts: WalkControllerOptions): WalkControlle
     raycaster.set(tmpRayOrigin, downDir);
     raycaster.far = 25;
     const hits = raycaster.intersectObjects(colliders, true);
+    let bestSteep: { y: number; normalY: number } | null = null;
     for (const h of hits) {
       const m = h.object as THREE.Mesh;
-      if (!m.isMesh) continue;
-      const ny = h.face ? h.face.normal.clone().transformDirection(m.matrixWorld).normalize().y : 1;
-      return { y: h.point.y, normalY: ny };
+      if (!m.isMesh || isDescendantOf(m, opts.avatar)) continue;
+      let ny = 1;
+      if (h.face) {
+        tmpNormalMatrix.getNormalMatrix(m.matrixWorld);
+        ny = Math.abs(h.face.normal.clone().applyMatrix3(tmpNormalMatrix).normalize().y);
+      }
+      if (ny >= minNormalY) {
+        return { y: h.point.y, normalY: ny };
+      }
+      if (!bestSteep) {
+        bestSteep = { y: h.point.y, normalY: ny };
+      }
     }
-    return null;
+    return bestSteep;
   };
 
   const sweepWallCollision = (fromPos: THREE.Vector3, deltaXZ: THREE.Vector3): THREE.Vector3 => {
@@ -176,10 +231,9 @@ export function createWalkController(opts: WalkControllerOptions): WalkControlle
       let hitDist = Infinity;
 
       if (surfaceIndex?.raycastSegment) {
-        const segEnd = tmpRayOrigin.clone().addScaledVector(dir, checkDist);
-        const hit = surfaceIndex.raycastSegment(tmpRayOrigin, segEnd);
-        if (hit && hit.distance < checkDist) {
-          hitNormal = hit.normal;
+        const hit = querySurfaceIndexSegment(surfaceIndex, tmpRayOrigin, dir, checkDist);
+        if (hit && hit.distance < checkDist && Math.abs(hit.normal.y) < minNormalY) {
+          hitNormal = hit.normal.clone();
           hitDist = hit.distance;
         }
       } else if (colliders.length > 0) {
@@ -188,8 +242,9 @@ export function createWalkController(opts: WalkControllerOptions): WalkControlle
         const hits = raycaster.intersectObjects(colliders, true);
         for (const h of hits) {
           const m = h.object as THREE.Mesh;
-          if (!m.isMesh || !h.face) continue;
-          const wn = h.face.normal.clone().transformDirection(m.matrixWorld).normalize();
+          if (!m.isMesh || !h.face || isDescendantOf(m, opts.avatar)) continue;
+          tmpNormalMatrix.getNormalMatrix(m.matrixWorld);
+          const wn = h.face.normal.clone().applyMatrix3(tmpNormalMatrix).normalize();
           if (Math.abs(wn.y) < minNormalY) {
             hitNormal = wn;
             hitDist = h.distance;
@@ -199,10 +254,13 @@ export function createWalkController(opts: WalkControllerOptions): WalkControlle
       }
 
       if (hitNormal && hitDist < checkDist) {
-        // Slide along horizontal tangent of wall normal
+        // Orient horizontal wall normal to always oppose incoming motion (handles DoubleSide back faces)
         const wallN = new THREE.Vector3(hitNormal.x, 0, hitNormal.z);
         if (wallN.lengthSq() > 1e-6) {
           wallN.normalize();
+          if (wallN.dot(dir) > 0) {
+            wallN.negate();
+          }
           const intoWall = resolved.dot(wallN);
           if (intoWall < 0) {
             resolved.addScaledVector(wallN, -intoWall);
@@ -280,14 +338,27 @@ export function createWalkController(opts: WalkControllerOptions): WalkControlle
         Math.cos(yaw) * cosP * thirdPersonDist,
       );
       let camPos = pivot.clone().add(offset);
+      const offsetLen = offset.length();
       // Prevent third-person camera from clipping behind walls
-      if (colliders.length > 0) {
-        tmpRayDir.copy(offset).normalize();
-        raycaster.set(pivot, tmpRayDir);
-        raycaster.far = offset.length();
-        const hits = raycaster.intersectObjects(colliders, true);
-        if (hits.length > 0) {
-          camPos = pivot.clone().addScaledVector(tmpRayDir, Math.max(0.5, hits[0].distance - 0.25));
+      if (offsetLen > 1e-4) {
+        tmpRayDir.copy(offset).divideScalar(offsetLen);
+        let nearestHitDist: number | null = null;
+        if (surfaceIndex?.raycastSegment) {
+          const hit = querySurfaceIndexSegment(surfaceIndex, pivot, tmpRayDir, offsetLen);
+          if (hit) nearestHitDist = hit.distance;
+        } else if (colliders.length > 0) {
+          raycaster.set(pivot, tmpRayDir);
+          raycaster.far = offsetLen;
+          const hits = raycaster.intersectObjects(colliders, true);
+          for (const h of hits) {
+            if (!isDescendantOf(h.object, opts.avatar)) {
+              nearestHitDist = h.distance;
+              break;
+            }
+          }
+        }
+        if (nearestHitDist !== null) {
+          camPos = pivot.clone().addScaledVector(tmpRayDir, Math.max(0.5, nearestHitDist - 0.25));
         }
       }
       camera.position.copy(camPos);
@@ -376,11 +447,17 @@ export function createWalkController(opts: WalkControllerOptions): WalkControlle
       velocity.x = slid.x / dt;
       velocity.z = slid.z / dt;
 
-      // Vertical gravity + step-up grounding
+      // Vertical gravity + step-up grounding (never snap down while ascending from a jump)
       velocity.y -= gravity * dt;
       const nextY = position.y + velocity.y * dt;
       const groundHit = sampleGround(position.x, position.z, position.y + stepHeight + 0.08);
-      if (groundHit && groundHit.normalY >= minNormalY && nextY <= groundHit.y + 0.02 && groundHit.y <= position.y + stepHeight + 0.08) {
+      if (
+        velocity.y <= 0 &&
+        groundHit &&
+        groundHit.normalY >= minNormalY &&
+        nextY <= groundHit.y + 0.02 &&
+        groundHit.y <= position.y + stepHeight + 0.08
+      ) {
         position.y = groundHit.y;
         velocity.y = 0;
         grounded = true;
