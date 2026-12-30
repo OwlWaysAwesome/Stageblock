@@ -29,6 +29,7 @@ const BOOLEAN_FLAGS = new Set([
   'linear',
   'write',
   'no-write',
+  'update-golden',
   'help',
   'h',
   'version',

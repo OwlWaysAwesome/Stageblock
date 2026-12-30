@@ -31,6 +31,7 @@ export const BLOCK_DEPENDENCIES: Record<string, readonly string[]> = {
   csm: ['stage'],
   probes: ['stage'],
   studio: ['stage'],
+  weather: ['stage'],
   webgpu: ['stage'],
   audio: ['stage'],
   sequencer: ['stage'],

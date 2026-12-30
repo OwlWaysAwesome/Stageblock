@@ -300,19 +300,45 @@ async function fixLiveUrl(url: string, opts: FixSceneOptions): Promise<FixSceneR
     const currentExposure = await session.evaluate<number>(
       'Number(window.__STAGE__?.renderer?.toneMappingExposure ?? 1.0)',
     );
+    const entityPositions = await session.evaluate<Record<string, [number, number, number]>>(
+      `(() => {
+        const out = {};
+        const q = window.__stageblock && typeof window.__stageblock.queryScene === 'function'
+          ? window.__stageblock.queryScene()
+          : null;
+        if (q && Array.isArray(q.nodes)) {
+          for (const n of q.nodes) {
+            if (n && typeof n.name === 'string' && Array.isArray(n.position) && n.position.length === 3) {
+              out[n.name] = [Number(n.position[0]), Number(n.position[1]), Number(n.position[2])];
+            }
+          }
+        }
+        const sc = window.__STAGE__ && window.__STAGE__.scene;
+        if (sc && typeof sc.traverse === 'function') {
+          sc.traverse((obj) => {
+            if (obj && obj.name && !out[obj.name] && obj.position) {
+              out[obj.name] = [obj.position.x, obj.position.y, obj.position.z];
+            }
+          });
+        }
+        return out;
+      })()`,
+    );
 
     const actions: FixActionSummary[] = [];
     const patch: FixSceneResult['patch'] = {};
     const floatTol = opts.floatTolerance ?? 0.02;
 
-    // 1. Ground floating entities via live patch
+    // 1. Ground floating entities via live patch using each object's true pivot position (never AABB bottom)
     for (const fl of beforeAudit.floating ?? []) {
       if (!fl.name || fl.gapMeters <= floatTol) continue;
+      const curPos = entityPositions[fl.name];
+      if (!curPos) continue;
       patch.entities = patch.entities ?? {};
       const nextPos: [number, number, number] = [
-        round3(fl.position[0]),
-        round3(fl.position[1] - fl.gapMeters),
-        round3(fl.position[2]),
+        round3(curPos[0]),
+        round3(curPos[1] - fl.gapMeters),
+        round3(curPos[2]),
       ];
       patch.entities[fl.name] = { position: nextPos };
       actions.push({

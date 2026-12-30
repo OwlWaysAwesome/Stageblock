@@ -412,14 +412,20 @@ export function createArchway(opts: ArchwayOptions): ArchitecturePartHandle {
     let x: number;
     let y: number;
     if (style === 'pointed') {
+      // Authentic convex Gothic pointed arch: vertical springing off piers, crisp acute apex
+      const maxAng = Math.PI * 0.38;
+      const denomX = 1 - Math.cos(maxAng);
+      const denomY = Math.sin(maxAng);
       if (t <= 0.5) {
         const u = t * 2;
-        x = THREE.MathUtils.lerp(-halfSpan, 0, Math.sin(u * Math.PI * 0.5));
-        y = springY + archRise * Math.pow(u, 0.75);
+        const ang = u * maxAng;
+        x = THREE.MathUtils.lerp(-halfSpan, 0, (1 - Math.cos(ang)) / denomX);
+        y = springY + archRise * (Math.sin(ang) / denomY);
       } else {
-        const u = (t - 0.5) * 2;
-        x = THREE.MathUtils.lerp(0, halfSpan, 1 - Math.cos(u * Math.PI * 0.5));
-        y = springY + archRise * Math.pow(1 - u, 0.75);
+        const u = (1 - t) * 2;
+        const ang = u * maxAng;
+        x = THREE.MathUtils.lerp(halfSpan, 0, (1 - Math.cos(ang)) / denomX);
+        y = springY + archRise * (Math.sin(ang) / denomY);
       }
     } else if (style === 'segmental') {
       const ang = Math.PI * (1 - t);

@@ -383,7 +383,7 @@ describe('stageblock mcp server', () => {
         name: string;
         inputSchema: { type: string; additionalProperties: boolean; required?: string[] };
       }>;
-      assert.equal(tools.length, 22);
+      assert.equal(tools.length, 23);
       assert.deepEqual(
         tools.map((t) => t.name),
         [
@@ -409,9 +409,10 @@ describe('stageblock mcp server', () => {
           'validate_blueprint',
           'auto_fix_scene',
           'plan_world',
+          'verify_scene',
         ],
       );
-      const optionalOnlyTools = new Set(['doctor_project', 'add_blocks', 'auto_fix_scene']);
+      const optionalOnlyTools = new Set(['doctor_project', 'add_blocks', 'auto_fix_scene', 'verify_scene']);
       for (const tool of tools) {
         assert.equal(tool.inputSchema.type, 'object');
         assert.equal(tool.inputSchema.additionalProperties, false);
@@ -522,7 +523,7 @@ describe('stageblock mcp server', () => {
       };
       assert.equal(createStruct.status, 'OK');
       assert.equal(createStruct.includeStarterMeshes, true);
-      assert.equal(createStruct.addedBlocks.length, 31);
+      assert.equal(createStruct.addedBlocks.length, 34);
       await fs.access(path.join(projDir, 'stageblock.json'));
       for (const f of ['shaderHook.ts', 'scene.ts', 'audio.ts', 'sequencer.ts', 'world.ts', 'viewer.ts', 'tiles.ts', 'webgpu.ts']) {
         await fs.access(path.join(projDir, 'src', 'stageblock', f));
@@ -880,7 +881,7 @@ describe('stageblock mcp server', () => {
         (fallbackInit.result as { protocolVersion: string }).protocolVersion,
         '2025-03-26',
       );
-      assert.equal(MCP_TOOLS.length, 22);
+      assert.equal(MCP_TOOLS.length, 23);
       assert.equal(MCP_RESOURCES.length, 4);
     } finally {
       await mockSrv.close();
@@ -912,7 +913,7 @@ describe('stageblock mcp server', () => {
         (blocksRes.result as { contents: Array<{ text: string }> }).contents[0].text,
       ) as { cliVersion: string; count: number; blocks: Array<{ name: string; dependencies: string[] }> };
       assert.equal(blocksCatalog.cliVersion, '3.0.0');
-      assert.equal(blocksCatalog.count, 31);
+      assert.equal(blocksCatalog.count, 34);
       const viewerEntry = blocksCatalog.blocks.find((b) => b.name === 'viewer');
       assert.deepEqual(viewerEntry?.dependencies, ['scene', 'webgpu']);
 

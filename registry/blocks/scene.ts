@@ -18,7 +18,9 @@ import {
   type SkyCloudsOptions,
 } from './sky';
 import {
+  createAreaLight,
   createCoupledRig,
+  type AreaLightHandle,
   type CoupledRigHandle,
   type CoupledRigOptions,
   type RigPreset,
@@ -371,6 +373,12 @@ export type SceneEntityKind =
   | 'molding'
   | 'beveled-box'
   | 'beam'
+  | 'wall'
+  | 'staircase'
+  | 'column'
+  | 'roof'
+  | 'pipe'
+  | 'area-light'
   | 'rock'
   | 'tree'
   | 'box'
@@ -1207,6 +1215,7 @@ export async function buildSceneFromSpec(
   const ownedGeometries: THREE.BufferGeometry[] = [];
   const ownedMaterials: THREE.Material[] = [];
   const ownedProceduralPbr: ProceduralPbrMapsHandle[] = [];
+  const ownedAreaLights: AreaLightHandle[] = [];
   const loadedPbrMaterials: LoadedPbrMaterial[] = [];
   const loadedModels: LoadedModel[] = [];
   const splats: GaussianSplatHandle[] = [];
@@ -1641,6 +1650,130 @@ export async function buildSceneFromSpec(
         break;
       }
 
+      case 'wall': {
+        const w = Math.max(0.2, numParam(p, 'width', 6));
+        const h = Math.max(0.2, numParam(p, 'height', 3.2));
+        const t = Math.max(0.04, numParam(p, 'thickness', 0.25));
+        const shape = new THREE.Shape();
+        shape.moveTo(-w / 2, 0);
+        shape.lineTo(w / 2, 0);
+        shape.lineTo(w / 2, h);
+        shape.lineTo(-w / 2, h);
+        shape.closePath();
+        const openings = Array.isArray(p?.openings) ? (p.openings as Array<Record<string, unknown>>) : [];
+        for (const op of openings) {
+          const ow = Math.min(Math.max(Number(op.width ?? 1.2), 0.15), w - 0.12);
+          const oy = THREE.MathUtils.clamp(Number(op.y ?? (op.kind === 'door' ? 0.002 : 0.95)), 0.002, Math.max(0.002, h - 0.2));
+          const oh = Math.min(Math.max(Number(op.height ?? 1.4), 0.15), h - oy - 0.05);
+          const ox = THREE.MathUtils.clamp(Number(op.x ?? 0), -w / 2 + ow / 2 + 0.04, w / 2 - ow / 2 - 0.04);
+          const hole = new THREE.Path();
+          hole.moveTo(ox - ow / 2, oy);
+          hole.lineTo(ox + ow / 2, oy);
+          hole.lineTo(ox + ow / 2, oy + oh);
+          hole.lineTo(ox - ow / 2, oy + oh);
+          hole.closePath();
+          shape.holes.push(hole);
+        }
+        const geo = new THREE.ExtrudeGeometry(shape, { depth: t, bevelEnabled: false });
+        geo.translate(0, 0, -t / 2);
+        geo.computeVertexNormals();
+        ownedGeometries.push(geo);
+        obj = new THREE.Mesh(geo, resolvedMat ?? getDefaultMaterial());
+        break;
+      }
+
+      case 'staircase': {
+        const w = Math.max(0.4, numParam(p, 'width', 1.2));
+        const h = Math.max(0.3, numParam(p, 'height', 2.4));
+        const steps = Math.max(2, Math.min(60, Math.round(numParam(p, 'steps', Math.ceil(h / 0.18)))));
+        const run = Math.max(numParam(p, 'run', h * 1.45), steps * 0.22);
+        const rise = h / steps;
+        const tread = run / steps;
+        const grp = new THREE.Group();
+        const mat = resolvedMat ?? getDefaultMaterial();
+        for (let i = 0; i < steps; i++) {
+          const sh = (i + 1) * rise;
+          const sGeo = new THREE.BoxGeometry(w, sh, tread + 0.01);
+          ownedGeometries.push(sGeo);
+          const m = new THREE.Mesh(sGeo, mat);
+          m.position.set(0, sh / 2, (i + 0.5) * tread);
+          grp.add(m);
+        }
+        obj = grp;
+        break;
+      }
+
+      case 'column': {
+        const h = Math.max(0.5, numParam(p, 'height', 4.0));
+        const r = Math.max(0.06, numParam(p, 'radius', 0.28));
+        const grp = new THREE.Group();
+        const mat = resolvedMat ?? getDefaultMaterial();
+        const plinthH = r * 0.8;
+        const capH = r * 0.8;
+        const shaftH = Math.max(0.2, h - plinthH - capH);
+        const pGeo = new THREE.BoxGeometry(r * 2.5, plinthH, r * 2.5);
+        const sGeo = new THREE.CylinderGeometry(r * 0.88, r, shaftH, 24);
+        const cGeo = new THREE.BoxGeometry(r * 2.6, capH, r * 2.6);
+        ownedGeometries.push(pGeo, sGeo, cGeo);
+        const plinth = new THREE.Mesh(pGeo, mat);
+        plinth.position.y = plinthH / 2;
+        const shaft = new THREE.Mesh(sGeo, mat);
+        shaft.position.y = plinthH + shaftH / 2;
+        const cap = new THREE.Mesh(cGeo, mat);
+        cap.position.y = h - capH / 2;
+        grp.add(plinth, shaft, cap);
+        obj = grp;
+        break;
+      }
+
+      case 'roof': {
+        const w = Math.max(0.4, numParam(p, 'width', 6)) + numParam(p, 'overhang', 0.35) * 2;
+        const d = Math.max(0.4, numParam(p, 'depth', 8)) + numParam(p, 'overhang', 0.35) * 2;
+        const h = Math.max(0.15, numParam(p, 'height', 2.0));
+        const shape = new THREE.Shape();
+        shape.moveTo(-w / 2, 0);
+        shape.lineTo(w / 2, 0);
+        shape.lineTo(0, h);
+        shape.closePath();
+        const geo = new THREE.ExtrudeGeometry(shape, { depth: d, bevelEnabled: false });
+        geo.translate(0, 0, -d / 2);
+        geo.computeVertexNormals();
+        ownedGeometries.push(geo);
+        obj = new THREE.Mesh(geo, resolvedMat ?? getDefaultMaterial());
+        break;
+      }
+
+      case 'pipe': {
+        const rawPts = Array.isArray(p?.points)
+          ? (p.points as unknown[])
+              .filter((pt): pt is [number, number, number] => Array.isArray(pt) && pt.length >= 3)
+              .map((pt) => new THREE.Vector3(Number(pt[0]), Number(pt[1]), Number(pt[2])))
+          : [new THREE.Vector3(0, 0, 0), new THREE.Vector3(2, 0, 0)];
+        const radius = Math.max(0.005, numParam(p, 'radius', 0.05));
+        const curve = new THREE.CatmullRomCurve3(rawPts.length >= 2 ? rawPts : [new THREE.Vector3(), new THREE.Vector3(1, 0, 0)]);
+        const geo = new THREE.TubeGeometry(curve, Math.max(8, rawPts.length * 10), radius, 10, false);
+        ownedGeometries.push(geo);
+        obj = new THREE.Mesh(geo, resolvedMat ?? getDefaultMaterial());
+        break;
+      }
+
+      case 'area-light': {
+        const al = createAreaLight({
+          name: eSpec.name,
+          color: strParam(p, 'color') ?? '#fff4e6',
+          intensity: numParam(p, 'intensity', 4.5),
+          width: numParam(p, 'width', 2.4),
+          height: numParam(p, 'height', 1.2),
+          lookAt: vec3Param(p, 'lookAt'),
+          showPanel: boolParam(p, 'showPanel', true),
+          panelEmissiveIntensity: numParam(p, 'panelEmissiveIntensity', 2.4),
+          showBezel: boolParam(p, 'showBezel', true),
+        });
+        ownedAreaLights.push(al);
+        obj = al.group;
+        break;
+      }
+
       case 'cylinder': {
         const radius = numParam(p, 'radius', 0.5);
         const radiusTop = numParam(p, 'radiusTop', radius);
@@ -2053,6 +2186,11 @@ export async function buildSceneFromSpec(
         proc.dispose();
       }
       ownedProceduralPbr.length = 0;
+
+      for (const al of ownedAreaLights) {
+        al.dispose();
+      }
+      ownedAreaLights.length = 0;
 
       for (const mat of ownedMaterials) {
         mat.dispose();

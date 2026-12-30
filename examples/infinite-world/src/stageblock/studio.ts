@@ -573,3 +573,136 @@ export function attachDirectorStudio(
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Live Zero-Reload Human <-> Agent Hot-Patch Sync (SSE + Direct Patch Applier)
+// ---------------------------------------------------------------------------
+
+/**
+ * Applies a `StudioPatchSnapshot` directly onto a live `StageHandle` (updating exposure,
+ * volumetric fog, motion blur, cinema optics, and entity transforms/visibility in `<1 ms`
+ * without reloading the page). Returns the count of applied mutations.
+ */
+export function applyStudioPatchToStage(
+  stage: StageHandle,
+  patch: StudioPatchSnapshot,
+): { appliedCount: number; updatedEntities: string[] } {
+  let appliedCount = 0;
+  const updatedEntities: string[] = [];
+
+  if (patch.stage) {
+    if (typeof patch.stage.exposure === 'number' && stage.renderer) {
+      stage.renderer.toneMappingExposure = patch.stage.exposure;
+      appliedCount++;
+    }
+    if (patch.stage.volumetricFog) {
+      const vf = patch.stage.volumetricFog;
+      if (typeof vf.enabled === 'boolean') stage.setVolumetricFogEnabled?.(vf.enabled);
+      stage.setVolumetricFogOptions?.(vf);
+      appliedCount++;
+    }
+    if (patch.stage.motionBlur) {
+      const mb = patch.stage.motionBlur;
+      if (typeof mb.enabled === 'boolean') stage.setMotionBlurEnabled?.(mb.enabled);
+      stage.setMotionBlurOptions?.(mb);
+      appliedCount++;
+    }
+    if (patch.stage.optical) {
+      stage.gradePass?.setOpticalOptions(patch.stage.optical);
+      appliedCount++;
+    }
+  }
+
+  if (patch.entities && stage.scene) {
+    for (const [name, delta] of Object.entries(patch.entities)) {
+      const obj = stage.scene.getObjectByName(name);
+      if (!obj) continue;
+      if (Array.isArray(delta.position) && delta.position.length === 3) {
+        obj.position.set(delta.position[0], delta.position[1], delta.position[2]);
+      }
+      if (Array.isArray(delta.rotation) && delta.rotation.length === 3) {
+        obj.rotation.set(delta.rotation[0], delta.rotation[1], delta.rotation[2]);
+      }
+      if (Array.isArray(delta.scale) && delta.scale.length === 3) {
+        obj.scale.set(delta.scale[0], delta.scale[1], delta.scale[2]);
+      }
+      if (typeof delta.visible === 'boolean') {
+        obj.visible = delta.visible;
+      }
+      obj.updateMatrixWorld(true);
+      updatedEntities.push(name);
+      appliedCount++;
+    }
+  }
+
+  return { appliedCount, updatedEntities };
+}
+
+export interface LivePatchWatcherOptions {
+  /** SSE stream URL (default `'/__stageblock/events'`). */
+  eventsUrl?: string;
+  /** Optional callback fired every time a remote patch is applied live. */
+  onPatchApplied?: (patch: StudioPatchSnapshot, stats: { appliedCount: number; updatedEntities: string[] }) => void;
+}
+
+export interface LivePatchWatcherHandle {
+  readonly connected: boolean;
+  /** Programmatically apply a patch payload (also invoked automatically on SSE `'patch'` events). */
+  apply(patch: StudioPatchSnapshot): { appliedCount: number; updatedEntities: string[] };
+  dispose(): void;
+}
+
+/**
+ * Subscribes a live Stageblock viewport to the preview server's SSE hot-patch stream
+ * (`GET /__stageblock/events`) so AI agent patches or teammate gizmo drags apply instantaneously
+ * with zero page reload.
+ */
+export function watchLivePatches(
+  stage: StageHandle,
+  opts?: LivePatchWatcherOptions,
+): LivePatchWatcherHandle {
+  const eventsUrl = opts?.eventsUrl ?? '/__stageblock/events';
+  let connected = false;
+  let source: EventSource | null = null;
+
+  const apply = (patch: StudioPatchSnapshot) => {
+    const res = applyStudioPatchToStage(stage, patch);
+    opts?.onPatchApplied?.(patch, res);
+    return res;
+  };
+
+  if (typeof EventSource === 'function') {
+    try {
+      source = new EventSource(eventsUrl);
+      source.addEventListener('connected', () => {
+        connected = true;
+      });
+      source.addEventListener('patch', (ev: Event) => {
+        const msg = ev as MessageEvent<string>;
+        try {
+          const parsed = JSON.parse(msg.data) as StudioPatchSnapshot;
+          apply(parsed);
+        } catch {
+          // ignore malformed event payload
+        }
+      });
+      source.onerror = () => {
+        connected = false;
+      };
+    } catch {
+      source = null;
+    }
+  }
+
+  return {
+    get connected() {
+      return connected;
+    },
+    apply,
+    dispose() {
+      connected = false;
+      source?.close();
+      source = null;
+    },
+  };
+}

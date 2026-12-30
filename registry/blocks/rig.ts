@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import type { StageHandle } from './stage';
 
@@ -707,5 +708,174 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
     addVolumetricShaft,
     setSunAngles,
     dispose,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Real Soft Rectangular Area Lights (RectAreaLight + LTC Uniforms)
+// ---------------------------------------------------------------------------
+
+let rectAreaUniformsInitialized = false;
+
+export interface AreaLightOptions {
+  color?: THREE.ColorRepresentation;
+  /** Light intensity in cd/m^2 (default `4.5`). */
+  intensity?: number;
+  /** Panel width in meters (default `2.4`). */
+  width?: number;
+  /** Panel height in meters (default `1.2`). */
+  height?: number;
+  position?: THREE.Vector3 | [number, number, number];
+  /** Optional world-space point the rectangular light face aims at. */
+  lookAt?: THREE.Vector3 | [number, number, number];
+  /** Explicit Euler XYZ rotation in radians (ignored if `lookAt` is supplied). */
+  rotation?: [number, number, number];
+  /** Render a matching glowing emissive panel mesh behind the light (great for neon signs, softboxes, windows; default `false`). */
+  showPanel?: boolean;
+  /** Emissive intensity of the visible light panel (default `2.4`). */
+  panelEmissiveIntensity?: number;
+  /** Optional dark bezel backing frame around the visible light panel (default `true` when `showPanel` is true). */
+  showBezel?: boolean;
+  bezelColor?: THREE.ColorRepresentation;
+  name?: string;
+}
+
+export interface AreaLightHandle {
+  group: THREE.Group;
+  light: THREE.RectAreaLight;
+  panelMesh: THREE.Mesh | null;
+  setIntensity(intensity: number): void;
+  setColor(color: THREE.ColorRepresentation): void;
+  setSize(width: number, height: number): void;
+  lookAt(target: THREE.Vector3 | [number, number, number]): void;
+  dispose(): void;
+}
+
+/**
+ * Creates a physically accurate soft rectangular `THREE.RectAreaLight` (auto-initializing
+ * Three.js's Linearly Transformed Cosines LTC tables once) with an optional emissive light
+ * panel and bezel frame. Casts realistic soft rectangular diffuse & specular reflections onto
+ * rough and wet PBR surfaces (ideal for neon signs, studio softboxes, skylights, and screens).
+ */
+export function createAreaLight(opts?: AreaLightOptions): AreaLightHandle {
+  if (!rectAreaUniformsInitialized) {
+    try {
+      RectAreaLightUniformsLib.init();
+      rectAreaUniformsInitialized = true;
+    } catch {
+      // Safe fallback in headless Node environments without WebGL uniforms
+    }
+  }
+
+  const group = new THREE.Group();
+  group.name = opts?.name ?? 'stageblock_area_light';
+
+  const color = new THREE.Color(opts?.color ?? '#fff4e6');
+  const intensity = Math.max(0, opts?.intensity ?? 4.5);
+  let width = Math.max(0.05, opts?.width ?? 2.4);
+  let height = Math.max(0.05, opts?.height ?? 1.2);
+
+  const light = new THREE.RectAreaLight(color, intensity, width, height);
+  light.name = `${group.name}_light`;
+  group.add(light);
+
+  let panelMesh: THREE.Mesh | null = null;
+  let bezelMesh: THREE.Mesh | null = null;
+  let panelMat: THREE.MeshStandardMaterial | null = null;
+  let bezelMat: THREE.MeshStandardMaterial | null = null;
+
+  if (opts?.showPanel) {
+    const panelGeo = new THREE.PlaneGeometry(width, height);
+    panelMat = new THREE.MeshStandardMaterial({
+      color: '#111418',
+      emissive: color.clone(),
+      emissiveIntensity: Math.max(0, opts.panelEmissiveIntensity ?? 2.4),
+      roughness: 0.25,
+      metalness: 0.0,
+    });
+    // RectAreaLight shines along local -Z; orient panel slightly behind (+Z) facing -Z
+    panelMesh = new THREE.Mesh(panelGeo, panelMat);
+    panelMesh.name = `${group.name}_panel`;
+    panelMesh.rotation.y = Math.PI;
+    panelMesh.position.z = 0.008;
+    panelMesh.castShadow = false;
+    panelMesh.receiveShadow = false;
+    group.add(panelMesh);
+
+    if (opts.showBezel !== false) {
+      const bezelGeo = new THREE.BoxGeometry(width + 0.08, height + 0.08, 0.04);
+      bezelMat = new THREE.MeshStandardMaterial({
+        color: opts.bezelColor ?? '#1b1f26',
+        roughness: 0.55,
+        metalness: 0.65,
+      });
+      bezelMesh = new THREE.Mesh(bezelGeo, bezelMat);
+      bezelMesh.name = `${group.name}_bezel`;
+      bezelMesh.position.z = 0.032;
+      group.add(bezelMesh);
+    }
+  }
+
+  if (opts?.position) {
+    if (Array.isArray(opts.position)) {
+      group.position.set(opts.position[0], opts.position[1], opts.position[2]);
+    } else {
+      group.position.copy(opts.position);
+    }
+  }
+
+  const aimAt = (target: THREE.Vector3 | [number, number, number]) => {
+    const t = Array.isArray(target) ? new THREE.Vector3(target[0], target[1], target[2]) : target;
+    // Object3D.lookAt points local +Z toward target for non-lights; RectAreaLight shines along -Z,
+    // so compute direction away from target so -Z faces target cleanly!
+    const away = group.position.clone().multiplyScalar(2).sub(t);
+    group.lookAt(away);
+  };
+
+  if (opts?.lookAt) {
+    aimAt(opts.lookAt);
+  } else if (opts?.rotation) {
+    group.rotation.set(opts.rotation[0], opts.rotation[1], opts.rotation[2]);
+  }
+
+  return {
+    group,
+    light,
+    panelMesh,
+    setIntensity(v) {
+      light.intensity = Math.max(0, v);
+      if (panelMat) {
+        panelMat.emissiveIntensity = Math.max(0, v * 0.55);
+      }
+    },
+    setColor(c) {
+      light.color.set(c);
+      if (panelMat) {
+        panelMat.emissive.set(c);
+      }
+    },
+    setSize(w, h) {
+      width = Math.max(0.05, w);
+      height = Math.max(0.05, h);
+      light.width = width;
+      light.height = height;
+      if (panelMesh) {
+        panelMesh.geometry.dispose();
+        panelMesh.geometry = new THREE.PlaneGeometry(width, height);
+      }
+      if (bezelMesh) {
+        bezelMesh.geometry.dispose();
+        bezelMesh.geometry = new THREE.BoxGeometry(width + 0.08, height + 0.08, 0.04);
+      }
+    },
+    lookAt: aimAt,
+    dispose() {
+      light.dispose();
+      panelMesh?.geometry.dispose();
+      panelMat?.dispose();
+      bezelMesh?.geometry.dispose();
+      bezelMat?.dispose();
+      group.parent?.remove(group);
+    },
   };
 }

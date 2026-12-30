@@ -98,6 +98,9 @@ export {
 
 export {
   createCoupledRig,
+  createAreaLight,
+  type AreaLightHandle,
+  type AreaLightOptions,
   type CoupledRigHandle,
   type CoupledRigOptions,
   type RigPreset,
@@ -511,8 +514,12 @@ export {
 
 export {
   attachDirectorStudio,
+  applyStudioPatchToStage,
+  watchLivePatches,
   type DirectorStudioHandle,
   type DirectorStudioOptions,
+  type LivePatchWatcherHandle,
+  type LivePatchWatcherOptions,
   type StudioCameraBookmark,
   type StudioEntityDelta,
   type StudioGizmoMode,
@@ -532,3 +539,35 @@ export {
   type InstancingOptimizationSummary,
   type OverlapFixEntry,
 } from './autofix';
+
+export {
+  createWeatherDirector,
+  type WeatherDirectorHandle,
+  type WeatherDirectorOptions,
+  type WeatherParticleRef,
+  type WeatherPreset,
+  type WeatherSkyRef,
+  type WeatherState,
+} from './weather';
+
+export {
+  createPhysicsWorld,
+  type PhysicsBodyHandle,
+  type PhysicsBodyOptions,
+  type PhysicsRaycastHit,
+  type PhysicsShapeKind,
+  type PhysicsWorldHandle,
+  type PhysicsWorldOptions,
+} from './physics';
+
+export {
+  createNavigationGrid,
+  createPathFollower,
+  createBoidsFlock,
+  type BoidsFlockHandle,
+  type BoidsFlockOptions,
+  type NavigationGridHandle,
+  type NavigationGridOptions,
+  type PathFollowerHandle,
+  type PathFollowerOptions,
+} from './agents';
