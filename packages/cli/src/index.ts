@@ -424,7 +424,7 @@ async function main(): Promise<void> {
       const largestMesh = getBoolFlag(flags, 'largest-mesh');
       const unlockBorder = getBoolFlag(flags, 'unlock-border');
       const assetName = getStringFlag(flags, 'name');
-      const seed = getNumberFlag(flags, 'seed');
+      const seed = getNonNegativeNumberFlag(flags, 'seed');
 
       const result = await fetchExternalAsset({
         source,
@@ -996,10 +996,13 @@ async function main(): Promise<void> {
       const size = getNumberFlag(flags, 'size');
       const maxKb = getNumberFlag(flags, 'max-kb');
       const bleedPx = getNonNegativeNumberFlag(flags, 'bleed-px');
-      const alphaTest = getNumberFlag(flags, 'alpha-test');
+      const alphaTest = getNonNegativeNumberFlag(flags, 'alpha-test');
+      if (alphaTest !== undefined && alphaTest > 1) {
+        throw new Error(`Invalid numeric value for --alpha-test: "${alphaTest}" (must be between 0 and 1)`);
+      }
       const chromaKey = getStringFlag(flags, 'chroma-key');
-      const chromaTolerance = getNumberFlag(flags, 'chroma-tolerance');
-      const chromaFeather = getNumberFlag(flags, 'chroma-feather');
+      const chromaTolerance = getNonNegativeNumberFlag(flags, 'chroma-tolerance');
+      const chromaFeather = getNonNegativeNumberFlag(flags, 'chroma-feather');
 
       const result = await packCard({
         inputPath,
@@ -1374,8 +1377,8 @@ async function main(): Promise<void> {
       const dir = getStringFlag(flags, 'dir');
       const write = getBoolFlag(flags, 'write');
       const patchOut = getStringFlag(flags, 'out') ?? getStringFlag(flags, 'patch-out');
-      const floatTolerance = getNumberFlag(flags, 'float-tolerance');
-      const overlapTolerance = getNumberFlag(flags, 'overlap-tolerance');
+      const floatTolerance = getNonNegativeNumberFlag(flags, 'float-tolerance');
+      const overlapTolerance = getNonNegativeNumberFlag(flags, 'overlap-tolerance');
       const chromePath = getStringFlag(flags, 'chrome');
 
       const result = await runFixScene({
@@ -1433,7 +1436,7 @@ async function main(): Promise<void> {
 
     if (command === 'preview') {
       const target = positionals[1] ?? getStringFlag(flags, 'dir') ?? process.cwd();
-      const port = getNumberFlag(flags, 'port');
+      const port = getNonNegativeNumberFlag(flags, 'port');
       const host = getStringFlag(flags, 'host');
       const handle = await startPreviewServer({ target, port, host });
 
@@ -1473,8 +1476,8 @@ async function main(): Promise<void> {
       const goldenPath = getStringFlag(flags, 'golden');
       const updateGolden = getBoolFlag(flags, 'update-golden');
       const outDir = getStringFlag(flags, 'out');
-      const minSsim = getNumberFlag(flags, 'min-ssim');
-      const minScore = getNumberFlag(flags, 'min-score');
+      const minSsim = getNonNegativeNumberFlag(flags, 'min-ssim');
+      const minScore = getNonNegativeNumberFlag(flags, 'min-score');
       const maxDrawCalls = getNumberFlag(flags, 'max-draw-calls');
       const maxPasses = getNumberFlag(flags, 'max-passes');
       const blueprintPath = getStringFlag(flags, 'blueprint');

@@ -988,9 +988,8 @@ export function createIrradianceGrid(
   });
   const cubeCamera = new THREE.CubeCamera(near, far, cubeRT);
 
-  const readPatchSize = Math.min(resolution, 8);
-  const readBuffer = new Uint16Array(readPatchSize * readPatchSize * 4);
-  const readOffset = Math.floor((resolution - readPatchSize) / 2);
+  const readBuffer = new Uint16Array(resolution * resolution * 4);
+  const sampleStride = Math.max(1, Math.floor(resolution / 16));
 
   let baked = false;
   let disposed = false;
@@ -1047,19 +1046,19 @@ export function createIrradianceGrid(
       for (let face = 0; face < 6; face++) {
         renderer.readRenderTargetPixels(
           cubeRT,
-          readOffset,
-          readOffset,
-          readPatchSize,
-          readPatchSize,
+          0,
+          0,
+          resolution,
+          resolution,
           readBuffer,
           face,
         );
 
-        for (let py = 0; py < readPatchSize; py++) {
-          const v = ((py + 0.5) / readPatchSize) * 2 - 1;
-          for (let px = 0; px < readPatchSize; px++) {
-            const u = ((px + 0.5) / readPatchSize) * 2 - 1;
-            const base = (py * readPatchSize + px) * 4;
+        for (let py = 0; py < resolution; py += sampleStride) {
+          const v = ((py + 0.5) / resolution) * 2 - 1;
+          for (let px = 0; px < resolution; px += sampleStride) {
+            const u = ((px + 0.5) / resolution) * 2 - 1;
+            const base = (py * resolution + px) * 4;
             const r = halfToFloat(readBuffer[base]);
             const g = halfToFloat(readBuffer[base + 1]);
             const b = halfToFloat(readBuffer[base + 2]);
@@ -1645,7 +1644,7 @@ export function createPlanarReflector(opts: PlanarReflectorOptions = {}): Planar
   ) {
     if (scene.overrideMaterial) return;
     if (!(camera as THREE.PerspectiveCamera).isPerspectiveCamera) return;
-    if (scene.userData?.stageblock?.skipPlanarReflections) return;
+    if (scene.userData.__stageblockSheetPass === true || scene.userData?.stageblock?.skipPlanarReflections) return;
 
     if (!hasExplicitSize) {
       renderer.getSize(tmpCanvasSize);
@@ -1661,14 +1660,30 @@ export function createPlanarReflector(opts: PlanarReflectorOptions = {}): Planar
 
     const reflCompat = reflector as Reflector & {
       camera?: THREE.PerspectiveCamera;
+      getReflectionCamera?: (camera: THREE.Camera) => THREE.PerspectiveCamera | undefined;
     };
-    if (excludeLayers.length > 0 && reflCompat.camera) {
-      for (const layer of excludeLayers) {
-        reflCompat.camera.layers.disable(layer);
+    const prevCamMask = camera.layers.mask;
+    try {
+      if (excludeLayers.length > 0) {
+        for (const layer of excludeLayers) {
+          camera.layers.disable(layer);
+        }
+        const virtualCam =
+          typeof reflCompat.getReflectionCamera === 'function'
+            ? reflCompat.getReflectionCamera(camera)
+            : reflCompat.camera;
+        if (virtualCam?.layers) {
+          virtualCam.layers.mask = camera.layers.mask;
+          for (const layer of excludeLayers) {
+            virtualCam.layers.disable(layer);
+          }
+        }
       }
-    }
 
-    rawOnBeforeRender.call(this, renderer, scene, camera, geom, material, group);
+      rawOnBeforeRender.call(this, renderer, scene, camera, geom, material, group);
+    } finally {
+      camera.layers.mask = prevCamMask;
+    }
   };
 
   if (orientation === 'horizontal') {
@@ -1811,9 +1826,9 @@ export function createIrradianceProbeGrid(
     scene.updateMatrixWorld(true);
     const meshes: THREE.Mesh[] = [];
     const lightTint = new THREE.Color(0.35, 0.35, 0.35);
-    scene.traverse((obj) => {
+    scene.traverseVisible((obj) => {
       const m = obj as THREE.Mesh;
-      if (m.isMesh && m.visible && !m.userData?.__stageblockHelper && !m.userData?.stageblock?.excludeFromProbes) {
+      if (m.isMesh && !m.userData?.__stageblockHelper && !m.userData?.stageblock?.excludeFromProbes) {
         meshes.push(m);
       } else if ((obj as THREE.DirectionalLight).isDirectionalLight) {
         const dl = obj as THREE.DirectionalLight;

@@ -176,14 +176,31 @@ export async function recordSceneVideo(options: RecordOptions): Promise<RecordRe
     ffmpegStderr += d.toString('utf8');
   });
 
+  let ffmpegError: Error | null = null;
+  let ffmpegExited = false;
   const ffmpegDone = new Promise<void>((resolve, reject) => {
     ffmpegProc.on('error', (err) => {
-      reject(new Error(`Failed to spawn FFmpeg ("${ffmpegBin}"): ${err.message}`));
+      ffmpegExited = true;
+      ffmpegError = new Error(`Failed to spawn FFmpeg ("${ffmpegBin}"): ${err.message}`);
+      reject(ffmpegError);
     });
     ffmpegProc.on('close', (code) => {
+      ffmpegExited = true;
       if (code === 0) resolve();
-      else reject(new Error(`FFmpeg exited with code ${code}: ${ffmpegStderr.trim()}`));
+      else {
+        ffmpegError = new Error(`FFmpeg exited with code ${code}: ${ffmpegStderr.trim()}`);
+        reject(ffmpegError);
+      }
     });
+  });
+  // Attach early catch so killing FFmpeg on an earlier error never triggers UnhandledPromiseRejection
+  ffmpegDone.catch(() => {});
+
+  const stdin = ffmpegProc.stdin!;
+  stdin.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code !== 'EPIPE' && !ffmpegError) {
+      ffmpegError = err;
+    }
   });
 
   let usedDeterministicStep = false;
@@ -192,6 +209,7 @@ export async function recordSceneVideo(options: RecordOptions): Promise<RecordRe
     // Wait for Stageblock renderFrame hook (or initial asset settle)
     const hookDeadline = Date.now() + Math.max(waitMs, 3000);
     while (Date.now() < hookDeadline) {
+      if (ffmpegError) throw ffmpegError;
       const hasHook = await session.evaluate<boolean>(
         'Boolean(window.__stageblock && typeof window.__stageblock.renderFrame === "function")',
       );
@@ -212,8 +230,12 @@ export async function recordSceneVideo(options: RecordOptions): Promise<RecordRe
       );
     }
 
-    const stdin = ffmpegProc.stdin!;
     for (let i = 0; i < capturedFrames; i++) {
+      if (ffmpegError) throw ffmpegError;
+      if (ffmpegExited) {
+        await ffmpegDone;
+      }
+
       const timeSec = i / fps;
       if (usedDeterministicStep) {
         await session.evaluate<void>(
@@ -234,8 +256,23 @@ export async function recordSceneVideo(options: RecordOptions): Promise<RecordRe
         throw new Error(`CDP Page.captureScreenshot returned empty data on frame ${i}`);
       }
       const pngBuf = Buffer.from(b64, 'base64');
+      if (ffmpegError) throw ffmpegError;
       if (!stdin.write(pngBuf)) {
-        await new Promise<void>((resolve) => stdin.once('drain', resolve));
+        await Promise.race([
+          ffmpegDone,
+          new Promise<void>((resolve) => {
+            const onDone = () => {
+              stdin.off('drain', onDone);
+              stdin.off('close', onDone);
+              stdin.off('error', onDone);
+              resolve();
+            };
+            stdin.once('drain', onDone);
+            stdin.once('close', onDone);
+            stdin.once('error', onDone);
+          }),
+        ]);
+        if (ffmpegError) throw ffmpegError;
       }
     }
 
@@ -248,7 +285,7 @@ export async function recordSceneVideo(options: RecordOptions): Promise<RecordRe
     } catch {
       // ignore cleanup error
     }
-    throw err;
+    throw ffmpegError ?? err;
   } finally {
     await session.close();
   }

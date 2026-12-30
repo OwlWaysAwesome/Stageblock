@@ -588,6 +588,37 @@ function pbrTileNoise(u: number, v: number, period: number, seed: number): numbe
   return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
 }
 
+function pbrTileNoiseAniso(
+  u: number,
+  v: number,
+  periodX: number,
+  periodY: number,
+  seed: number,
+): number {
+  const px = Math.max(1, Math.round(periodX));
+  const py = Math.max(1, Math.round(periodY));
+  const gx = u * px;
+  const gy = v * py;
+  const ix = Math.floor(gx);
+  const iy = Math.floor(gy);
+  const fx = gx - ix;
+  const fy = gy - iy;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+
+  const x0 = pbrWrapInt(ix, px);
+  const x1 = pbrWrapInt(ix + 1, px);
+  const y0 = pbrWrapInt(iy, py);
+  const y1 = pbrWrapInt(iy + 1, py);
+
+  const a = pbrHash2(x0, y0, seed);
+  const b = pbrHash2(x1, y0, seed);
+  const c = pbrHash2(x0, y1, seed);
+  const d = pbrHash2(x1, y1, seed);
+
+  return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
+}
+
 function pbrTileFbm(u: number, v: number, basePeriod: number, octaves: number, seed: number): number {
   let sum = 0;
   let amp = 0.5;
@@ -799,7 +830,9 @@ export function createProceduralPbrMaps(
         case 'brushed': {
           const streak = pbrTileFbm(u, v, scale, Math.min(3, octaves), seed + 29);
           const fine = pbrTileNoise(u, v, Math.min(size / 2, scale * 16), seed + 443);
-          const aniso = pbrTileNoise(u * 0.25, v, Math.max(4, scale * 8), seed + 677);
+          const periodY = Math.max(4, scale * 8);
+          const periodX = Math.max(1, Math.round(periodY * 0.25));
+          const aniso = pbrTileNoiseAniso(u, v, periodX, periodY, seed + 677);
           h = THREE.MathUtils.clamp(0.32 + aniso * 0.45 + fine * 0.15 + streak * 0.08, 0, 1);
           tint = THREE.MathUtils.clamp(0.25 + aniso * 0.5 + streak * 0.25, 0, 1);
           break;

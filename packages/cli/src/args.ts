@@ -30,6 +30,14 @@ const BOOLEAN_FLAGS = new Set([
   'write',
   'no-write',
   'update-golden',
+  'dry-run',
+  'fix',
+  'no-cache',
+  'no-build',
+  'no-auto-zoom-defects',
+  'reuse-session',
+  'add-missing',
+  'compress',
   'help',
   'h',
   'version',
@@ -117,7 +125,7 @@ export function getNumberFlag(
   const raw = getStringFlag(flags, name);
   if (raw === undefined) return undefined;
   const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) {
+  if (!Number.isFinite(num) || num <= 0 || raw.trim() === '') {
     throw new Error(`Invalid numeric value for --${name}: "${raw}"`);
   }
   return num;
@@ -130,7 +138,7 @@ export function getNonNegativeNumberFlag(
   const raw = getStringFlag(flags, name);
   if (raw === undefined) return undefined;
   const num = Number(raw);
-  if (!Number.isFinite(num) || num < 0) {
+  if (!Number.isFinite(num) || num < 0 || raw.trim() === '') {
     throw new Error(`Invalid numeric value for --${name}: "${raw}" (must be >= 0)`);
   }
   return num;

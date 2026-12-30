@@ -1,9 +1,9 @@
 ---
 name: stageblock
-description: Autonomously direct, scaffold, hot-patch live via warm CDP, and ship studio-grade 60 FPS Three.js 3D worlds and exact real-world replicas using Stageblock v3.0 — 25 zero-dependency Stage Kit modules (including shaderHook, Declarative Scene IR scene.ts, spatial procedural audio.ts, camera sequencer.ts, ring-LOD world.ts, and <stageblock-viewer> viewer.ts), @stageblock/layout v3 (createSurfaceIndex, 5-point corner grounding, faceToward, distributeAlong), 20 stdio MCP tools + 4 MCP Resources, interactive ?lens=studio + diagnostic G-buffer modes (depth/normals/albedo/roughness), SAT OBB overlap checks, perceptual SSIM/Sobel/CIELAB diff heatmaps, executable .stageblock/blueprint.json validation, multi-provider PBR + global disk cache, OSM pitched roofs & procedural facades, Voronoi water caustics & Beer-Lambert absorption, 3D SH irradiance grids, full WebGPU/TSL weathering & post-FX parity, and async SH Gaussian Splats.
+description: Autonomously direct, scaffold, hot-patch live via warm CDP, and ship studio-grade 60 FPS Three.js 3D worlds and exact real-world replicas using Stageblock v3.1 — 34 zero-dependency Stage Kit modules (including shaderHook, architecture, decals, controller, interact, studio, autofix, weather, physics, agents, Declarative Scene IR scene.ts, spatial procedural audio.ts, camera sequencer.ts, ring-LOD world.ts, and <stageblock-viewer> viewer.ts), @stageblock/layout v3 (createSurfaceIndex, 5-point corner grounding, faceToward, distributeAlong), 23 stdio MCP tools + 4 MCP Resources, interactive ?lens=studio + diagnostic G-buffer modes (depth/normals/albedo/roughness), SAT OBB overlap checks, perceptual SSIM/Sobel/CIELAB diff heatmaps, executable .stageblock/blueprint.json validation, multi-provider PBR + global disk cache, OSM pitched roofs & procedural facades, Voronoi water caustics & Beer-Lambert absorption, 3D SH irradiance grids, full WebGPU/TSL weathering & post-FX parity, and async SH Gaussian Splats.
 ---
 
-# Stageblock Operating Manual (`v3.0`)
+# Stageblock Operating Manual (`v3.1`)
 
 Use Stageblock to turn a single user prompt (e.g., *"Use Stageblock to generate a 3D candy world"* or *"Build an exact replica of the Taj Mahal"*) into an **elite, portfolio-grade, 60 FPS interactive 3D world** — never stopping at a pass-1 greybox or flat "technical demo" even if `audit().pass === true`.
 
@@ -198,32 +198,39 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect \
 
 ---
 
-## 5. Complete v3.0 CLI, MCP v2 Server & Stage Kit (`25` Blocks) Cheat Sheet
+## 5. Complete v3.1 CLI, MCP v2 Server & Stage Kit (`34` Blocks) Cheat Sheet
 
-### MCP v2 Server (`stageblock mcp`) — 20 Tools + 4 Resources
+### MCP v2 Server (`stageblock mcp`) — 23 Tools + 4 Resources
 Start the standard stdio JSON-RPC 2.0 server (`npx stageblock mcp`) with warm-CDP session reuse and clean Chrome shutdown:
-- **Core Pipeline Tools (9):** `create_project` (supports `world`, `includeStarterMeshes`, `template: blank|minimal|stylized|architectural`), `search_assets`, `generate_3d_model`, `generate_pbr` (supports `provider`, `httpUrl`, `noCache`), `compile_pbr`, `inspect_views` (supports `reuseSession`, `autoZoomDefects`, `blueprintPath`, and `depth|normals|albedo|roughness` views), `audit_scene`, `compare_reference` (returns `perceptualDiff` + 3-panel heatmap `compare.png`), `record_video`.
-- **CLI Parity Tools (7):** `fetch_geo`, `ingest_model`, `ingest_splat`, `pack_card`, `compress_ktx2`, `doctor_project` (supports `fix: true`), `add_blocks`.
-- **Live Warm-CDP Bridge Tools (4, `<100 ms`):**
+- **Core Pipeline Tools (9):** `create_project` (supports `world`, `includeStarterMeshes`, `template: blank|minimal|stylized|architectural`), `search_assets`, `generate_3d_model`, `generate_pbr` (supports `provider`, `httpUrl`, `inferenceMode`, `keepRaw`, `timeoutMs`, `noCache`), `compile_pbr`, `inspect_views` (supports `reuseSession`, `autoZoomDefects`, `blueprintPath`, and `depth|normals|albedo|roughness` views), `audit_scene`, `compare_reference` (returns `perceptualDiff` + 3-panel heatmap `compare.png`), `record_video`.
+- **CLI Parity Tools (7):** `fetch_geo`, `ingest_model`, `ingest_splat`, `pack_card`, `compress_ktx2`, `doctor_project` (supports `fix: true`), `add_blocks` (supports `from`, `force`, and transitive deps).
+- **Live Warm-CDP & Autonomous Tools (7, `<100 ms`):**
   - `query_scene` — returns live scene graph (`entities`, `lights`, `camera`, `stats`, `materials`).
   - `patch_scene` — mutates stage/sky/camera/entities/materials live via `window.__stageblock.patch()` and returns an instant updated hero PNG.
   - `inspect_entity` — calls `focusEntity(entityName)` and returns a tight close-up PNG + entity metadata/pose.
   - `validate_blueprint` — executes `.stageblock/blueprint.json` (or inline spec) against the live stage via `window.__stageblock.validateBlueprint()`.
+  - `plan_world` — compiles a vibe-agnostic World DNA `.stageblock/blueprint.json` from any natural-language world prompt.
+  - `auto_fix_scene` — self-heals floating entities, sibling overlaps, and clipped/dark exposure on live URLs or offline `scene.stageblock.json`.
+  - `verify_scene` — runs automated visual + audit regression checks (console/page errors, grounding, overlaps, budgets, blueprint, and SSIM/perceptual golden diff).
 - **MCP Resources (`resources/list`, `resources/read`):**
   - `stageblock://skill` — this operating manual (`SKILL.md`).
-  - `stageblock://blocks` — JSON catalog of all 25 Stage Kit blocks.
+  - `stageblock://blocks` — JSON catalog of all 34 Stage Kit blocks.
   - `stageblock://blueprint` — active project `.stageblock/blueprint.json`.
   - `stageblock://manifests` — indexed `public/assets/**/*.manifest.json` inventory.
 
 ### CLI (`stageblock`)
-- `stageblock mcp` — Launch stdio MCP v2 server (20 tools + 4 Resources).
+- `stageblock mcp` — Launch stdio MCP v2 server (23 tools + 4 Resources).
 - `stageblock create <dir> [--template blank|minimal|stylized|architectural] [--world <kind>] [--blank] [--no-starter-meshes] [--profile web|showcase|cinema] [--no-skill] [--force] [--json]`
 - `stageblock init [--dir <path>] [--profile web|showcase|cinema] [--install-skill] [--json]`
-- `stageblock add <blocks...> [--all] [--dir <path>] [--json]` — Install any of the **25 Stage Kit blocks** (with automatic transitive dependency resolution):
-  `stage`, `rig`, `sky`, `csm`, `probes`, `terrain`, `tiles`, `fx`, `portal`, `weathering`, `water`, `foliage`, `assets`, `materials`, `splats`, `lens`, `geo`, `webgpu`, `shaderHook`, `scene`, `audio`, `sequencer`, `world`, `viewer`, `index`.
+- `stageblock plan --world "<prompt>" [--dir <path>] [--out <path>] [--no-write] [--json]` — Compile a vibe-agnostic World DNA `.stageblock/blueprint.json`.
+- `stageblock fix [--url <url> | --spec <path>] [--dir <path>] [--write] [--out <patch.json>] [--float-tolerance <m>] [--overlap-tolerance <m>] [--json]` — Autonomously self-heal floating props, sibling overlaps, and exposure.
+- `stageblock verify [--url <url> | --candidate <png>] [--golden <png>] [--update-golden] [--min-ssim <n>] [--min-score <n>] [--blueprint <path>] [--size <WxH>] [--json]` — Run automated audit & perceptual visual regression gate.
+- `stageblock preview [target] [--port <n>] [--host <addr>] [--json]` — Zero-config local HTTP + SSE hot-patch preview server for `scene.stageblock.json`, `.glb`/`.gltf`, or `dist/`.
+- `stageblock add <blocks...> [--all] [--from <dir|url>] [--force] [--dir <path>] [--json]` — Install any of the **34 Stage Kit blocks** (with automatic transitive dependency resolution) or external community blocks:
+  `stage`, `rig`, `sky`, `csm`, `probes`, `terrain`, `tiles`, `fx`, `portal`, `weathering`, `water`, `foliage`, `assets`, `materials`, `splats`, `lens`, `geo`, `webgpu`, `shaderHook`, `scene`, `audio`, `sequencer`, `world`, `viewer`, `architecture`, `decals`, `controller`, `interact`, `studio`, `autofix`, `weather`, `physics`, `agents`, `index`.
 - `stageblock sync [--dir <path>] [--dry-run] [--force] [--blocks <csv>] [--registry <dir>] [--json]` — Detect & update drifted/missing `src/stageblock/*.ts` blocks, Basis transcoder files, and `stageblock.json` (protects local edits unless `--force`).
 - `stageblock doctor [--dir <path>] [--fix] [--profile web|showcase|cinema] [--assets <dir>] [--max-assets-mb <n>] [--json]` — Audits project health, KTX2/Basis setup, and asset budgets; `--fix` repairs drifted blocks and Vite `three` dedupe automatically.
-- `stageblock export <dir> [--format bundle|glb] [--out <path>] [--spec <path>] [--no-build] [--json]` — Exports a verified static deployable bundle (`export-manifest.json`) or compiles `scene.stageblock.json` / assets into a single normalized `.glb`.
+- `stageblock export <dir> [--format bundle|glb|html|react] [--out <path>] [--spec <path>] [--no-build] [--json]` — Exports a verified static deployable bundle, consolidated `.glb`, standalone single-file `.html`, or drop-in React `<StageblockScene />` component.
 - `stageblock cache <status|clear> [--cache-dir <dir>] [--namespace <name>] [--json]` — Inspect or clear the global content-addressed asset/PBR cache.
 - `stageblock generate-pbr <prompt> [--provider auto|gemini|openai|http] [--http-url <url>] [--no-cache] [--cache-dir <dir>] [--out <dir>] [--name <id>] [--model gemini-nano-banana-3] [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--seam-mode toroidal|masonry|none] [--json]`
 - `stageblock fetch-geo --lat <deg> --lon <deg> [--radius 250] [--out public/assets/geo] [--name <id>] [--provider auto|osm|google-3dtiles|cesium-ion] [--dem-provider terrarium|open-elevation|flat] [--zoom 14] [--grid-size 65] [--json]`
@@ -238,7 +245,7 @@ Start the standard stdio JSON-RPC 2.0 server (`npx stageblock mcp`) with warm-CD
 - `stageblock inspect --url <url> [--out .stageblock/inspect] [--size 1280x720] [--views hero,orbit-left,orbit-right,eye-level,closeup,sheet,depth,normals,albedo,roughness] [--ref <image>] [--blueprint <path>] [--no-auto-zoom-defects] [--reuse-session] [--dpr 2] [--wait-ms 1500] [--json]`
 - `stageblock record --url <url> --duration <sec> [--fps 30] [--size 1920x1080] [--loop-overlap 0.6] [--audio <wav>] [--out output.mp4] [--json]`
 
-### Key Stage Kit APIs (`./stageblock/*` — 25 Zero-Dep Blocks)
+### Key Stage Kit APIs (`./stageblock/*` — 34 Zero-Dep Blocks)
 ```ts
 // stage.ts — Fused CinemaGradePass (Sanitize + AgX + 3D LUT + Optical) + opt-in Bloom/DOF/MotionBlur/GTAO + maxDpr 1.5
 const stage = createStage({

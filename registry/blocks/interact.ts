@@ -128,6 +128,7 @@ export function createInteractionSystem(opts: InteractionSystemOptions): Interac
   const baseTransforms = new WeakMap<THREE.Object3D, SavedTransform>();
   const hoverSavedEmissive = new WeakMap<THREE.MeshStandardMaterial, { color: THREE.Color; intensity: number }>();
   const toggleSavedEmissive = new WeakMap<THREE.MeshStandardMaterial, THREE.Color>();
+  const clonedMaterials = new Set<THREE.Material>();
   const activeAnims = new Map<THREE.Object3D, ActiveTransformAnim>();
   let activeCamAnim: ActiveCameraAnim | null = null;
 
@@ -135,6 +136,7 @@ export function createInteractionSystem(opts: InteractionSystemOptions): Interac
   const raycaster = new THREE.Raycaster();
   const pointerNdc = new THREE.Vector2();
   const tmpWorldPos = new THREE.Vector3();
+  const tmpLookDir = new THREE.Vector3();
   let lastActorPosition: THREE.Vector3 | null = null;
 
   let hoveredId: string | null = null;
@@ -162,6 +164,56 @@ export function createInteractionSystem(opts: InteractionSystemOptions): Interac
       cur = cur.parent;
     }
     return false;
+  };
+
+  const isMaterialSharedOutsideSubtree = (
+    mat: THREE.Material,
+    subtreeRoot: THREE.Object3D,
+  ): boolean => {
+    let shared = false;
+    scene.traverse((node) => {
+      if (shared) return;
+      const m = node as THREE.Mesh;
+      if (!m.isMesh) return;
+      let cur: THREE.Object3D | null = m;
+      while (cur) {
+        if (cur === subtreeRoot) return;
+        cur = cur.parent;
+      }
+      const mats = Array.isArray(m.material) ? m.material : [m.material];
+      if (mats.includes(mat)) {
+        shared = true;
+      }
+    });
+    return shared;
+  };
+
+  const ensureIsolatedMeshMaterials = (
+    mesh: THREE.Mesh,
+    subtreeRoot: THREE.Object3D,
+  ): THREE.Material[] => {
+    if (Array.isArray(mesh.material)) {
+      let changed = false;
+      const next = mesh.material.map((m) => {
+        if (m && !clonedMaterials.has(m) && isMaterialSharedOutsideSubtree(m, subtreeRoot)) {
+          const clone = m.clone();
+          clonedMaterials.add(clone);
+          changed = true;
+          return clone;
+        }
+        return m;
+      });
+      if (changed) mesh.material = next;
+      return next;
+    }
+    const m = mesh.material;
+    if (m && !clonedMaterials.has(m) && isMaterialSharedOutsideSubtree(m, subtreeRoot)) {
+      const clone = m.clone();
+      clonedMaterials.add(clone);
+      mesh.material = clone;
+      return [clone];
+    }
+    return m ? [m] : [];
   };
 
   const emit = (name: string, event: InteractionEvent) => {
@@ -201,8 +253,8 @@ export function createInteractionSystem(opts: InteractionSystemOptions): Interac
       const tint = new THREE.Color(color ?? '#386898');
       obj.traverse((node) => {
         const m = node as THREE.Mesh;
-        const mats = Array.isArray(m.material) ? m.material : [m.material];
         if (!m.isMesh) return;
+        const mats = ensureIsolatedMeshMaterials(m, obj);
         for (const rawMat of mats) {
           const mat = rawMat as THREE.MeshStandardMaterial | undefined;
           if (mat && mat.emissive && !hoverSavedEmissive.has(mat)) {
@@ -282,7 +334,7 @@ export function createInteractionSystem(opts: InteractionSystemOptions): Interac
           target.traverse((node) => {
             const m = node as THREE.Mesh;
             if (!m.isMesh) return;
-            const mats = Array.isArray(m.material) ? m.material : [m.material];
+            const mats = ensureIsolatedMeshMaterials(m, target);
             for (const rawMat of mats) {
               const mat = rawMat as THREE.MeshStandardMaterial | undefined;
               if (!mat || !mat.emissive) continue;
@@ -319,10 +371,21 @@ export function createInteractionSystem(opts: InteractionSystemOptions): Interac
             }
             activeCamAnim = null;
           } else {
+            let fromTarget: THREE.Vector3 | null = null;
+            if (toTarget) {
+              if (opts.cameraTarget) {
+                fromTarget = opts.cameraTarget.clone();
+              } else {
+                camera.updateMatrixWorld();
+                camera.getWorldDirection(tmpLookDir);
+                const dist = Math.max(1, camera.position.distanceTo(toTarget));
+                fromTarget = camera.position.clone().addScaledVector(tmpLookDir, dist);
+              }
+            }
             activeCamAnim = {
               fromPos: camera.position.clone(),
               toPos,
-              fromTarget: opts.cameraTarget ? opts.cameraTarget.clone() : null,
+              fromTarget,
               toTarget,
               elapsed: 0,
               duration: dur,
@@ -462,8 +525,15 @@ export function createInteractionSystem(opts: InteractionSystemOptions): Interac
     }
   };
 
+  const isEditableTarget = (target: EventTarget | null): boolean => {
+    if (!target || typeof target !== 'object') return false;
+    const el = target as { tagName?: string; isContentEditable?: boolean };
+    const tag = (el.tagName ?? '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+  };
+
   const onKeyDown = (e: KeyboardEvent) => {
-    if (e.repeat) return;
+    if (e.repeat || isEditableTarget(e.target)) return;
     const refPos = lastActorPosition ?? camera.position;
     for (const spec of specs.values()) {
       if (spec.trigger !== 'key' || !spec.key || spec.key !== e.code) continue;
@@ -613,6 +683,10 @@ export function createInteractionSystem(opts: InteractionSystemOptions): Interac
         window.removeEventListener('keydown', onKeyDown);
         domElement.style.cursor = '';
       }
+      for (const mat of clonedMaterials) {
+        mat.dispose();
+      }
+      clonedMaterials.clear();
       activeAnims.clear();
       activeCamAnim = null;
       specs.clear();

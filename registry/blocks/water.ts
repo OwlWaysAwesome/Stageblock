@@ -646,7 +646,10 @@ function createReflectivePool(
   });
 
   const mat = reflector.material as THREE.ShaderMaterial;
-  // Attach live reference to custom fogUniforms AFTER Reflector clones shader uniforms
+  // Attach live reference to custom fogUniforms and sunDirection AFTER Reflector clones shader uniforms
+  if (opts.sunDirection) {
+    mat.uniforms.uSunDir.value = opts.sunDirection;
+  }
   if (opts.fogUniforms) {
     for (const [k, u] of Object.entries(opts.fogUniforms)) {
       mat.uniforms[k] = u;
@@ -1081,7 +1084,7 @@ function createOpenSea(
         if ( uHasSkyMap > 0.5 ) {
           float reflY = max( R.y, 0.004 );
           vec3 rDir = normalize( vec3( R.x, reflY, R.z ) );
-          float uRefl = atan( rDir.x, rDir.z ) * 0.15915494309 + 0.5;
+          float uRefl = atan( rDir.z, rDir.x ) * 0.15915494309 + 0.5;
           float vRefl = asin( clamp( rDir.y, -1.0, 1.0 ) ) * 0.31830988618 + 0.5;
           vec3 rawSky = texture2D( uSkyMap, vec2( uRefl, vRefl ) ).rgb;
           skyRefl = vec3( scWaterSanitize( rawSky.r ), scWaterSanitize( rawSky.g ), scWaterSanitize( rawSky.b ) );
@@ -1380,6 +1383,9 @@ export function createSplineRiver(opts: SplineRiverOptions): SplineRiverHandle {
       uSkyTopColor: { value: skyTopColor },
     },
   ]);
+  if (opts.sunDirection) {
+    uniforms.uSunDir.value = opts.sunDirection;
+  }
   if (opts.fogUniforms) {
     for (const [k, u] of Object.entries(opts.fogUniforms)) {
       uniforms[k] = u;
@@ -1706,6 +1712,9 @@ export function createWaterfall(opts: WaterfallOptions = {}): WaterfallHandle {
       uSunColor: { value: sunColor },
     },
   ]);
+  if (opts.sunDirection) {
+    uniforms.uSunDir.value = opts.sunDirection;
+  }
   if (opts.fogUniforms) {
     for (const [k, u] of Object.entries(opts.fogUniforms)) {
       uniforms[k] = u;

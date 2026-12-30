@@ -309,7 +309,8 @@ export async function syncBlocks(options: SyncBlocksOptions = {}): Promise<SyncB
       return a.localeCompare(b);
     });
 
-    const nextConfig: StageblockProjectConfig = {
+    const nextConfig = {
+      ...parsedConfig,
       version: CLI_VERSION,
       blocksDir: configuredBlocksRel,
       profile: parsedConfig.profile ?? 'web',
@@ -396,9 +397,16 @@ export async function installExternalBlocks(
       : {}
   );
 
-  for (const rawName of opts.blocks) {
-    const cleanName = rawName.replace(/\.ts$/i, '').replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!cleanName) continue;
+  const validNames = (opts.blocks ?? [])
+    .map((rawName) => rawName.replace(/\.ts$/i, '').replace(/[^a-zA-Z0-9_-]/g, ''))
+    .filter((n) => n.length > 0);
+  if (validNames.length === 0) {
+    throw new Error(
+      'No valid block names provided for --from install. Example: stageblock add my-block --from ./blocks',
+    );
+  }
+
+  for (const cleanName of validNames) {
     const filename = `${cleanName}.ts`;
     const destPath = path.join(blocksDir, filename);
 

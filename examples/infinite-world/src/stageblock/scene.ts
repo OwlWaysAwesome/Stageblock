@@ -562,6 +562,12 @@ interface InternalSceneState {
   lutIntensity: number;
   rigAzimuthDeg: number;
   rigElevationDeg: number;
+  volumetricFog?: SceneStageSpec['volumetricFog'];
+  motionBlur?: SceneStageSpec['motionBlur'];
+  dof?: SceneStageSpec['dof'];
+  gtao?: boolean;
+  skyClouds?: SceneSkySpec['clouds'];
+  entityMaterialRefs: Map<string, string>;
 }
 
 const INTERNAL_STATE = new WeakMap<BuiltSceneHandle, InternalSceneState>();
@@ -710,6 +716,9 @@ function createHeadlessStageShim(opts: StageOptions = {}): StageHandle {
     uSplitToneStrength: { value: 0 },
     uShadowTint: { value: new THREE.Color('#8fb0dc') },
     uHighlightTint: { value: new THREE.Color('#ffebd4') },
+    uSharpen: { value: 0 },
+    uAnamorphic: { value: 0 },
+    uAnamorphicTint: { value: new THREE.Color('#c8dcff') },
     uTime: { value: 0 },
   };
 
@@ -759,6 +768,11 @@ function createHeadlessStageShim(opts: StageOptions = {}): StageHandle {
       }
       if (optCfg.highlightTint !== undefined) {
         (opticalUniforms.uHighlightTint.value as THREE.Color).set(optCfg.highlightTint);
+      }
+      if (optCfg.sharpen !== undefined) opticalUniforms.uSharpen.value = optCfg.sharpen;
+      if (optCfg.anamorphic !== undefined) opticalUniforms.uAnamorphic.value = optCfg.anamorphic;
+      if (optCfg.anamorphicTint !== undefined) {
+        (opticalUniforms.uAnamorphicTint.value as THREE.Color).set(optCfg.anamorphicTint);
       }
     },
     setBloom(_tex: THREE.Texture | null, strength: number) {
@@ -1835,6 +1849,8 @@ export async function buildSceneFromSpec(
       case 'tree': {
         const barkRef = strParam(p, 'barkMaterialRef');
         const leafRef = strParam(p, 'leafMaterialRef');
+        const providedBarkMat = barkRef ? materials.get(barkRef) : resolvedMat;
+        const providedLeafMat = leafRef ? materials.get(leafRef) : undefined;
         obj = createBranchingTree({
           style: strParam(p, 'style') as TreeStyle | undefined,
           seed: p?.seed !== undefined ? numParam(p, 'seed', 42) : undefined,
@@ -1848,12 +1864,26 @@ export async function buildSceneFromSpec(
           leafClusters:
             p?.leafClusters !== undefined ? boolParam(p, 'leafClusters', true) : undefined,
           leafColor: strParam(p, 'leafColor'),
-          barkMaterial: barkRef ? materials.get(barkRef) : resolvedMat,
-          leafMaterial: leafRef ? materials.get(leafRef) : undefined,
+          barkMaterial: providedBarkMat,
+          leafMaterial: providedLeafMat,
         });
+        const treeOwnedMats = new Set<THREE.Material>();
         obj.traverse((c) => {
           const m = c as THREE.Mesh;
-          if (m.isMesh && m.geometry) ownedGeometries.push(m.geometry);
+          if (!m.isMesh) return;
+          if (m.geometry) ownedGeometries.push(m.geometry);
+          const mats = Array.isArray(m.material) ? m.material : [m.material];
+          for (const mat of mats) {
+            if (
+              mat &&
+              mat !== providedBarkMat &&
+              mat !== providedLeafMat &&
+              !treeOwnedMats.has(mat)
+            ) {
+              treeOwnedMats.add(mat);
+              ownedMaterials.push(mat);
+            }
+          }
         });
         break;
       }
@@ -2058,10 +2088,51 @@ export async function buildSceneFromSpec(
           excludeFromGtao: eSpec.excludeFromGtao,
           profile: strParam(p, 'profile') as QualityProfile | undefined,
         });
-        loadedModels.push(loaded);
         obj = loaded.object;
         if (resolvedMat) {
+          // Dispose replaced original GLB materials & textures immediately, and prevent
+          // loaded.dispose() from prematurely disposing the shared/owned replacement material.
+          const replacedMats = new Set<THREE.Material>();
+          const replacedTex = new Set<THREE.Texture>();
+          obj.traverse((child) => {
+            const m = child as THREE.Mesh;
+            if (!m.isMesh) return;
+            const mats = Array.isArray(m.material) ? m.material : [m.material];
+            for (const orig of mats) {
+              if (!orig || orig === resolvedMat || replacedMats.has(orig)) continue;
+              replacedMats.add(orig);
+              for (const val of Object.values(orig)) {
+                if (val && (val as THREE.Texture).isTexture && !replacedTex.has(val as THREE.Texture)) {
+                  replacedTex.add(val as THREE.Texture);
+                  (val as THREE.Texture).dispose();
+                }
+              }
+              orig.dispose();
+            }
+          });
           assignMaterialToEntity(obj, resolvedMat);
+          const origDispose = loaded.dispose.bind(loaded);
+          loadedModels.push({
+            ...loaded,
+            dispose() {
+              const detached: Array<{ mesh: THREE.Mesh; mat: THREE.Material | THREE.Material[] }> = [];
+              obj.traverse((child) => {
+                const m = child as THREE.Mesh;
+                if (!m.isMesh) return;
+                const mats = Array.isArray(m.material) ? m.material : [m.material];
+                if (mats.some((mat) => mat === resolvedMat || Array.from(materials.values()).includes(mat))) {
+                  detached.push({ mesh: m, mat: m.material });
+                  m.material = [];
+                }
+              });
+              origDispose();
+              for (const d of detached) {
+                d.mesh.material = d.mat;
+              }
+            },
+          });
+        } else {
+          loadedModels.push(loaded);
         }
         break;
       }
@@ -2427,6 +2498,7 @@ export async function buildSceneFromSpec(
     lutIntensity: initialLutIntensity,
     rigAzimuthDeg,
     rigElevationDeg,
+    entityMaterialRefs: new Map<string, string>(),
   });
 
   if (opts.autoStart) {
@@ -2492,14 +2564,16 @@ export function applyScenePatch(
 
     if (st.lut !== undefined) {
       if (typeof handle.stage.setLut === 'function') {
-        handle.stage.setLut(st.lut, st.lutIntensity);
+        const nextIntensity =
+          st.lut === null
+            ? 0
+            : st.lutIntensity !== undefined
+              ? THREE.MathUtils.clamp(st.lutIntensity, 0, 1)
+              : (state && state.lutIntensity > 0 ? state.lutIntensity : 0.5);
+        handle.stage.setLut(st.lut, st.lut === null ? 0 : nextIntensity);
         if (state) {
           state.lutPreset = st.lut;
-          if (st.lut === null) {
-            state.lutIntensity = 0;
-          } else if (st.lutIntensity !== undefined) {
-            state.lutIntensity = THREE.MathUtils.clamp(st.lutIntensity, 0, 1);
-          }
+          state.lutIntensity = nextIntensity;
         }
         applied.push('stage.lut');
       } else {
@@ -2541,6 +2615,23 @@ export function applyScenePatch(
         }
       }
       if (dofApplied) {
+        if (state) {
+          const prevDof =
+            typeof state.dof === 'object' && state.dof !== null
+              ? state.dof
+              : typeof state.baseSpec.stage?.dof === 'object' && state.baseSpec.stage.dof !== null
+                ? state.baseSpec.stage.dof
+                : {};
+          const mergedDof: Record<string, unknown> = { ...prevDof, ...st.dof };
+          if (st.dof.focusTarget instanceof THREE.Vector3) {
+            mergedDof.focusTarget = [
+              round4(st.dof.focusTarget.x),
+              round4(st.dof.focusTarget.y),
+              round4(st.dof.focusTarget.z),
+            ];
+          }
+          state.dof = mergedDof as SceneStageSpec['dof'];
+        }
         applied.push('stage.dof');
       } else if (st.dof.enabled === undefined) {
         warnings.push('stage.setDofOptions is not supported on this stage.');
@@ -2562,6 +2653,16 @@ export function applyScenePatch(
         }
       }
       if (mbApplied) {
+        if (state) {
+          const prevMb =
+            typeof state.motionBlur === 'object' && state.motionBlur !== null
+              ? state.motionBlur
+              : typeof state.baseSpec.stage?.motionBlur === 'object' &&
+                  state.baseSpec.stage.motionBlur !== null
+                ? state.baseSpec.stage.motionBlur
+                : {};
+          state.motionBlur = { ...prevMb, ...st.motionBlur };
+        }
         applied.push('stage.motionBlur');
       } else if (st.motionBlur.enabled === undefined) {
         warnings.push('stage.setMotionBlurOptions is not supported on this stage.');
@@ -2583,6 +2684,23 @@ export function applyScenePatch(
         }
       }
       if (vfApplied) {
+        if (state) {
+          const prevVf =
+            typeof state.volumetricFog === 'object' && state.volumetricFog !== null
+              ? state.volumetricFog
+              : typeof state.baseSpec.stage?.volumetricFog === 'object' &&
+                  state.baseSpec.stage.volumetricFog !== null
+                ? state.baseSpec.stage.volumetricFog
+                : {};
+          const mergedVf: Record<string, unknown> = { ...prevVf, ...st.volumetricFog };
+          if (st.volumetricFog.color !== undefined) {
+            mergedVf.color = `#${new THREE.Color(st.volumetricFog.color).getHexString()}`;
+          }
+          if (st.volumetricFog.scatterColor !== undefined) {
+            mergedVf.scatterColor = `#${new THREE.Color(st.volumetricFog.scatterColor).getHexString()}`;
+          }
+          state.volumetricFog = mergedVf as SceneStageSpec['volumetricFog'];
+        }
         applied.push('stage.volumetricFog');
       } else if (st.volumetricFog.enabled === undefined) {
         warnings.push('stage.setVolumetricFogOptions is not supported on this stage.');
@@ -2592,6 +2710,9 @@ export function applyScenePatch(
     if (st.gtao !== undefined) {
       if (typeof handle.stage.setGtaoEnabled === 'function') {
         handle.stage.setGtaoEnabled(st.gtao);
+        if (state) {
+          state.gtao = st.gtao;
+        }
         applied.push('stage.gtao');
       } else {
         warnings.push('stage.setGtaoEnabled is not supported on this stage.');
@@ -2618,6 +2739,27 @@ export function applyScenePatch(
       }
       if (patch.sky.clouds !== undefined) {
         handle.sky.setClouds(patch.sky.clouds);
+        if (state) {
+          if (typeof patch.sky.clouds === 'boolean') {
+            state.skyClouds = patch.sky.clouds;
+          } else {
+            const prevClouds =
+              typeof state.skyClouds === 'object' && state.skyClouds !== null
+                ? state.skyClouds
+                : typeof state.baseSpec.sky?.clouds === 'object' &&
+                    state.baseSpec.sky.clouds !== null
+                  ? state.baseSpec.sky.clouds
+                  : {};
+            const mergedClouds: Record<string, unknown> = { ...prevClouds, ...patch.sky.clouds };
+            if (patch.sky.clouds.tint !== undefined) {
+              mergedClouds.tint = `#${new THREE.Color(patch.sky.clouds.tint).getHexString()}`;
+            }
+            if (patch.sky.clouds.shadowColor !== undefined) {
+              mergedClouds.shadowColor = `#${new THREE.Color(patch.sky.clouds.shadowColor).getHexString()}`;
+            }
+            state.skyClouds = mergedClouds as SceneSkySpec['clouds'];
+          }
+        }
         applied.push('sky.clouds');
       }
     }
@@ -2731,6 +2873,7 @@ export function applyScenePatch(
         const nextMat = handle.materials.get(entDelta.materialRef);
         if (nextMat) {
           assignMaterialToEntity(obj, nextMat);
+          state?.entityMaterialRefs.set(entName, entDelta.materialRef);
           applied.push(`entities.${entName}.materialRef`);
         } else {
           warnings.push(`Material "${entDelta.materialRef}" not found for entity "${entName}".`);
@@ -2747,6 +2890,7 @@ function serializeEntityTree(
   specs: SceneEntitySpec[],
   entities: Map<string, THREE.Object3D>,
   scene: THREE.Scene,
+  patchedMaterialRefs?: Map<string, string>,
 ): SceneEntitySpec[] {
   return specs.map((spec) => {
     const out = cloneJson(spec);
@@ -2757,8 +2901,13 @@ function serializeEntityTree(
       out.scale = [round4(obj.scale.x), round4(obj.scale.y), round4(obj.scale.z)];
       out.visible = obj.visible;
     }
+    const patchedRef = patchedMaterialRefs?.get(spec.name);
+    if (patchedRef !== undefined) {
+      out.materialRef = patchedRef;
+      delete out.material;
+    }
     if (spec.children && spec.children.length > 0) {
-      out.children = serializeEntityTree(spec.children, entities, scene);
+      out.children = serializeEntityTree(spec.children, entities, scene, patchedMaterialRefs);
     }
     return out;
   });
@@ -2792,9 +2941,22 @@ export function serializeSceneSpec(handle: BuiltSceneHandle): StageblockSceneSpe
     nextStage.lut = false;
   }
 
+  if (state?.dof !== undefined) {
+    nextStage.dof = cloneJson(state.dof);
+  }
+  if (state?.motionBlur !== undefined) {
+    nextStage.motionBlur = cloneJson(state.motionBlur);
+  }
+  if (state?.volumetricFog !== undefined) {
+    nextStage.volumetricFog = cloneJson(state.volumetricFog);
+  }
+  if (state?.gtao !== undefined) {
+    nextStage.gtao = state.gtao;
+  }
+
   const u = handle.stage.gradePass?.uniforms;
   if (u && typeof u.uGrain?.value === 'number') {
-    nextStage.optical = {
+    const opticalOut: Exclude<SceneStageSpec['optical'], boolean | undefined> = {
       grain: round4(u.uGrain.value as number),
       vignette: round4(u.uVignette.value as number),
       chroma: round4(u.uChroma.value as number),
@@ -2805,9 +2967,27 @@ export function serializeSceneSpec(handle: BuiltSceneHandle): StageblockSceneSpe
       halation: round4(u.uHalation.value as number),
       splitToneStrength: round4(u.uSplitToneStrength.value as number),
     };
+    if (u.uShadowTint?.value instanceof THREE.Color) {
+      opticalOut.shadowTint = `#${u.uShadowTint.value.getHexString()}`;
+    }
+    if (u.uHighlightTint?.value instanceof THREE.Color) {
+      opticalOut.highlightTint = `#${u.uHighlightTint.value.getHexString()}`;
+    }
+    if (typeof u.uSharpen?.value === 'number') {
+      opticalOut.sharpen = round4(u.uSharpen.value as number);
+    }
+    if (typeof u.uAnamorphic?.value === 'number') {
+      opticalOut.anamorphic = round4(u.uAnamorphic.value as number);
+    }
+    if (u.uAnamorphicTint?.value instanceof THREE.Color) {
+      opticalOut.anamorphicTint = `#${u.uAnamorphicTint.value.getHexString()}`;
+    }
+    nextStage.optical = opticalOut;
   }
   if (handle.stage.scene.background instanceof THREE.Color) {
     nextStage.background = `#${handle.stage.scene.background.getHexString()}`;
+  } else if (handle.stage.scene.background === null) {
+    delete nextStage.background;
   }
   out.stage = nextStage;
 
@@ -2816,6 +2996,7 @@ export function serializeSceneSpec(handle: BuiltSceneHandle): StageblockSceneSpe
     out.sky = {
       ...(out.sky ?? {}),
       time: round4(handle.sky.getTime()),
+      ...(state?.skyClouds !== undefined ? { clouds: cloneJson(state.skyClouds) } : {}),
     };
   } else if (handle.rig && state) {
     out.rig = {
@@ -2854,26 +3035,43 @@ export function serializeSceneSpec(handle: BuiltSceneHandle): StageblockSceneSpe
       if (typeof std.metalness === 'number') {
         entry.metalness = round4(std.metalness);
       }
-      if (std.emissive instanceof THREE.Color && std.emissive.getHex() !== 0) {
-        entry.emissive = `#${std.emissive.getHexString()}`;
-        if (typeof std.emissiveIntensity === 'number') {
-          entry.emissiveIntensity = round4(std.emissiveIntensity);
+      if (std.emissive instanceof THREE.Color) {
+        if (std.emissive.getHex() !== 0 && (std.emissiveIntensity ?? 1) > 0) {
+          entry.emissive = `#${std.emissive.getHexString()}`;
+          if (typeof std.emissiveIntensity === 'number') {
+            entry.emissiveIntensity = round4(std.emissiveIntensity);
+          }
+        } else {
+          delete entry.emissive;
+          delete entry.emissiveIntensity;
         }
       }
       if (mat.opacity < 1 || mat.transparent) {
         entry.opacity = round4(mat.opacity);
         entry.transparent = mat.transparent;
+      } else {
+        delete entry.opacity;
+        delete entry.transparent;
       }
-      if ('clearcoat' in std && typeof std.clearcoat === 'number' && std.clearcoat > 0) {
-        entry.clearcoat = round4(std.clearcoat);
+      if ('clearcoat' in std && typeof std.clearcoat === 'number') {
+        if (std.clearcoat > 0) {
+          entry.clearcoat = round4(std.clearcoat);
+        } else {
+          delete entry.clearcoat;
+        }
       }
       nextMats[matName] = entry;
     }
     out.materials = nextMats;
   }
 
-  // Entities live transforms & visibility
-  out.entities = serializeEntityTree(out.entities, handle.entities, handle.stage.scene);
+  // Entities live transforms, visibility & patched materialRefs
+  out.entities = serializeEntityTree(
+    out.entities,
+    handle.entities,
+    handle.stage.scene,
+    state?.entityMaterialRefs,
+  );
 
   return out;
 }

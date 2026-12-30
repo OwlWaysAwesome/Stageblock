@@ -815,7 +815,7 @@ export async function ingestAsset(options: IngestOptions): Promise<IngestResult>
       ? (existing.source as AssetSource)
       : undefined;
   const preservedLicense =
-    existing?.license === 'CC0' || existing?.license === 'custom'
+    existing?.license === 'CC0' || existing?.license === 'MIT' || existing?.license === 'custom'
       ? existing.license
       : undefined;
   const resolution =

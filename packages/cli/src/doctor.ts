@@ -61,9 +61,9 @@ async function repairViteDedupeConfig(projectDir: string): Promise<void> {
   // Case 1: existing `dedupe: [...]` array lacking 'three'
   const dedupeArrMatch = /(dedupe\s*:\s*\[)([^\]]*)\]/s.exec(content);
   if (dedupeArrMatch) {
-    const inner = dedupeArrMatch[2].trim();
-    const updatedArr = inner.length > 0 ? `${dedupeArrMatch[1]}${inner}, 'three']` : `${dedupeArrMatch[1]}'three']`;
-    const patched = content.replace(dedupeArrMatch[0], updatedArr);
+    const cleaned = dedupeArrMatch[2].trim().replace(/,\s*$/, '');
+    const updatedArr = cleaned.length > 0 ? `${dedupeArrMatch[1]}${cleaned}, 'three']` : `${dedupeArrMatch[1]}'three']`;
+    const patched = content.replace(dedupeArrMatch[0], () => updatedArr);
     await fs.writeFile(foundVitePath, patched, 'utf8');
     return;
   }

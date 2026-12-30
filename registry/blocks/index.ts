@@ -16,6 +16,7 @@ export {
   type MotionBlurPassOptions,
   type VolumetricFogPassOptions,
   type FastBloomOptions,
+  type GtaoPassLike,
   type LutPassOptions,
   type LutPreset,
   type OpticalPassOptions,

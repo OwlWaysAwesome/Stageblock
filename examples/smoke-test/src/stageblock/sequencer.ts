@@ -146,7 +146,7 @@ function normalizeKeyframes(
 
   const duration =
     requestedDuration !== undefined && Number.isFinite(requestedDuration) && requestedDuration > 0
-      ? requestedDuration
+      ? Math.max(requestedDuration, maxExplicitTime)
       : maxExplicitTime > 0
         ? maxExplicitTime
         : 10;
@@ -432,14 +432,15 @@ export function createCameraSequencer(
     const safeDt = Number.isFinite(dt) ? Math.max(0, dt) : 0;
 
     if (elapsed !== undefined && Number.isFinite(elapsed)) {
-      // Detect deterministic seek/jump from `stage.renderFrame(timeSec)` (initial jump,
-      // backward seek, or discontinuity where stage.ts clamped dt to 0.25s).
+      // Detect deterministic seek/jump from `stage.renderFrame(timeSec)` (zero-dt initial seek,
+      // backward seek, or >0.25s forward jump clamped by `renderFrame`). Avoid triggering on
+      // late-started cutscenes (`lastTickElapsed === null && safeDt > 0`) or normal live rAF
+      // hitches where `stage.ts` clamps `dt` to `0.1`.
       const isDeterministicJump =
-        (lastTickElapsed === null && Math.abs(elapsed - (currentTime + safeDt)) > 0.05) ||
         (safeDt === 0 && Math.abs(elapsed - currentTime) > 1e-5) ||
         (lastTickElapsed !== null &&
           (elapsed < lastTickElapsed - 1e-5 ||
-            Math.abs(elapsed - lastTickElapsed - safeDt) > 0.05));
+            (safeDt > 0.11 && Math.abs(elapsed - lastTickElapsed - safeDt) > 0.05)));
 
       lastTickElapsed = elapsed;
 

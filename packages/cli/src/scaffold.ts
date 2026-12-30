@@ -218,13 +218,15 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
   await fs.mkdir(blocksDir, { recursive: true });
 
   const available = await discoverBlocks(registryDir);
+  let existingRaw: Record<string, unknown> = {};
   let existingBlocks: string[] = [];
   let existingProfile: QualityProfile | undefined;
   let existingWorld: string | undefined;
   let existingIncludeStarterMeshes: boolean | undefined;
   if (await exists(configPath)) {
     try {
-      const parsed = JSON.parse(await fs.readFile(configPath, 'utf8')) as Partial<StageblockConfig>;
+      const parsed = JSON.parse(await fs.readFile(configPath, 'utf8')) as Partial<StageblockConfig> & Record<string, unknown>;
+      existingRaw = parsed;
       if (Array.isArray(parsed.installedBlocks)) {
         existingBlocks = parsed.installedBlocks;
       }
@@ -248,9 +250,10 @@ export async function initProject(options: InitOptions = {}): Promise<InitResult
     options.includeStarterMeshes !== undefined
       ? options.includeStarterMeshes
       : existingIncludeStarterMeshes;
-  const config: StageblockConfig = {
+  const config = {
+    ...existingRaw,
     version: CLI_VERSION,
-    blocksDir: 'src/stageblock',
+    blocksDir: typeof existingRaw.blocksDir === 'string' && existingRaw.blocksDir.trim() ? existingRaw.blocksDir : 'src/stageblock',
     profile,
     ...(world ? { world } : {}),
     ...(includeStarterMeshes !== undefined ? { includeStarterMeshes } : {}),
@@ -416,12 +419,13 @@ export async function addBlocks(options: AddOptions): Promise<AddResult> {
   const configPath = path.join(projectDir, 'stageblock.json');
   if (await exists(configPath)) {
     try {
-      const parsed = JSON.parse(await fs.readFile(configPath, 'utf8')) as Partial<StageblockConfig>;
+      const parsed = JSON.parse(await fs.readFile(configPath, 'utf8')) as Partial<StageblockConfig> & Record<string, unknown>;
       const merged = new Set<string>(
         Array.isArray(parsed.installedBlocks) ? parsed.installedBlocks : [],
       );
       for (const item of added) merged.add(item.name);
-      const updated: StageblockConfig = {
+      const updated = {
+        ...parsed,
         version: parsed.version ?? CLI_VERSION,
         blocksDir: parsed.blocksDir ?? 'src/stageblock',
         ...(parsed.profile ? { profile: parsed.profile } : {}),

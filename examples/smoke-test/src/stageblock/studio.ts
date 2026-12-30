@@ -77,6 +77,22 @@ function isHelperObject(obj: THREE.Object3D): boolean {
   return false;
 }
 
+function isVisibleInHierarchy(obj: THREE.Object3D): boolean {
+  let cur: THREE.Object3D | null = obj;
+  while (cur) {
+    if (!cur.visible) return false;
+    cur = cur.parent;
+  }
+  return true;
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as { tagName?: string; isContentEditable?: boolean };
+  const tag = (el.tagName ?? '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+}
+
 function findSelectableRoot(obj: THREE.Object3D, scene: THREE.Scene): THREE.Object3D {
   let cur: THREE.Object3D = obj;
   while (cur.parent && cur.parent !== scene) {
@@ -125,6 +141,7 @@ export function attachDirectorStudio(
   const downDir = new THREE.Vector3(0, -1, 0);
   const tmpBox = new THREE.Box3();
   const tmpCenter = new THREE.Vector3();
+  const tmpWorldPos = new THREE.Vector3();
   let pointerDownXY: { x: number; y: number } | null = null;
 
   const notifyChange = () => {
@@ -156,6 +173,7 @@ export function attachDirectorStudio(
       tc.addEventListener('objectChange', () => {
         if (selected) {
           recordEntityTransform(selected);
+          updateSelectedLabel();
         }
       });
       // Three.js r169+ exposes getHelper(); earlier versions add TransformControls directly
@@ -174,6 +192,9 @@ export function attachDirectorStudio(
   };
 
   const detachGizmo = () => {
+    if (opts?.orbitControls) {
+      opts.orbitControls.enabled = true;
+    }
     if (transformControls) {
       transformControls.detach();
       transformControls.dispose();
@@ -201,7 +222,10 @@ export function attachDirectorStudio(
   const select = (target: THREE.Object3D | string | null): THREE.Object3D | null => {
     let resolved: THREE.Object3D | null = null;
     if (typeof target === 'string') {
-      resolved = stage.scene.getObjectByName(target) ?? null;
+      resolved =
+        stage.scene.getObjectByName(target) ??
+        stage.scene.getObjectByProperty('uuid', target) ??
+        null;
     } else {
       resolved = target;
     }
@@ -231,27 +255,41 @@ export function attachDirectorStudio(
     const supportMeshes: THREE.Object3D[] = [];
     stage.scene.traverse((node) => {
       if (node === selected || isHelperObject(node)) return;
-      // Exclude descendants of selected object
+      // Exclude descendants of selected object and invisible subtrees
       let p: THREE.Object3D | null = node;
       while (p) {
-        if (p === selected) return;
+        if (p === selected || !p.visible) return;
+        if (p.userData?.stageblock?.role === 'atmosphere') return;
         p = p.parent;
       }
-      if ((node as THREE.Mesh).isMesh && node.visible) {
+      if ((node as THREE.Mesh).isMesh) {
         supportMeshes.push(node);
       }
     });
     if (supportMeshes.length === 0) return false;
 
-    const rayOrigin = new THREE.Vector3(tmpCenter.x, tmpBox.max.y + 0.5, tmpCenter.z);
-    raycaster.set(rayOrigin, downDir);
+    // Start near the bottom of the object to avoid hitting ceilings/overhangs above it,
+    // falling back to a ray from above if the object is embedded below a surface.
+    const bottomProbeY = tmpBox.min.y + 0.05;
+    raycaster.set(new THREE.Vector3(tmpCenter.x, bottomProbeY, tmpCenter.z), downDir);
     raycaster.far = 200;
-    const hits = raycaster.intersectObjects(supportMeshes, false);
+    let hits = raycaster.intersectObjects(supportMeshes, false);
+    if (hits.length === 0) {
+      raycaster.set(new THREE.Vector3(tmpCenter.x, tmpBox.max.y + 0.5, tmpCenter.z), downDir);
+      hits = raycaster.intersectObjects(supportMeshes, false);
+    }
     if (hits.length === 0) return false;
 
     const targetY = hits[0].point.y - sink;
     const deltaY = targetY - tmpBox.min.y;
-    selected.position.y += deltaY;
+    if (selected.parent && selected.parent !== stage.scene) {
+      selected.getWorldPosition(tmpWorldPos);
+      tmpWorldPos.y += deltaY;
+      selected.parent.worldToLocal(tmpWorldPos);
+      selected.position.copy(tmpWorldPos);
+    } else {
+      selected.position.y += deltaY;
+    }
     selected.updateMatrixWorld(true);
     recordEntityTransform(selected);
     updateSelectedLabel();
@@ -411,7 +449,10 @@ export function attachDirectorStudio(
       notifyChange();
     });
 
-    addSlider('CAS Sharpen', 0, 1.0, 0.02, 0, (v) => {
+    const initialSharpen = Number(
+      (stage.gradePass?.uniforms as Record<string, { value?: number }> | undefined)?.uSharpen?.value ?? 0,
+    );
+    addSlider('CAS Sharpen', 0, 1.0, 0.02, Number.isFinite(initialSharpen) ? initialSharpen : 0, (v) => {
       stage.gradePass?.setOpticalOptions({ sharpen: v });
       patch.stage = {
         ...(patch.stage ?? {}),
@@ -420,7 +461,10 @@ export function attachDirectorStudio(
       notifyChange();
     });
 
-    addSlider('Anamorphic Glare', 0, 1.0, 0.02, 0, (v) => {
+    const initialAnamorphic = Number(
+      (stage.gradePass?.uniforms as Record<string, { value?: number }> | undefined)?.uAnamorphic?.value ?? 0,
+    );
+    addSlider('Anamorphic Glare', 0, 1.0, 0.02, Number.isFinite(initialAnamorphic) ? initialAnamorphic : 0, (v) => {
       stage.gradePass?.setOpticalOptions({ anamorphic: v });
       patch.stage = {
         ...(patch.stage ?? {}),
@@ -497,9 +541,11 @@ export function attachDirectorStudio(
     raycaster.setFromCamera(pointerNdc, stage.camera);
     const hits = raycaster.intersectObjects(stage.scene.children, true);
     for (const h of hits) {
-      if (isHelperObject(h.object)) continue;
+      if (isHelperObject(h.object) || !isVisibleInHierarchy(h.object)) continue;
       if ((h.object as THREE.Mesh).isMesh) {
-        select(findSelectableRoot(h.object, stage.scene));
+        const root = findSelectableRoot(h.object, stage.scene);
+        if (root.userData?.stageblock?.role === 'atmosphere') continue;
+        select(root);
         return;
       }
     }
@@ -512,6 +558,7 @@ export function attachDirectorStudio(
       return;
     }
     if (!openState) return;
+    if (e.ctrlKey || e.metaKey || e.altKey || isEditableElement(e.target)) return;
     if (e.code === 'KeyW') setGizmoMode('translate');
     else if (e.code === 'KeyE') setGizmoMode('rotate');
     else if (e.code === 'KeyR') setGizmoMode('scale');
@@ -527,6 +574,9 @@ export function attachDirectorStudio(
   const close = () => {
     openState = false;
     transformControls?.detach();
+    if (opts?.orbitControls) {
+      opts.orbitControls.enabled = true;
+    }
     destroyPanel();
   };
 
@@ -580,7 +630,7 @@ export function attachDirectorStudio(
 
 /**
  * Applies a `StudioPatchSnapshot` directly onto a live `StageHandle` (updating exposure,
- * volumetric fog, motion blur, cinema optics, and entity transforms/visibility in `<1 ms`
+ * bloom, volumetric fog, motion blur, cinema optics, and entity transforms/visibility in `<1 ms`
  * without reloading the page). Returns the count of applied mutations.
  */
 export function applyStudioPatchToStage(
@@ -593,6 +643,15 @@ export function applyStudioPatchToStage(
   if (patch.stage) {
     if (typeof patch.stage.exposure === 'number' && stage.renderer) {
       stage.renderer.toneMappingExposure = patch.stage.exposure;
+      appliedCount++;
+    }
+    if (typeof patch.stage.bloomStrength === 'number' && stage.bloomPass) {
+      stage.bloomPass.strength = patch.stage.bloomStrength;
+      const bloomActive = stage.bloomPass.enabled !== false && patch.stage.bloomStrength > 0.0001;
+      stage.gradePass?.setBloom?.(
+        bloomActive ? stage.bloomPass.texture : null,
+        bloomActive ? patch.stage.bloomStrength : 0,
+      );
       appliedCount++;
     }
     if (patch.stage.volumetricFog) {
@@ -615,7 +674,9 @@ export function applyStudioPatchToStage(
 
   if (patch.entities && stage.scene) {
     for (const [name, delta] of Object.entries(patch.entities)) {
-      const obj = stage.scene.getObjectByName(name);
+      const obj =
+        stage.scene.getObjectByName(name) ??
+        stage.scene.getObjectByProperty('uuid', name);
       if (!obj) continue;
       if (Array.isArray(delta.position) && delta.position.length === 3) {
         obj.position.set(delta.position[0], delta.position[1], delta.position[2]);

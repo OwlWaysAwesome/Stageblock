@@ -646,15 +646,15 @@ export function createStaircase(opts: StaircaseOptions): ArchitecturePartHandle 
       const railRightPts: THREE.Vector3[] = [];
 
       for (let i = 0; i < count; i++) {
-        const stepH = opts.openRisers ? Math.min(0.06, rise * 0.45) : (i + 1) * rise;
-        const yCenter = opts.openRisers ? (i + 1) * rise - stepH / 2 : stepH / 2;
+        const topY = (i + 1) * rise;
+        const stepH = opts.openRisers ? Math.min(0.06, rise * 0.45) : origin.y + topY;
+        const yCenter = topY - stepH / 2;
         const zCenter = (i + 0.5) * treadDepth;
         const sGeo = applyWorldBoxUVs(new THREE.BoxGeometry(width, stepH, treadDepth + 0.015), uvScale);
         const step = configureMesh(new THREE.Mesh(sGeo, stepMat), `${group.name}_step_${startStep + i}`);
         step.position.set(0, yCenter, zCenter);
         flightGroup.add(step);
 
-        const topY = (i + 1) * rise;
         railLeftPts.push(new THREE.Vector3(-width / 2 + 0.05, topY + railH, zCenter));
         railRightPts.push(new THREE.Vector3(width / 2 - 0.05, topY + railH, zCenter));
       }
@@ -664,18 +664,22 @@ export function createStaircase(opts: StaircaseOptions): ArchitecturePartHandle 
         const curve = new THREE.CatmullRomCurve3(pts);
         const railGeo = new THREE.TubeGeometry(curve, Math.max(8, count * 2), 0.028, 8, false);
         flightGroup.add(configureMesh(new THREE.Mesh(railGeo, railMat), `${group.name}_rail_${flightIdx}_${sideName}`));
+        let lastPlaced = -1;
         for (let p = 0; p < pts.length; p += Math.max(1, Math.floor(count / 4))) {
           const pt = pts[p];
           const postGeo = new THREE.CylinderGeometry(0.018, 0.018, railH, 8);
           const post = configureMesh(new THREE.Mesh(postGeo, railMat), `${group.name}_post_${flightIdx}_${sideName}_${p}`);
           post.position.set(pt.x, pt.y - railH / 2, pt.z);
           flightGroup.add(post);
+          lastPlaced = p;
         }
-        const last = pts[pts.length - 1];
-        const endPostGeo = new THREE.CylinderGeometry(0.02, 0.02, railH, 8);
-        const endPost = configureMesh(new THREE.Mesh(endPostGeo, railMat), `${group.name}_post_${flightIdx}_${sideName}_end`);
-        endPost.position.set(last.x, last.y - railH / 2, last.z);
-        flightGroup.add(endPost);
+        if (lastPlaced !== pts.length - 1) {
+          const last = pts[pts.length - 1];
+          const endPostGeo = new THREE.CylinderGeometry(0.02, 0.02, railH, 8);
+          const endPost = configureMesh(new THREE.Mesh(endPostGeo, railMat), `${group.name}_post_${flightIdx}_${sideName}_end`);
+          endPost.position.set(last.x, last.y - railH / 2, last.z);
+          flightGroup.add(endPost);
+        }
       };
 
       if (handrails === 'left' || handrails === 'both') addRail(railLeftPts, 'l');

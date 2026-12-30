@@ -1367,6 +1367,7 @@ export function attachDirectorLens(
           uMetalnessMap: { value: white as THREE.Texture },
           uMetalnessUvTransform: { value: new THREE.Matrix3() },
           uHasAlphaMap: { value: 0.0 },
+          uAlphaFromGreen: { value: 0.0 },
           uAlphaMap: { value: white as THREE.Texture },
           uAlphaTest: { value: 0.0 },
         },
@@ -1391,12 +1392,14 @@ export function attachDirectorLens(
           uniform sampler2D uMetalnessMap;
           uniform mat3 uMetalnessUvTransform;
           uniform float uHasAlphaMap;
+          uniform float uAlphaFromGreen;
           uniform sampler2D uAlphaMap;
           uniform float uAlphaTest;
           varying vec2 vUv;
           void main() {
             if (uAlphaTest > 0.0 && uHasAlphaMap > 0.5) {
-              float a = texture2D(uAlphaMap, vUv).a;
+              vec4 alphaSample = texture2D(uAlphaMap, vUv);
+              float a = uAlphaFromGreen > 0.5 ? alphaSample.g : alphaSample.a;
               if (a < uAlphaTest) discard;
             }
             float r = uRoughness;
@@ -1449,8 +1452,10 @@ export function attachDirectorLens(
       proxy.uniforms.uMetalnessMap.value = white;
     }
 
+    const usesAlphaMap = Boolean(std.alphaMap);
     const alphaTex = std.alphaMap ?? (src.alphaTest > 0 ? std.map ?? null : null);
     proxy.uniforms.uAlphaTest.value = typeof src.alphaTest === 'number' ? src.alphaTest : 0.0;
+    proxy.uniforms.uAlphaFromGreen.value = usesAlphaMap ? 1.0 : 0.0;
     if (alphaTex) {
       proxy.uniforms.uHasAlphaMap.value = 1.0;
       proxy.uniforms.uAlphaMap.value = alphaTex;

@@ -1148,14 +1148,45 @@ export function simplifyGeometryVertexCluster(
     }
   }
 
-  const indices: number[] = [];
-  for (let i = 0; i + 2 < posAttr.count; i += 3) {
-    const a = vertToCell[i];
-    const b = vertToCell[i + 1];
-    const c = vertToCell[i + 2];
-    if (a !== b && b !== c && a !== c) {
-      indices.push(a, b, c);
+  const srcGroups =
+    source.groups.length > 0
+      ? source.groups
+      : [{ start: 0, count: posAttr.count, materialIndex: 0 }];
+  const hasMultipleGroups = source.groups.length > 0;
+
+  // Map each triangle (by its starting non-indexed vertex) to its materialIndex
+  const groupBuckets = new Map<number, number[]>();
+  const groupOrder: number[] = [];
+  for (const grp of srcGroups) {
+    const matIdx = grp.materialIndex ?? 0;
+    let list = groupBuckets.get(matIdx);
+    if (!list) {
+      list = [];
+      groupBuckets.set(matIdx, list);
+      groupOrder.push(matIdx);
     }
+    const start = Math.max(0, grp.start);
+    const end = Math.min(posAttr.count, grp.count === Infinity ? posAttr.count : start + grp.count);
+    for (let i = start; i + 2 < end; i += 3) {
+      const a = vertToCell[i];
+      const b = vertToCell[i + 1];
+      const c = vertToCell[i + 2];
+      if (a !== b && b !== c && a !== c) {
+        list.push(a, b, c);
+      }
+    }
+  }
+
+  const indices: number[] = [];
+  const outGroups: Array<{ start: number; count: number; materialIndex: number }> = [];
+  for (const matIdx of groupOrder) {
+    const list = groupBuckets.get(matIdx)!;
+    if (list.length === 0) continue;
+    const start = indices.length;
+    for (let k = 0; k < list.length; k++) {
+      indices.push(list[k]);
+    }
+    outGroups.push({ start, count: list.length, materialIndex: matIdx });
   }
 
   geo.dispose();
@@ -1164,6 +1195,11 @@ export function simplifyGeometryVertexCluster(
   simplified.setAttribute('normal', new THREE.BufferAttribute(outNorm, 3));
   if (outUv) simplified.setAttribute('uv', new THREE.BufferAttribute(outUv, 2));
   simplified.setIndex(indices);
+  if (hasMultipleGroups) {
+    for (const g of outGroups) {
+      simplified.addGroup(g.start, g.count, g.materialIndex);
+    }
+  }
   if (!normAttr) simplified.computeVertexNormals();
   simplified.computeBoundingBox();
   simplified.computeBoundingSphere();
@@ -1298,8 +1334,11 @@ export function createInstancedChunkCuller(
   }
 
   const chunks: Array<{ mesh: THREE.InstancedMesh; sphere: THREE.Sphere }> = [];
-  if (!opts.geometry.boundingSphere) opts.geometry.computeBoundingSphere();
-  const baseRadius = opts.geometry.boundingSphere?.radius ?? 1;
+  if (!opts.geometry.boundingBox) opts.geometry.computeBoundingBox();
+  const geomBox = opts.geometry.boundingBox
+    ? opts.geometry.boundingBox.clone()
+    : new THREE.Box3(new THREE.Vector3(-0.5, -0.5, -0.5), new THREE.Vector3(0.5, 0.5, 0.5));
+  const instBox = new THREE.Box3();
 
   for (const [key, bucket] of buckets) {
     const inst = new THREE.InstancedMesh(opts.geometry, opts.material, bucket.matrices.length);
@@ -1311,15 +1350,14 @@ export function createInstancedChunkCuller(
     const box = new THREE.Box3();
     for (let i = 0; i < bucket.matrices.length; i++) {
       inst.setMatrixAt(i, bucket.matrices[i]);
-      posTmp.setFromMatrixPosition(bucket.matrices[i]);
-      box.expandByPoint(posTmp);
+      instBox.copy(geomBox).applyMatrix4(bucket.matrices[i]);
+      box.union(instBox);
       if (bucket.colors[i]) {
         inst.setColorAt(i, bucket.colors[i]);
       }
     }
     inst.instanceMatrix.needsUpdate = true;
     if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-    box.expandByScalar(baseRadius);
     const sphere = new THREE.Sphere();
     box.getBoundingSphere(sphere);
     inst.boundingSphere = sphere;
@@ -1329,16 +1367,17 @@ export function createInstancedChunkCuller(
 
   const frustum = new THREE.Frustum();
   const projScreenMatrix = new THREE.Matrix4();
+  const camWorldPos = new THREE.Vector3();
 
   const update = (camera: THREE.Camera): number => {
     camera.updateMatrixWorld();
     projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     frustum.setFromProjectionMatrix(projScreenMatrix);
-    const camPos = camera.position;
+    camera.getWorldPosition(camWorldPos);
 
     let visibleChunks = 0;
     for (const chunk of chunks) {
-      const dist = chunk.sphere.center.distanceTo(camPos) - chunk.sphere.radius;
+      const dist = chunk.sphere.center.distanceTo(camWorldPos) - chunk.sphere.radius;
       const visible = dist <= maxDist && frustum.intersectsSphere(chunk.sphere);
       chunk.mesh.visible = visible;
       if (visible) visibleChunks += 1;

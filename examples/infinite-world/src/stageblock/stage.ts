@@ -561,12 +561,15 @@ export class DepthOfFieldPass extends Pass {
     const prevRenderTarget = renderer.getRenderTarget();
     const prevClearAlpha = renderer.getClearAlpha();
     const prevAutoClear = renderer.autoClear;
+    const shadowMap = renderer.shadowMap;
+    const prevShadowAutoUpdate = shadowMap?.autoUpdate;
     renderer.getClearColor(this._savedClearColor);
 
     try {
       this.scene.background = null;
       this.scene.fog = null;
       this.scene.overrideMaterial = this._depthMaterial;
+      if (shadowMap) shadowMap.autoUpdate = false;
 
       renderer.setRenderTarget(depthTarget);
       renderer.autoClear = true;
@@ -574,6 +577,9 @@ export class DepthOfFieldPass extends Pass {
       renderer.clear(true, true, false);
       renderer.render(this.scene, this.camera);
     } finally {
+      if (shadowMap && prevShadowAutoUpdate !== undefined) {
+        shadowMap.autoUpdate = prevShadowAutoUpdate;
+      }
       this.scene.overrideMaterial = prevOverrideMaterial;
       this.scene.background = prevBackground;
       this.scene.fog = prevFog;
@@ -714,6 +720,12 @@ export class MotionBlurPass extends Pass {
   private readonly _prevViewProj = new THREE.Matrix4();
   private readonly _currViewProj = new THREE.Matrix4();
   private readonly _invViewProj = new THREE.Matrix4();
+  private readonly _prevCamPos = new THREE.Vector3();
+  private readonly _currCamPos = new THREE.Vector3();
+  private readonly _prevCamQuat = new THREE.Quaternion();
+  private readonly _currCamQuat = new THREE.Quaternion();
+  private _prevFov = 0;
+  private _prevAspect = 0;
   private readonly _savedClearColor = new THREE.Color();
 
   constructor(scene: THREE.Scene, camera: THREE.Camera, opts: MotionBlurPassOptions = {}) {
@@ -822,26 +834,39 @@ export class MotionBlurPass extends Pass {
     }
 
     perspCam.updateMatrixWorld();
+    perspCam.getWorldPosition(this._currCamPos);
+    perspCam.getWorldQuaternion(this._currCamQuat);
     this._currViewProj.multiplyMatrices(perspCam.projectionMatrix, perspCam.matrixWorldInverse);
 
-    if (!this._hasPrevViewProj || this.strength <= 0.0001) {
+    const saveCameraHistory = () => {
       this._prevViewProj.copy(this._currViewProj);
+      this._prevCamPos.copy(this._currCamPos);
+      this._prevCamQuat.copy(this._currCamQuat);
+      this._prevFov = perspCam.fov;
+      this._prevAspect = perspCam.aspect;
       this._hasPrevViewProj = true;
+    };
+
+    if (!this._hasPrevViewProj || this.strength <= 0.0001) {
+      saveCameraHistory();
       this.blitBypass(renderer, writeBuffer, readBuffer);
       return;
     }
 
-    let maxDelta = 0;
-    const ce = this._currViewProj.elements;
-    const pe = this._prevViewProj.elements;
-    for (let i = 0; i < 16; i++) {
-      const d = Math.abs(ce[i] - pe[i]);
-      if (d > maxDelta) maxDelta = d;
-    }
+    // Origin-invariant camera motion & hard-cut detection (works identically at x=0 and x=1000m)
+    const posDelta = this._currCamPos.distanceTo(this._prevCamPos);
+    const angleDelta = this._currCamQuat.angleTo(this._prevCamQuat);
+    const fovDelta = Math.abs(perspCam.fov - this._prevFov);
+    const aspectDelta = Math.abs(perspCam.aspect - this._prevAspect);
 
-    // Bypass cleanly on stationary cameras or hard camera cuts/teleports
-    if (maxDelta < 1e-5 || maxDelta > 6.0) {
-      this._prevViewProj.copy(this._currViewProj);
+    if (
+      (posDelta < 1e-4 && angleDelta < 1e-4 && fovDelta < 1e-3 && aspectDelta < 1e-4) ||
+      posDelta > 12.0 ||
+      angleDelta > 0.75 ||
+      fovDelta > 15.0 ||
+      aspectDelta > 0.25
+    ) {
+      saveCameraHistory();
       this.blitBypass(renderer, writeBuffer, readBuffer);
       return;
     }
@@ -882,12 +907,15 @@ export class MotionBlurPass extends Pass {
     const prevRenderTarget = renderer.getRenderTarget();
     const prevClearAlpha = renderer.getClearAlpha();
     const prevAutoClear = renderer.autoClear;
+    const shadowMap = renderer.shadowMap;
+    const prevShadowAutoUpdate = shadowMap?.autoUpdate;
     renderer.getClearColor(this._savedClearColor);
 
     try {
       this.scene.background = null;
       this.scene.fog = null;
       this.scene.overrideMaterial = this._depthMaterial;
+      if (shadowMap) shadowMap.autoUpdate = false;
 
       renderer.setRenderTarget(depthTarget);
       renderer.autoClear = true;
@@ -895,6 +923,9 @@ export class MotionBlurPass extends Pass {
       renderer.clear(true, true, false);
       renderer.render(this.scene, this.camera);
     } finally {
+      if (shadowMap && prevShadowAutoUpdate !== undefined) {
+        shadowMap.autoUpdate = prevShadowAutoUpdate;
+      }
       this.scene.overrideMaterial = prevOverrideMaterial;
       this.scene.background = prevBackground;
       this.scene.fog = prevFog;
@@ -916,7 +947,7 @@ export class MotionBlurPass extends Pass {
     u.uSamples.value = this.samples;
     u.uBypass.value = 0.0;
 
-    this._prevViewProj.copy(this._currViewProj);
+    saveCameraHistory();
 
     this._fsQuad.material = this.material;
     if (this.renderToScreen) {
@@ -1312,12 +1343,15 @@ export class VolumetricFogPass extends Pass {
     const prevRenderTarget = renderer.getRenderTarget();
     const prevClearAlpha = renderer.getClearAlpha();
     const prevAutoClear = renderer.autoClear;
+    const shadowMap = renderer.shadowMap;
+    const prevShadowAutoUpdate = shadowMap?.autoUpdate;
     renderer.getClearColor(this._savedClearColor);
 
     try {
       this.scene.background = null;
       this.scene.fog = null;
       this.scene.overrideMaterial = this._depthMaterial;
+      if (shadowMap) shadowMap.autoUpdate = false;
 
       renderer.setRenderTarget(depthTarget);
       renderer.autoClear = true;
@@ -1325,6 +1359,9 @@ export class VolumetricFogPass extends Pass {
       renderer.clear(true, true, false);
       renderer.render(this.scene, this.camera);
     } finally {
+      if (shadowMap && prevShadowAutoUpdate !== undefined) {
+        shadowMap.autoUpdate = prevShadowAutoUpdate;
+      }
       this.scene.overrideMaterial = prevOverrideMaterial;
       this.scene.background = prevBackground;
       this.scene.fog = prevFog;
@@ -2183,7 +2220,7 @@ export class CinemaGradePass extends ShaderPass {
     this.uniforms.uLutIntensity.value = 0.0;
 
     if (opts.lut && opts.lut.enabled !== false) {
-      this.uniforms.uLutIntensity.value = THREE.MathUtils.clamp(opts.lut.intensity ?? 0.5, 0, 1);
+      this.uniforms.uLutIntensity.value = THREE.MathUtils.clamp(opts.lut.intensity ?? 0.75, 0, 1);
       if (opts.lut.texture) {
         this.setLutTexture(opts.lut.texture, false);
       } else if (opts.lut.cubeText) {
@@ -2192,6 +2229,19 @@ export class CinemaGradePass extends ShaderPass {
         this.setLutTexture(parsed.texture3D, true);
       } else if (opts.lut.preset) {
         this.setLutTexture(createProceduralLutTexture(opts.lut.preset), true);
+      } else if (opts.lut.cubeUrl) {
+        const reqVer = ++this._lutLoadVersion;
+        void loadCubeLut(opts.lut.cubeUrl)
+          .then((tex) => {
+            if (this._disposed || reqVer !== this._lutLoadVersion) {
+              tex.dispose();
+              return;
+            }
+            this.setLutTexture(tex, true);
+          })
+          .catch(() => {
+            // ignore failed async LUT load
+          });
       }
     }
 
@@ -2199,6 +2249,9 @@ export class CinemaGradePass extends ShaderPass {
       this.setOpticalOptions(opts.optical);
     }
   }
+
+  private _lutLoadVersion = 0;
+  private _disposed = false;
 
   setOpticalOptions(optCfg: OpticalPassOptions): void {
     if (optCfg.grain !== undefined) {
@@ -2258,6 +2311,7 @@ export class CinemaGradePass extends ShaderPass {
   }
 
   setLutTexture(tex: THREE.Data3DTexture | null, owned: boolean): void {
+    this._lutLoadVersion++;
     if (this._lutTexture === tex) {
       if (tex) this._ownsLutTexture = owned;
       return;
@@ -2311,6 +2365,8 @@ export class CinemaGradePass extends ShaderPass {
   }
 
   override dispose(): void {
+    this._disposed = true;
+    this._lutLoadVersion++;
     if (this._lutTexture && this._ownsLutTexture) {
       this._lutTexture.dispose();
     }
@@ -2326,6 +2382,8 @@ export class LutPass extends ShaderPass {
   private _lutTexture: THREE.Data3DTexture | null = null;
   private _ownsLutTexture = false;
   private readonly _fallbackLut: THREE.Data3DTexture;
+  private _lutLoadVersion = 0;
+  private _disposed = false;
 
   constructor(opts: LutPassOptions = {}) {
     super(StageblockLutShader);
@@ -2346,6 +2404,19 @@ export class LutPass extends ShaderPass {
       this.setLutTexture(parsed.texture3D, true);
     } else if (opts.preset) {
       this.setLutTexture(createProceduralLutTexture(opts.preset), true);
+    } else if (opts.cubeUrl) {
+      const reqVer = ++this._lutLoadVersion;
+      void loadCubeLut(opts.cubeUrl)
+        .then((tex) => {
+          if (this._disposed || reqVer !== this._lutLoadVersion) {
+            tex.dispose();
+            return;
+          }
+          this.setLutTexture(tex, true);
+        })
+        .catch(() => {
+          // ignore failed async LUT load
+        });
     }
   }
 
@@ -2370,6 +2441,7 @@ export class LutPass extends ShaderPass {
   }
 
   setLutTexture(tex: THREE.Data3DTexture | null, owned: boolean): void {
+    this._lutLoadVersion++;
     if (this._lutTexture === tex) {
       if (tex) {
         this._ownsLutTexture = owned;
@@ -2391,6 +2463,8 @@ export class LutPass extends ShaderPass {
   }
 
   override dispose(): void {
+    this._disposed = true;
+    this._lutLoadVersion++;
     if (this._lutTexture && this._ownsLutTexture) {
       this._lutTexture.dispose();
     }
@@ -2452,7 +2526,7 @@ export function createStage(opts: StageOptions = {}): StageHandle {
   renderer.toneMappingExposure = opts.exposure ?? 1.0;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = shadowsEnabled;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.setPixelRatio(currentDpr);
   renderer.setSize(viewportWidth, viewportHeight, true);
   renderer.domElement.style.display = 'block';
@@ -2986,6 +3060,10 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     height?: number,
   ): void {
     applyCameraOverrideIfActive();
+    if (bloomPass) {
+      const activeBloom = bloomPass.enabled && bloomPass.strength > 0.0001;
+      gradePass.setBloom(activeBloom ? bloomPass.texture : null, activeBloom ? bloomPass.strength : 0);
+    }
     const prevRenderToScreen = composer.renderToScreen;
     const prevRenderTarget = renderer.getRenderTarget();
     const prevScissorTest = renderer.getScissorTest();
