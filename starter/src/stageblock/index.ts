@@ -54,9 +54,12 @@ export {
   createReflectionProbe,
   createProbeController,
   createIrradianceGrid,
+  createIrradianceProbeGrid,
   createPlanarReflector,
   type IrradianceGridHandle,
   type IrradianceGridOptions,
+  type IrradianceProbeGridHandle,
+  type IrradianceProbeGridOptions,
   type IrradianceSample,
   type PlanarReflectorHandle,
   type PlanarReflectorOptions,
@@ -326,6 +329,8 @@ export {
   detectWebGpuCapability,
   createTslPbrMaterial,
   createTslPostProcessing,
+  createTslVolumetricHeightFogConfig,
+  createWebGpuComputeParticlePlan,
   adaptStageHandleToWebGpu,
   createWebGpuStage,
   createForwardStage,
@@ -333,6 +338,7 @@ export {
   type WebGpuBackendKind,
   type WebGpuAdapterInfo,
   type WebGpuCapabilityReport,
+  type WebGpuComputeParticleConfig,
   type NavigatorGpuLike,
   type NavigatorWithGpuLike,
   type DetectWebGpuOptions,
@@ -347,9 +353,11 @@ export {
   type TslPostProcessingGradingOptions,
   type TslPostProcessingHandle,
   type TslPostProcessingOptions,
+  type TslPuddleWetnessOptions,
   type TslRainStreaksOptions,
   type TslSunBleachOptions,
   type TslTriplanarOptions,
+  type TslVolumetricHeightFogOptions,
   type WebGpuRendererLike,
   type WebGpuPostProcessingLike,
   type WebGpuStageHandle,
@@ -391,6 +399,12 @@ export {
   chunkKey,
   createChunkStreamer,
   createExplorerController,
+  simplifyGeometryVertexCluster,
+  createAutoLod,
+  createInstancedChunkCuller,
+  type AutoLodHandle,
+  type AutoLodLevelSpec,
+  type AutoLodOptions,
   type ChunkBuildContext,
   type ChunkRecord,
   type ChunkStreamerHandle,
@@ -402,6 +416,8 @@ export {
   type ExplorerMode,
   type ExplorerStageLike,
   type ExplorerState,
+  type InstancedChunkCullerHandle,
+  type InstancedChunkCullerOptions,
 } from './world';
 
 export {
@@ -437,3 +453,82 @@ export {
   defineStageblockViewer,
   type StageblockViewerRendererMode,
 } from './viewer';
+
+export {
+  applyWorldBoxUVs,
+  createBeveledBox,
+  createWallWithOpenings,
+  createArchway,
+  createStaircase,
+  createColumn,
+  createRoof,
+  createPipeOrCable,
+  csgBoolean as architectureCsgBoolean,
+  csgBooleanMesh as architectureCsgBooleanMesh,
+  type ArchitecturePartHandle,
+  type ArchwayOptions,
+  type BeveledBoxOptions,
+  type ColumnOptions,
+  type CsgBooleanOptions,
+  type CsgOperation as ArchitectureCsgOperation,
+  type PipeOrCableOptions,
+  type RoofOptions,
+  type StaircaseOptions,
+  type WallOpeningSpec,
+  type WallWithOpeningsOptions,
+} from './architecture';
+
+export {
+  createDecalTexture,
+  projectDecal,
+  createDecalManager,
+  type DecalManagerHandle,
+  type DecalManagerOptions,
+  type DecalPatternKind,
+  type DecalTextureOptions,
+  type ProjectDecalOptions,
+  type ProjectedDecalHandle,
+} from './decals';
+
+export {
+  createWalkController,
+  type ControllerSurfaceIndexLike,
+  type WalkControllerHandle,
+  type WalkControllerMode,
+  type WalkControllerOptions,
+  type WalkControllerState,
+} from './controller';
+
+export {
+  createInteractionSystem,
+  type InteractionActionSpec,
+  type InteractionEvent,
+  type InteractionSystemHandle,
+  type InteractionSystemOptions,
+  type InteractionTriggerKind,
+  type InteractionTriggerSpec,
+} from './interact';
+
+export {
+  attachDirectorStudio,
+  type DirectorStudioHandle,
+  type DirectorStudioOptions,
+  type StudioCameraBookmark,
+  type StudioEntityDelta,
+  type StudioGizmoMode,
+  type StudioPatchSnapshot,
+} from './studio';
+
+export {
+  autoGroundFloatingEntities,
+  resolveSiblingOverlaps,
+  optimizeStaticInstances,
+  calibrateExposureFromHistogram,
+  autoFixScene,
+  type AutoFixReport,
+  type AutoFixSceneOptions,
+  type ExposureHistogramLike,
+  type GroundedFixEntry,
+  type InstancingOptimizationSummary,
+  type OverlapFixEntry,
+} from './autofix';

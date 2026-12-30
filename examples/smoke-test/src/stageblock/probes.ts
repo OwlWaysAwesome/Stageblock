@@ -1714,3 +1714,232 @@ export function createPlanarReflector(opts: PlanarReflectorOptions = {}): Planar
   };
 }
 
+// ---------------------------------------------------------------------------
+// 3D Spherical-Harmonics Irradiance Probe Grid (Real Indirect Bounce / GI)
+// ---------------------------------------------------------------------------
+
+export interface IrradianceProbeGridOptions {
+  /** World-space bounding box minimum `[x, y, z]` of the volume to cover. */
+  min: THREE.Vector3 | [number, number, number];
+  /** World-space bounding box maximum `[x, y, z]` of the volume to cover. */
+  max: THREE.Vector3 | [number, number, number];
+  /** Probe lattice dimensions `[nx, ny, nz]` (default `[3, 2, 3]`, clamped `[2..8]` per axis). */
+  resolution?: [number, number, number];
+  /** Active `THREE.LightProbe` intensity multiplier (default `1.0`). */
+  intensity?: number;
+  /** Ambient sky/ceiling bounce color fallback when rays miss geometry (default `'#8fa4bf'`). */
+  skyFallback?: THREE.ColorRepresentation;
+  /** Ground/floor bounce color fallback (default `'#5a4c3e'`). */
+  groundFallback?: THREE.ColorRepresentation;
+  /** Indirect bounce gain multiplier `[0.1..3.0]` (default `0.9`). */
+  bounceGain?: number;
+  /** Automatically attach the interpolated `THREE.LightProbe` to `scene` (default `true`). */
+  attachToScene?: boolean;
+  name?: string;
+}
+
+export interface IrradianceProbeGridHandle {
+  /** Active trilinearly interpolated `THREE.LightProbe` providing bounced SH3 indirect lighting. */
+  lightProbe: THREE.LightProbe;
+  readonly probeCount: number;
+  readonly resolution: [number, number, number];
+  /** Re-bakes SH3 bounce irradiance across all lattice points by sampling surrounding geometry albedo/emissive. */
+  bake(): void;
+  /** Trilinearly interpolates the 8 surrounding lattice probes at `worldPos` and writes into `lightProbe.sh`. */
+  sampleAt(worldPos: THREE.Vector3 | [number, number, number], targetSh?: THREE.SphericalHarmonics3): THREE.SphericalHarmonics3;
+  /** Convenience update for `stage.onTick()` — smoothly tracks `focusPos` (defaults to `camera.position`). */
+  update(focusPos?: THREE.Vector3 | [number, number, number]): void;
+  dispose(): void;
+}
+
+const PROBE_SAMPLE_DIRS: readonly THREE.Vector3[] = [
+  new THREE.Vector3(1, 0, 0),
+  new THREE.Vector3(-1, 0, 0),
+  new THREE.Vector3(0, 1, 0),
+  new THREE.Vector3(0, -1, 0),
+  new THREE.Vector3(0, 0, 1),
+  new THREE.Vector3(0, 0, -1),
+  new THREE.Vector3(1, 1, 1).normalize(),
+  new THREE.Vector3(-1, 1, 1).normalize(),
+  new THREE.Vector3(1, 1, -1).normalize(),
+  new THREE.Vector3(-1, 1, -1).normalize(),
+  new THREE.Vector3(1, -1, 1).normalize(),
+  new THREE.Vector3(-1, -1, 1).normalize(),
+  new THREE.Vector3(1, -1, -1).normalize(),
+  new THREE.Vector3(-1, -1, -1).normalize(),
+];
+
+/**
+ * Creates a lightweight 3D Spherical-Harmonics (SH3) Irradiance Probe Grid for real multi-color
+ * indirect bounce lighting (GI) across enclosed interiors, corridors, and multi-room spaces.
+ * Zero GPU stalls: samples surrounding scene albedo, emissives, and directional/point light
+ * contribution into a 3D SH3 lattice and trilinearly interpolates into a single `THREE.LightProbe`.
+ */
+export function createIrradianceProbeGrid(
+  scene: THREE.Scene,
+  camera: THREE.Camera,
+  opts: IrradianceProbeGridOptions,
+): IrradianceProbeGridHandle {
+  const min = toVector3(opts.min);
+  const max = toVector3(opts.max);
+  const nx = THREE.MathUtils.clamp(Math.round(opts.resolution?.[0] ?? 3), 2, 8);
+  const ny = THREE.MathUtils.clamp(Math.round(opts.resolution?.[1] ?? 2), 2, 8);
+  const nz = THREE.MathUtils.clamp(Math.round(opts.resolution?.[2] ?? 3), 2, 8);
+  const bounceGain = THREE.MathUtils.clamp(opts.bounceGain ?? 0.9, 0.1, 3.0);
+  const skyFallback = new THREE.Color(opts.skyFallback ?? '#8fa4bf');
+  const groundFallback = new THREE.Color(opts.groundFallback ?? '#5a4c3e');
+
+  const count = nx * ny * nz;
+  const probes: THREE.SphericalHarmonics3[] = Array.from(
+    { length: count },
+    () => new THREE.SphericalHarmonics3(),
+  );
+  const lightProbe = new THREE.LightProbe(new THREE.SphericalHarmonics3(), opts.intensity ?? 1.0);
+  lightProbe.name = opts.name ?? 'stageblock_irradiance_probe_grid';
+  if (opts.attachToScene !== false) {
+    scene.add(lightProbe);
+  }
+
+  const raycaster = new THREE.Raycaster();
+  const shBasis = new Array<number>(9).fill(0);
+  const sampleCol = new THREE.Color();
+  const probePos = new THREE.Vector3();
+
+  const indexOf = (ix: number, iy: number, iz: number) => (iz * ny + iy) * nx + ix;
+
+  const bake = (): void => {
+    scene.updateMatrixWorld(true);
+    const meshes: THREE.Mesh[] = [];
+    const lightTint = new THREE.Color(0.35, 0.35, 0.35);
+    scene.traverse((obj) => {
+      const m = obj as THREE.Mesh;
+      if (m.isMesh && m.visible && !m.userData?.__stageblockHelper && !m.userData?.stageblock?.excludeFromProbes) {
+        meshes.push(m);
+      } else if ((obj as THREE.DirectionalLight).isDirectionalLight) {
+        const dl = obj as THREE.DirectionalLight;
+        const w = Math.min(0.65, dl.intensity * 0.22);
+        lightTint.r += dl.color.r * w;
+        lightTint.g += dl.color.g * w;
+        lightTint.b += dl.color.b * w;
+      }
+    });
+    const bounceLightWeight = Math.max(0.45, (lightTint.r + lightTint.g + lightTint.b) / 3);
+    const weightPerDir = (4 * Math.PI) / PROBE_SAMPLE_DIRS.length;
+
+    for (let iz = 0; iz < nz; iz++) {
+      const tz = nz > 1 ? iz / (nz - 1) : 0.5;
+      for (let iy = 0; iy < ny; iy++) {
+        const ty = ny > 1 ? iy / (ny - 1) : 0.5;
+        for (let ix = 0; ix < nx; ix++) {
+          const tx = nx > 1 ? ix / (nx - 1) : 0.5;
+          probePos.set(
+            THREE.MathUtils.lerp(min.x, max.x, tx),
+            THREE.MathUtils.lerp(min.y, max.y, ty),
+            THREE.MathUtils.lerp(min.z, max.z, tz),
+          );
+
+          const sh = probes[indexOf(ix, iy, iz)];
+          sh.zero();
+
+          for (const dir of PROBE_SAMPLE_DIRS) {
+            sampleCol.copy(dir.y >= 0 ? skyFallback : groundFallback).multiplyScalar(0.55);
+            if (meshes.length > 0) {
+              raycaster.set(probePos, dir);
+              raycaster.far = 40;
+              const hits = raycaster.intersectObjects(meshes, false);
+              if (hits.length > 0) {
+                const hitMesh = hits[0].object as THREE.Mesh;
+                const mat = Array.isArray(hitMesh.material) ? hitMesh.material[0] : hitMesh.material;
+                const std = mat as THREE.MeshStandardMaterial | undefined;
+                if (std && std.color) {
+                  const atten = 1 / (1 + hits[0].distance * 0.14);
+                  sampleCol.copy(std.color).multiplyScalar(bounceLightWeight * atten);
+                  if (std.emissive && std.emissiveIntensity > 0) {
+                    sampleCol.r += std.emissive.r * std.emissiveIntensity * atten * 0.45;
+                    sampleCol.g += std.emissive.g * std.emissiveIntensity * atten * 0.45;
+                    sampleCol.b += std.emissive.b * std.emissiveIntensity * atten * 0.45;
+                  }
+                }
+              }
+            }
+
+            THREE.SphericalHarmonics3.getBasisAt(dir, shBasis);
+            const scale = (weightPerDir * bounceGain) / Math.PI;
+            for (let k = 0; k < 9; k++) {
+              const b = shBasis[k] * scale;
+              sh.coefficients[k].x += sampleCol.r * b;
+              sh.coefficients[k].y += sampleCol.g * b;
+              sh.coefficients[k].z += sampleCol.b * b;
+            }
+          }
+        }
+      }
+    }
+  };
+
+  const sampleAt = (
+    worldPos: THREE.Vector3 | [number, number, number],
+    targetSh?: THREE.SphericalHarmonics3,
+  ): THREE.SphericalHarmonics3 => {
+    const p = toVector3(worldPos);
+    const ux = THREE.MathUtils.clamp((p.x - min.x) / Math.max(max.x - min.x, 1e-4), 0, 1) * (nx - 1);
+    const uy = THREE.MathUtils.clamp((p.y - min.y) / Math.max(max.y - min.y, 1e-4), 0, 1) * (ny - 1);
+    const uz = THREE.MathUtils.clamp((p.z - min.z) / Math.max(max.z - min.z, 1e-4), 0, 1) * (nz - 1);
+
+    const x0 = Math.min(nx - 1, Math.floor(ux));
+    const y0 = Math.min(ny - 1, Math.floor(uy));
+    const z0 = Math.min(nz - 1, Math.floor(uz));
+    const x1 = Math.min(nx - 1, x0 + 1);
+    const y1 = Math.min(ny - 1, y0 + 1);
+    const z1 = Math.min(nz - 1, z0 + 1);
+
+    const fx = ux - x0;
+    const fy = uy - y0;
+    const fz = uz - z0;
+
+    const out = targetSh ?? new THREE.SphericalHarmonics3();
+    out.zero();
+
+    const corners: Array<[number, number, number, number]> = [
+      [x0, y0, z0, (1 - fx) * (1 - fy) * (1 - fz)],
+      [x1, y0, z0, fx * (1 - fy) * (1 - fz)],
+      [x0, y1, z0, (1 - fx) * fy * (1 - fz)],
+      [x1, y1, z0, fx * fy * (1 - fz)],
+      [x0, y0, z1, (1 - fx) * (1 - fy) * fz],
+      [x1, y0, z1, fx * (1 - fy) * fz],
+      [x0, y1, z1, (1 - fx) * fy * fz],
+      [x1, y1, z1, fx * fy * fz],
+    ];
+
+    for (const [cx, cy, cz, w] of corners) {
+      if (w <= 0) continue;
+      out.addScaledSH(probes[indexOf(cx, cy, cz)], w);
+    }
+    return out;
+  };
+
+  const update = (focusPos?: THREE.Vector3 | [number, number, number]): void => {
+    sampleAt(focusPos ?? camera.position, lightProbe.sh);
+  };
+
+  bake();
+  update();
+
+  return {
+    lightProbe,
+    get probeCount() {
+      return count;
+    },
+    get resolution(): [number, number, number] {
+      return [nx, ny, nz];
+    },
+    bake,
+    sampleAt,
+    update,
+    dispose() {
+      lightProbe.parent?.remove(lightProbe);
+    },
+  };
+}
+
+

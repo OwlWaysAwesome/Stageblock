@@ -27,6 +27,8 @@ const BOOLEAN_FLAGS = new Set([
   'no-mipmaps',
   'normal',
   'linear',
+  'write',
+  'no-write',
   'help',
   'h',
   'version',

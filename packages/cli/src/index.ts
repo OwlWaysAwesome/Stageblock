@@ -18,15 +18,18 @@ import { runFetchGeoCommand } from './fetchGeo.js';
 import { generateModel } from './generateModel.js';
 import { generatePbr } from './generatePbr.js';
 import { ingestAsset } from './ingest.js';
+import { runFixScene } from './fixScene.js';
 import { ingestSplat } from './ingestSplat.js';
 import { inspectScene, parseInspectViews } from './inspect.js';
 import { compressKtx2 } from './ktx2.js';
 import { runMcpServer } from './mcp.js';
 import { packCard } from './packCard.js';
 import { packPbr } from './packPbr.js';
+import { runPlanWorld } from './planWorld.js';
+import { startPreviewServer } from './preview.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
 import { addBlocks, createProject, initProject } from './scaffold.js';
-import { syncBlocks } from './sync.js';
+import { installExternalBlocks, syncBlocks } from './sync.js';
 import {
   ASSET_TYPES,
   IMAGE_PROVIDERS,
@@ -237,10 +240,10 @@ function parseImageProvider(raw?: string): ImageProviderName | undefined {
 function parseExportFormat(raw?: string): ExportSceneFormat {
   if (!raw) return 'bundle';
   const norm = raw.toLowerCase();
-  if (norm === 'bundle' || norm === 'glb') {
+  if (norm === 'bundle' || norm === 'glb' || norm === 'html' || norm === 'react') {
     return norm;
   }
-  throw new Error(`Invalid --format "${raw}". Expected one of: bundle, glb`);
+  throw new Error(`Invalid --format "${raw}". Expected one of: bundle, glb, html, react`);
 }
 
 function formatSourceLabel(source?: FetchSource): string {
@@ -820,6 +823,21 @@ async function main(): Promise<void> {
       const dir = getStringFlag(flags, 'dir');
       const all = getBoolFlag(flags, 'all');
       const registryDir = getStringFlag(flags, 'registry');
+      const from = getStringFlag(flags, 'from');
+      const force = getBoolFlag(flags, 'force');
+
+      if (from) {
+        const result = await installExternalBlocks({ blocks, dir, from, force });
+        if (json) {
+          console.log(JSON.stringify(result, null, 2));
+          return;
+        }
+        console.log(`Installed ${result.installed.length} community block(s) from ${result.source} into ${result.blocksDir}:`);
+        for (const item of result.installed) {
+          console.log(`  - ${item.name} -> ${item.destPath}`);
+        }
+        return;
+      }
 
       const result = await addBlocks({ blocks, dir, all, registryDir });
       if (json) {
@@ -1340,6 +1358,105 @@ async function main(): Promise<void> {
       for (const w of result.warnings ?? []) {
         console.log(`  Warning:   ${w}`);
       }
+      return;
+    }
+
+    if (command === 'fix') {
+      const url = getStringFlag(flags, 'url');
+      const specPath = getStringFlag(flags, 'spec') ?? (!url ? positionals[1] : undefined);
+      const dir = getStringFlag(flags, 'dir');
+      const write = getBoolFlag(flags, 'write');
+      const patchOut = getStringFlag(flags, 'out') ?? getStringFlag(flags, 'patch-out');
+      const floatTolerance = getNumberFlag(flags, 'float-tolerance');
+      const overlapTolerance = getNumberFlag(flags, 'overlap-tolerance');
+      const chromePath = getStringFlag(flags, 'chrome');
+
+      const result = await runFixScene({
+        url,
+        specPath,
+        dir,
+        write,
+        patchOut,
+        floatTolerance,
+        overlapTolerance,
+        chromePath,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      console.log(`Stageblock Fix (${result.mode}) — ${result.status} [${result.target}]`);
+      console.log(`  Actions applied: ${result.actions.length}`);
+      for (const a of result.actions) {
+        console.log(`  - [${a.kind}] ${a.target}: ${a.detail}`);
+      }
+      if (result.wroteSpec) console.log(`  Wrote spec:  ${result.wroteSpec}`);
+      if (result.wrotePatch) console.log(`  Wrote patch: ${result.wrotePatch}`);
+      return;
+    }
+
+    if (command === 'plan') {
+      const world = getStringFlag(flags, 'world') ?? positionals.slice(1).join(' ').trim();
+      if (!world) {
+        throw new Error('Usage: stageblock plan --world "<world description>" [--dir <dir>] [--out <path>] [--json]');
+      }
+      const dir = getStringFlag(flags, 'dir');
+      const outPath = getStringFlag(flags, 'out');
+      const noWrite = getBoolFlag(flags, 'no-write');
+      const write = noWrite ? false : undefined;
+
+      const result = await runPlanWorld({ world, dir, outPath, write });
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      const bp = result.blueprint;
+      console.log(`World DNA Blueprint: "${bp.subject}"`);
+      console.log(`  Environment: ${bp.worldDna.environment} | Mood: ${bp.worldDna.lightingMood} | Wetness: ${bp.worldDna.wetness}`);
+      console.log(`  Blocks:      ${bp.recommendedBlocks.join(', ')}`);
+      console.log(`  Enable:      ${bp.visualPipeline.enable.join(', ')}`);
+      if (result.writtenPath) {
+        console.log(`  Written:     ${result.writtenPath}`);
+      }
+      return;
+    }
+
+    if (command === 'preview') {
+      const target = positionals[1] ?? getStringFlag(flags, 'dir') ?? process.cwd();
+      const port = getNumberFlag(flags, 'port');
+      const host = getStringFlag(flags, 'host');
+      const handle = await startPreviewServer({ target, port, host });
+
+      if (json) {
+        console.log(
+          JSON.stringify(
+            {
+              status: 'OK',
+              url: handle.url,
+              port: handle.port,
+              target: handle.target,
+              kind: handle.kind,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.log(`Stageblock Preview (${handle.kind}) serving ${handle.target}`);
+        console.log(`  URL: ${handle.url}`);
+        console.log('  Press Ctrl+C to stop.');
+      }
+
+      await new Promise<void>((resolve) => {
+        const stop = () => {
+          void handle.close().finally(resolve);
+        };
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+      });
       return;
     }
 

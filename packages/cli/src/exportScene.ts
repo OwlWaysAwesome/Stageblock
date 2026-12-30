@@ -713,10 +713,245 @@ async function exportGlbFormat(
   };
 }
 
+async function exportHtmlFormat(
+  options: ExportSceneOptions,
+  projectDir: string,
+): Promise<ExportSceneResult> {
+  const outPath = path.resolve(options.outPath ?? path.join(projectDir, 'dist', 'stageblock-standalone.html'));
+  const distDir = path.resolve(projectDir, options.distDir ?? 'dist');
+  const indexHtmlPath = path.join(distDir, 'index.html');
+  const specCandidate = options.sceneSpecPath
+    ? path.resolve(options.sceneSpecPath)
+    : path.join(projectDir, 'scene.stageblock.json');
+
+  let html: string;
+  const warnings: string[] = [];
+
+  if (await pathExists(indexHtmlPath)) {
+    // Inline built CSS and JS assets from dist/ into a single self-contained HTML bundle
+    let raw = await fs.readFile(indexHtmlPath, 'utf8');
+    // Inline <link rel="stylesheet" href="...">
+    const linkRe = /<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi;
+    const linkMatches = [...raw.matchAll(linkRe)];
+    for (const m of linkMatches) {
+      const href = m[1].replace(/^\.\//, '').replace(/^\//, '');
+      const assetPath = path.join(distDir, href);
+      if (await pathExists(assetPath)) {
+        const css = await fs.readFile(assetPath, 'utf8');
+        raw = raw.replace(m[0], `<style>\n${css}\n</style>`);
+      }
+    }
+    // Inline <script type="module" ... src="..."></script>
+    const scriptRe = /<script\b[^>]*src=["']([^"']+)["'][^>]*><\/script>/gi;
+    const scriptMatches = [...raw.matchAll(scriptRe)];
+    for (const m of scriptMatches) {
+      const src = m[1].replace(/^\.\//, '').replace(/^\//, '');
+      const assetPath = path.join(distDir, src);
+      if (await pathExists(assetPath)) {
+        const js = (await fs.readFile(assetPath, 'utf8')).replace(/<\/script>/gi, '<\\/script>');
+        raw = raw.replace(m[0], `<script type="module">\n${js}\n</script>`);
+      }
+    }
+    html = raw;
+  } else if (await pathExists(specCandidate)) {
+    // Standalone zero-build HTML viewer embedding declarative scene.stageblock.json
+    const specJson = await fs.readFile(specCandidate, 'utf8');
+    const safeJson = specJson.replace(/<\/script>/gi, '<\\/script>');
+    html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Stageblock Standalone Scene</title>
+  <style>html,body,#app{margin:0;width:100%;height:100%;overflow:hidden;background:#0d1117;font-family:system-ui,sans-serif;}</style>
+  <script type="importmap">
+  {"imports":{"three":"https://unpkg.com/three@0.174.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.174.0/examples/jsm/"}}
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+  <script id="stageblock-scene-spec" type="application/json">${safeJson}</script>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    const spec = JSON.parse(document.getElementById('stageblock-scene-spec').textContent || '{}');
+    const app = document.getElementById('app');
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = spec.stage?.exposure ?? 1.05;
+    app.appendChild(renderer.domElement);
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#141a24');
+    const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 500);
+    camera.position.set(8, 5, 10);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    scene.add(new THREE.HemisphereLight(0xbcd6ff, 0x2d2a26, 0.9));
+    const sun = new THREE.DirectionalLight(0xfff1dc, 2.2);
+    sun.position.set(10, 16, 12);
+    scene.add(sun);
+    const matMap = new Map();
+    for (const [k, m] of Object.entries(spec.materials || {})) {
+      matMap.set(k, new THREE.MeshStandardMaterial({ color: m.color ?? '#c8c4bc', roughness: m.roughness ?? 0.72, metalness: m.metalness ?? 0.08 }));
+    }
+    for (const e of (spec.entities || [])) {
+      let geo;
+      if (e.kind === 'sphere') geo = new THREE.SphereGeometry(e.radius ?? 0.6, 24, 18);
+      else if (e.kind === 'cylinder') geo = new THREE.CylinderGeometry(e.radiusTop ?? e.radius ?? 0.5, e.radiusBottom ?? e.radius ?? 0.5, e.height ?? 1.5, 24);
+      else if (e.kind === 'plane') { geo = new THREE.PlaneGeometry(e.size?.[0] ?? e.width ?? 20, e.size?.[2] ?? e.depth ?? 20); geo.rotateX(-Math.PI / 2); }
+      else geo = new THREE.BoxGeometry(e.size?.[0] ?? e.width ?? 1, e.size?.[1] ?? e.height ?? 1, e.size?.[2] ?? e.depth ?? 1);
+      const mat = typeof e.material === 'string' && matMap.has(e.material) ? matMap.get(e.material) : new THREE.MeshStandardMaterial({ color: e.material?.color ?? '#8b95a5', roughness: e.material?.roughness ?? 0.68 });
+      const mesh = new THREE.Mesh(geo, mat);
+      if (Array.isArray(e.position)) mesh.position.set(...e.position);
+      if (Array.isArray(e.rotation)) mesh.rotation.set(...e.rotation);
+      if (typeof e.scale === 'number') mesh.scale.setScalar(e.scale);
+      else if (Array.isArray(e.scale)) mesh.scale.set(...e.scale);
+      scene.add(mesh);
+    }
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+    (function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); })();
+  </script>
+</body>
+</html>
+`;
+  } else {
+    throw new Error(
+      `No built dist/index.html or scene.stageblock.json found in "${projectDir}" for standalone HTML export.`,
+    );
+  }
+
+  await fs.mkdir(path.dirname(outPath), { recursive: true });
+  await fs.writeFile(outPath, html, 'utf8');
+  const bytes = Buffer.byteLength(html, 'utf8');
+
+  return {
+    status: warnings.length > 0 ? 'WARN' : 'OK',
+    format: 'html',
+    projectDir,
+    outPath,
+    totalBytes: bytes,
+    fileCount: 1,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
+}
+
+async function exportReactFormat(
+  options: ExportSceneOptions,
+  projectDir: string,
+): Promise<ExportSceneResult> {
+  const outPath = path.resolve(options.outPath ?? path.join(projectDir, 'dist', 'StageblockScene.tsx'));
+  const componentSrc = `import React, { useEffect, useRef } from 'react';
+import {
+  buildSceneFromSpec,
+  applyScenePatch,
+  attachDirectorStudio,
+  type BuiltSceneHandle,
+  type ScenePatch,
+  type StageblockSceneSpec,
+  type StudioPatchSnapshot,
+} from './stageblock';
+
+export interface StageblockSceneProps {
+  /** Declarative Stageblock scene spec object. */
+  spec: StageblockSceneSpec;
+  /** Optional live ScenePatch applied reactively whenever it changes. */
+  patch?: ScenePatch | null;
+  /** Enable interactive in-browser Director Studio overlay (Ctrl+Shift+S). */
+  studio?: boolean;
+  className?: string;
+  style?: React.CSSProperties;
+  onReady?: (handle: BuiltSceneHandle) => void;
+  onStudioPatchChange?: (patch: StudioPatchSnapshot) => void;
+}
+
 /**
- * Exports a Stageblock project either as a verified static deployable `'bundle'`
- * (copying `dist/`, auditing via `runDoctor`, and emitting `export-manifest.json`)
- * or as a consolidated `'glb'` compiled from `scene.stageblock.json` / `public/assets/*.glb`.
+ * Drop-in React wrapper generated by Stageblock CLI (\`stageblock export --format react\`).
+ * Handles full WebGL/WebGPU lifecycle, live declarative patching, Director Studio co-editing,
+ * and strict GPU resource disposal on unmount.
+ */
+export const StageblockScene: React.FC<StageblockSceneProps> = ({
+  spec,
+  patch,
+  studio = false,
+  className,
+  style,
+  onReady,
+  onStudioPatchChange,
+}) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const handleRef = useRef<BuiltSceneHandle | null>(null);
+
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!el) return;
+    let cancelled = false;
+    let studioHandle: ReturnType<typeof attachDirectorStudio> | null = null;
+
+    void buildSceneFromSpec(spec, { container: el }).then((built) => {
+      if (cancelled) {
+        built.dispose();
+        return;
+      }
+      handleRef.current = built;
+      if (studio) {
+        studioHandle = attachDirectorStudio(built.stage, {
+          open: true,
+          onPatchChange: onStudioPatchChange,
+        });
+      }
+      built.stage.start();
+      onReady?.(built);
+    });
+
+    return () => {
+      cancelled = true;
+      studioHandle?.dispose();
+      handleRef.current?.dispose();
+      handleRef.current = null;
+    };
+  }, [spec, studio]);
+
+  useEffect(() => {
+    if (patch && handleRef.current) {
+      applyScenePatch(handleRef.current, patch);
+    }
+  }, [patch]);
+
+  return (
+    <div
+      ref={hostRef}
+      className={className}
+      style={{ width: '100%', height: '100%', position: 'relative', overflow: 'hidden', ...style }}
+    />
+  );
+};
+
+export default StageblockScene;
+`;
+
+  await fs.mkdir(path.dirname(outPath), { recursive: true });
+  await fs.writeFile(outPath, componentSrc, 'utf8');
+  const bytes = Buffer.byteLength(componentSrc, 'utf8');
+
+  return {
+    status: 'OK',
+    format: 'react',
+    projectDir,
+    outPath,
+    totalBytes: bytes,
+    fileCount: 1,
+  };
+}
+
+/**
+ * Exports a Stageblock project as a static deployable `'bundle'`, consolidated `'glb'`,
+ * single-file standalone `'html'`, or drop-in `'react'` TypeScript component.
  */
 export async function exportProject(options: ExportSceneOptions): Promise<ExportSceneResult> {
   const projectDir = path.resolve(options.projectDir);
@@ -726,5 +961,13 @@ export async function exportProject(options: ExportSceneOptions): Promise<Export
   if (options.format === 'glb') {
     return await exportGlbFormat(options, projectDir);
   }
-  throw new Error(`Unsupported export format "${String(options.format)}". Expected "bundle" or "glb".`);
+  if (options.format === 'html') {
+    return await exportHtmlFormat(options, projectDir);
+  }
+  if (options.format === 'react') {
+    return await exportReactFormat(options, projectDir);
+  }
+  throw new Error(
+    `Unsupported export format "${String(options.format)}". Expected "bundle", "glb", "html", or "react".`,
+  );
 }

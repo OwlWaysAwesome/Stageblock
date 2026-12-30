@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ensureBasisTranscoder } from './ktx2.js';
+import { runPlanWorld } from './planWorld.js';
 import { CLI_VERSION, LAYOUT_SEMVER_RANGE } from './version.js';
 import type {
   CreateProjectResult,
@@ -29,6 +30,7 @@ export const BLOCK_DEPENDENCIES: Record<string, readonly string[]> = {
   assets: ['weathering', 'foliage'],
   csm: ['stage'],
   probes: ['stage'],
+  studio: ['stage'],
   webgpu: ['stage'],
   audio: ['stage'],
   sequencer: ['stage'],
@@ -862,6 +864,12 @@ export async function createProject(options: CreateProjectOptions): Promise<Crea
     registryDir: options.registryDir,
   });
 
+  let blueprintPath: string | undefined;
+  if (world) {
+    const planRes = await runPlanWorld({ world, dir: projectDir, write: true });
+    blueprintPath = planRes.writtenPath;
+  }
+
   return {
     status: 'OK',
     projectDir,
@@ -869,6 +877,7 @@ export async function createProject(options: CreateProjectOptions): Promise<Crea
     profile,
     includeStarterMeshes,
     ...(world ? { world } : {}),
+    ...(blueprintPath ? { blueprintPath } : {}),
     blocksDir: addRes.blocksDir,
     configPath: initRes.configPath,
     viteConfigPath: initRes.viteConfigPath ?? path.join(projectDir, 'vite.config.ts'),

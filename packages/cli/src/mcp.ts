@@ -14,6 +14,7 @@ import {
   searchAssets,
 } from './fetchers/index.js';
 import { fetchGeo } from './fetchGeo.js';
+import { runFixScene } from './fixScene.js';
 import { generateModel } from './generateModel.js';
 import { generatePbr } from './generatePbr.js';
 import { ingestAsset } from './ingest.js';
@@ -27,6 +28,7 @@ import { compressKtx2 } from './ktx2.js';
 import { packCard } from './packCard.js';
 import { packPbr } from './packPbr.js';
 import { composePerceptualCompare } from './perceptualDiff.js';
+import { runPlanWorld } from './planWorld.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
 import {
   addBlocks,
@@ -769,6 +771,41 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         reuseSession: { type: 'boolean', default: true, description: 'Reuse persistent warm CDP session (default: true).' },
       },
       required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'auto_fix_scene',
+    description:
+      'Autonomously self-heal a Stageblock scene (live CDP URL or offline scene.stageblock.json): auto-ground floating entities, resolve sibling overlaps, calibrate clipped/dark exposure, and return the applied ScenePatch.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Live HTTP(S) URL of the running Stageblock scene.' },
+        specPath: { type: 'string', description: 'Offline path to declarative scene.stageblock.json.' },
+        dir: { type: 'string', description: 'Project directory to auto-discover scene.stageblock.json.' },
+        write: { type: 'boolean', default: false, description: 'Write offline spec fixes back to disk (default: false).' },
+        patchOut: { type: 'string', description: 'Optional path to write the generated ScenePatch JSON file.' },
+        floatTolerance: { type: 'number', description: 'Minimum floating gap in meters before snapping down (default: 0.02).' },
+        overlapTolerance: { type: 'number', description: 'Minimum overlap depth in meters before separating (default: 0.03).' },
+        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'plan_world',
+    description:
+      'Compile a vibe-agnostic World DNA .stageblock/blueprint.json from any natural-language world prompt (recommended blocks, selective 15-step visual pipeline enable/disable list, procedural PBR recipes, composition zones, and anti-hallucination guardrails).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        world: { type: 'string', description: 'Natural-language description of the 3D world to build.' },
+        dir: { type: 'string', description: 'Optional project directory to write .stageblock/blueprint.json into.' },
+        outPath: { type: 'string', description: 'Optional explicit output path for the blueprint JSON.' },
+        write: { type: 'boolean', description: 'Whether to write the blueprint to disk (defaults to true if dir or outPath is given).' },
+      },
+      required: ['world'],
       additionalProperties: false,
     },
   },
@@ -2202,6 +2239,34 @@ async function executeToolCall(
         return makeToolSuccess(structured);
       },
     );
+  }
+
+  if (name === 'auto_fix_scene') {
+    const result = await runFixScene({
+      url: getOptString(args, 'url'),
+      specPath: getOptString(args, 'specPath'),
+      dir: getOptString(args, 'dir') ?? cwd,
+      write: getOptBool(args, 'write'),
+      patchOut: getOptString(args, 'patchOut'),
+      floatTolerance: getOptNumber(args, 'floatTolerance'),
+      overlapTolerance: getOptNumber(args, 'overlapTolerance'),
+      chromePath: getOptString(args, 'chromePath'),
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  if (name === 'plan_world') {
+    const world = getReqString(args, 'world');
+    const dir = getOptString(args, 'dir');
+    const outPath = getOptString(args, 'outPath');
+    const write = getOptBool(args, 'write');
+    const result = await runPlanWorld({
+      world,
+      dir,
+      outPath,
+      write,
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
   }
 
   throw new Error(`Unknown tool "${name}".`);
