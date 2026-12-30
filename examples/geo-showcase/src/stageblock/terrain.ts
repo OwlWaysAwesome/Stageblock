@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { appendShaderHook } from './shaderHook';
 
 export type TerrainCarveProfile = 'smooth' | 'u-channel' | 'v-gorge' | 'road';
 
@@ -1141,20 +1142,7 @@ export function createTerrain(opts: TerrainOptions = {}): TerrainHandle {
     }
   }
 
-  const prevOnBeforeCompile = material.onBeforeCompile;
-  const hasCustomPrevKey =
-    material.customProgramCacheKey !== THREE.Material.prototype.customProgramCacheKey;
-  const prevCacheKey = hasCustomPrevKey ? material.customProgramCacheKey.bind(material) : null;
-
-  material.customProgramCacheKey = () => {
-    const base = prevCacheKey ? prevCacheKey() : '';
-    return base ? `${base}|${cacheKeySuffix}` : cacheKeySuffix;
-  };
-
-  material.onBeforeCompile = (shader, renderer) => {
-    if (prevOnBeforeCompile && prevOnBeforeCompile !== THREE.Material.prototype.onBeforeCompile) {
-      prevOnBeforeCompile.call(material, shader, renderer);
-    }
+  appendShaderHook(material, cacheKeySuffix, (shader) => {
 
     for (const [k, u] of Object.entries(terrainUniforms)) {
       shader.uniforms[k] = u;
@@ -1415,9 +1403,7 @@ varying vec2 vSbTerrainUv;`,
         aoLines.join('\n'),
       );
     }
-  };
-
-  material.needsUpdate = true;
+  });
 
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = opts.name ?? 'stageblock_terrain';

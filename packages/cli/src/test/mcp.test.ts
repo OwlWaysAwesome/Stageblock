@@ -10,8 +10,9 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Document } from '@gltf-transform/core';
 import sharp from 'sharp';
+import { getWarmSessionCount } from '../cdpPool.js';
 import { createConfiguredIO } from '../ingest.js';
-import { MCP_TOOLS, handleMcpRequest, runMcpServer } from '../mcp.js';
+import { MCP_RESOURCES, MCP_TOOLS, handleMcpRequest, runMcpServer } from '../mcp.js';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -19,6 +20,32 @@ const __dirname = path.dirname(__filename);
 const CLI_ENTRY = path.resolve(__dirname, '../index.js');
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+async function resolveTestFfmpegPath(tmpDir: string): Promise<string | undefined> {
+  try {
+    await execFileAsync('ffmpeg', ['-version']);
+    return undefined;
+  } catch {
+    const stubPath = path.join(tmpDir, 'mock-ffmpeg.mjs');
+    await fs.writeFile(
+      stubPath,
+      `#!${process.execPath}
+import fs from 'node:fs';
+const outPath = process.argv[process.argv.length - 1];
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const buf = Buffer.concat(chunks);
+if (buf.length < 8) {
+  process.stderr.write('No video frame bytes received on stdin\\n');
+  process.exit(2);
+}
+fs.writeFileSync(outPath, Buffer.concat([Buffer.from('MOCKMP4'), buf.subarray(0, 64)]));
+`,
+      { mode: 0o755 },
+    );
+    return stubPath;
+  }
+}
 
 interface RpcMessage {
   jsonrpc: string;
@@ -201,20 +228,21 @@ const STAGEBLOCK_TEST_PAGE_HTML = `<!doctype html>
       const ctx = canvas.getContext('2d');
       let currentPos = [4, 2.5, 6];
       let currentTarget = [0, 1, 0];
+      let currentExposure = 1.0;
       let activeLens = null;
 
       function draw(t = 0) {
         const w = canvas.width;
         const h = canvas.height;
         const grad = ctx.createLinearGradient(0, 0, 0, h);
-        grad.addColorStop(0, '#38bdf8');
-        grad.addColorStop(0.65, '#cbd5e1');
-        grad.addColorStop(1, '#475569');
+        grad.addColorStop(0, activeLens === 'depth' ? '#ffffff' : '#38bdf8');
+        grad.addColorStop(0.65, activeLens === 'depth' ? '#888888' : '#cbd5e1');
+        grad.addColorStop(1, activeLens === 'depth' ? '#111111' : '#475569');
         ctx.fillStyle = grad;
         ctx.fillRect(0, 0, w, h);
 
         const shift = Math.sin(t * 2 + currentPos[0]) * 24;
-        ctx.fillStyle = activeLens === 'sheet' ? '#f59e0b' : '#0f172a';
+        ctx.fillStyle = activeLens === 'sheet' ? '#f59e0b' : currentExposure > 1.1 ? '#334155' : '#0f172a';
         ctx.fillRect(w * 0.35 + shift, h * 0.25, w * 0.3, h * 0.45);
       }
       draw(0);
@@ -247,6 +275,72 @@ const STAGEBLOCK_TEST_PAGE_HTML = `<!doctype html>
             camera: { position: currentPos, target: currentTarget, fov: 40 },
           };
         },
+        getSceneGraph() {
+          return {
+            entities: [
+              {
+                name: 'HeroPavilion',
+                uuid: 'hero-1',
+                type: 'Group',
+                role: 'hero',
+                visible: true,
+                position: [0, 0, 0],
+                rotation: [0, 0, 0],
+                scale: [1, 1, 1],
+                bounds: { min: [-1, 0, -1], max: [1, 2, 1], center: [0, 1, 0], size: [2, 2, 2] },
+                meshCount: 1,
+                materials: ['WhiteMarble'],
+              },
+            ],
+            lights: [{ name: 'SunLight', type: 'DirectionalLight', color: '#fff0dd', intensity: 2.2, visible: true, position: [10, 15, 8] }],
+            camera: { position: currentPos, target: currentTarget, fov: 40, near: 0.1, far: 500 },
+            stats: { drawCalls: 4, triangles: 240, passes: 2, geometries: 1, textures: 0, programs: 1, rafFrameMs: 16, cpuRenderMs: 1.5, gpuRenderMs: null, pixelRatio: 1, avgFps: 60, p5Fps: 60 },
+            materials: [{ name: 'WhiteMarble', uuid: 'mat-1', type: 'MeshStandardMaterial', color: '#ffffff', roughness: 0.4, metalness: 0, emissive: '#000000', emissiveIntensity: 0, hasMap: false, hasNormalMap: false, hasRoughnessMap: false, hasShaderHooks: true }],
+          };
+        },
+        patch(delta) {
+          const applied = [];
+          if (delta && delta.stage && typeof delta.stage.exposure === 'number') {
+            currentExposure = delta.stage.exposure;
+            applied.push('stage.exposure');
+          }
+          if (delta && delta.camera && Array.isArray(delta.camera.position)) {
+            currentPos = delta.camera.position;
+            applied.push('camera');
+          }
+          draw(1.25);
+          return { applied, warnings: [] };
+        },
+        focusEntity(name) {
+          if (String(name).toLowerCase().includes('pavilion')) {
+            currentPos = [2.5, 1.8, 3.2];
+            currentTarget = [0, 1, 0];
+            draw(1.25);
+            return { position: currentPos, target: currentTarget };
+          }
+          return null;
+        },
+        findSafeCamera(desiredPos) {
+          return desiredPos;
+        },
+        validateBlueprint(bp) {
+          const expectedHeight = bp && bp.realWorldDimensionsMeters ? bp.realWorldDimensionsMeters.height : 2;
+          const pass = Math.abs(2 - expectedHeight) <= Math.max(0.4, expectedHeight * 0.2);
+          return {
+            pass,
+            subject: (bp && bp.subject) || 'Pavilion',
+            checks: [
+              {
+                id: 'dimension:height',
+                pass,
+                expected: expectedHeight + 'm (±20%)',
+                actual: '2m',
+                message: pass ? 'height within tolerance' : 'height out of tolerance',
+              },
+            ],
+            summary: pass ? '1/1 checks passed (PASS)' : '0/1 checks passed (FAIL)',
+          };
+        },
         audit() {
           return {
             pass: true,
@@ -265,14 +359,17 @@ const STAGEBLOCK_TEST_PAGE_HTML = `<!doctype html>
 </html>`;
 
 describe('stageblock mcp server', () => {
-  it('exposes all 8 typed tools in tools/list, handles protocol versions/notifications/errors, and drains on early stdin EOF', async () => {
+  it('exposes all 20 typed tools and 4 resources, advertises resources capability, handles notifications/errors, and drains on early stdin EOF', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-mcp-proto-'));
     const client = new StdioMcpClient();
     try {
       // 1) initialize across supported protocol versions + ping + notification silence
       const initRes = await client.request(1, 'initialize', { protocolVersion: '2025-06-18' });
       assert.equal(initRes.result?.protocolVersion, '2025-06-18');
-      assert.deepEqual(initRes.result?.capabilities, { tools: { listChanged: false } });
+      assert.deepEqual(initRes.result?.capabilities, {
+        tools: { listChanged: false },
+        resources: { subscribe: false, listChanged: false },
+      });
 
       // Notification without id MUST NOT emit any response
       client.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
@@ -280,13 +377,13 @@ describe('stageblock mcp server', () => {
       const pingRes = await client.request(2, 'ping');
       assert.deepEqual(pingRes.result, {});
 
-      // 2) tools/list exposes exact 9 tools with strict typed schemas
+      // 2) tools/list exposes exact 20 tools with strict typed schemas
       const listRes = await client.request(3, 'tools/list');
       const tools = listRes.result?.tools as Array<{
         name: string;
         inputSchema: { type: string; additionalProperties: boolean; required?: string[] };
       }>;
-      assert.equal(tools.length, 9);
+      assert.equal(tools.length, 20);
       assert.deepEqual(
         tools.map((t) => t.name),
         [
@@ -299,13 +396,44 @@ describe('stageblock mcp server', () => {
           'audit_scene',
           'compare_reference',
           'record_video',
+          'fetch_geo',
+          'ingest_model',
+          'ingest_splat',
+          'pack_card',
+          'compress_ktx2',
+          'doctor_project',
+          'add_blocks',
+          'query_scene',
+          'patch_scene',
+          'inspect_entity',
+          'validate_blueprint',
         ],
       );
+      const optionalOnlyTools = new Set(['doctor_project', 'add_blocks']);
       for (const tool of tools) {
         assert.equal(tool.inputSchema.type, 'object');
         assert.equal(tool.inputSchema.additionalProperties, false);
-        assert.ok(Array.isArray(tool.inputSchema.required) && tool.inputSchema.required.length > 0);
+        if (!optionalOnlyTools.has(tool.name)) {
+          assert.ok(
+            Array.isArray(tool.inputSchema.required) && tool.inputSchema.required.length > 0,
+            `Expected required fields on MCP tool "${tool.name}"`,
+          );
+        }
       }
+
+      // 2b) resources/list exposes exact 4 stageblock://* resources
+      const resList = await client.request(31, 'resources/list');
+      const resources = resList.result?.resources as Array<{ uri: string; mimeType: string }>;
+      assert.equal(resources.length, 4);
+      assert.deepEqual(
+        resources.map((r) => r.uri),
+        [
+          'stageblock://skill',
+          'stageblock://blocks',
+          'stageblock://blueprint',
+          'stageblock://manifests',
+        ],
+      );
 
       // 3) Unknown tool returns JSON-RPC -32602; domain error returns isError: true
       const unknownToolRes = await client.request(4, 'tools/call', {
@@ -364,11 +492,13 @@ describe('stageblock mcp server', () => {
         addedBlocks: string[];
       };
       assert.equal(createStruct.status, 'OK');
-      assert.equal(createStruct.addedBlocks.length, 19);
+      assert.equal(createStruct.addedBlocks.length, 25);
       await fs.access(path.join(projDir, 'stageblock.json'));
-      await fs.access(path.join(projDir, 'src', 'stageblock', 'tiles.ts'));
-      await fs.access(path.join(projDir, 'src', 'stageblock', 'webgpu.ts'));
+      for (const f of ['shaderHook.ts', 'scene.ts', 'audio.ts', 'sequencer.ts', 'world.ts', 'viewer.ts', 'tiles.ts', 'webgpu.ts']) {
+        await fs.access(path.join(projDir, 'src', 'stageblock', f));
+      }
     } finally {
+      await client.close().catch(() => {});
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
@@ -534,7 +664,7 @@ describe('stageblock mcp server', () => {
               refImagePath: refPath,
               outDir: path.join(tmpDir, 'cmp-diff'),
               panelWidth: 320,
-              panelHeight: 240,
+              panelHeight: 272,
             },
           },
         })}\n`,
@@ -551,7 +681,7 @@ describe('stageblock mcp server', () => {
               refImagePath: refPath,
               outDir: path.join(tmpDir, 'cmp-same'),
               panelWidth: 320,
-              panelHeight: 240,
+              panelHeight: 272,
             },
           },
         })}\n`,
@@ -568,7 +698,7 @@ describe('stageblock mcp server', () => {
               refImagePath: grayRefPath,
               outDir: path.join(tmpDir, 'cmp-gray'),
               panelWidth: 320,
-              panelHeight: 240,
+              panelHeight: 272,
             },
           },
         })}\n`,
@@ -636,7 +766,7 @@ describe('stageblock mcp server', () => {
       assert.equal(genStruct.manifest.source, 'meshy');
       assert.equal(genStruct.manifest.metrics.triangles, 12);
 
-      // 5) compare_reference (different)
+      // 5) compare_reference (different) -> 3-panel perceptual diff PNG (width === panelWidth * 3)
       const cmpDiff = messages.find((m) => m.id === 5)!;
       const cmpDiffStruct = cmpDiff.result?.structuredContent as {
         status: string;
@@ -644,22 +774,42 @@ describe('stageblock mcp server', () => {
         height: number;
         lumaDiffMean: number;
         rgbDiffMean: number;
+        perceptualDiff?: {
+          ssim: number;
+          edgeIoU: number;
+          paletteDeltaE: number;
+          contrastDelta: number;
+          overallScore: number;
+        };
       };
       assert.equal(cmpDiffStruct.status, 'OK');
-      assert.equal(cmpDiffStruct.width, 640);
-      assert.equal(cmpDiffStruct.height, 240);
+      assert.equal(cmpDiffStruct.width, 960);
+      assert.equal(cmpDiffStruct.height, 272);
       assert.ok(cmpDiffStruct.rgbDiffMean > 0.3 && cmpDiffStruct.rgbDiffMean <= 1);
       assert.ok(cmpDiffStruct.lumaDiffMean >= 0 && cmpDiffStruct.lumaDiffMean <= 1);
+      assert.ok(cmpDiffStruct.perceptualDiff, 'Expected perceptualDiff metrics from compare_reference');
+      assert.ok(cmpDiffStruct.perceptualDiff.paletteDeltaE > 10);
       assertValidPngImageBlock((cmpDiff.result?.content as unknown[])[1]);
 
       // 6) compare_reference (identical)
       const cmpSame = messages.find((m) => m.id === 6)!;
       const cmpSameStruct = cmpSame.result?.structuredContent as {
+        width: number;
         lumaDiffMean: number;
         rgbDiffMean: number;
+        perceptualDiff?: {
+          ssim: number;
+          paletteDeltaE: number;
+          overallScore: number;
+        };
       };
+      assert.equal(cmpSameStruct.width, 960);
       assert.equal(cmpSameStruct.lumaDiffMean, 0);
       assert.equal(cmpSameStruct.rgbDiffMean, 0);
+      assert.ok(cmpSameStruct.perceptualDiff);
+      assert.ok(cmpSameStruct.perceptualDiff.ssim >= 0.99);
+      assert.equal(cmpSameStruct.perceptualDiff.paletteDeltaE, 0);
+      assert.ok(cmpSameStruct.perceptualDiff.overallScore >= 95);
 
       // 7) regression: compare_reference with 1-channel grayscale PNG refImagePath
       const grayMeta = await sharp(grayRefPath).metadata();
@@ -668,10 +818,13 @@ describe('stageblock mcp server', () => {
       assert.equal(cmpGray.result?.isError, undefined);
       const cmpGrayStruct = cmpGray.result?.structuredContent as {
         status: string;
+        width: number;
         lumaDiffMean: number;
         rgbDiffMean: number;
+        perceptualDiff?: { ssim: number; overallScore: number };
       };
       assert.equal(cmpGrayStruct.status, 'OK');
+      assert.equal(cmpGrayStruct.width, 960);
       assert.ok(
         Number.isFinite(cmpGrayStruct.lumaDiffMean) &&
           cmpGrayStruct.lumaDiffMean >= 0 &&
@@ -682,9 +835,10 @@ describe('stageblock mcp server', () => {
           cmpGrayStruct.rgbDiffMean >= 0 &&
           cmpGrayStruct.rgbDiffMean <= 1,
       );
+      assert.ok(cmpGrayStruct.perceptualDiff && Number.isFinite(cmpGrayStruct.perceptualDiff.ssim));
       assertValidPngImageBlock((cmpGray.result?.content as unknown[])[1]);
 
-      // Verify handleMcpRequest honors unsupported protocol fallback
+      // Verify handleMcpRequest honors unsupported protocol fallback and v3.0 catalog sizes
       const fallbackInit = await handleMcpRequest({
         jsonrpc: '2.0',
         id: 99,
@@ -696,14 +850,217 @@ describe('stageblock mcp server', () => {
         (fallbackInit.result as { protocolVersion: string }).protocolVersion,
         '2025-03-26',
       );
-      assert.equal(MCP_TOOLS.length, 9);
+      assert.equal(MCP_TOOLS.length, 20);
+      assert.equal(MCP_RESOURCES.length, 4);
     } finally {
       await mockSrv.close();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 
-  it('invokes inspect_views, audit_scene (including doctor ERROR -> FAIL), compare_reference(url), and record_video E2E over stdio', async () => {
+  it('serves all 4 stageblock://* MCP resources via resources/read and executes CLI-parity tools (add_blocks, doctor_project, ingest_model, pack_card)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-mcp-res-'));
+    try {
+      // 1) resources/read for stageblock://skill and stageblock://blocks
+      const skillRes = await handleMcpRequest(
+        { jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: 'stageblock://skill' } },
+        { cwd: tmpDir },
+      );
+      assert.ok(skillRes && 'result' in skillRes);
+      const skillContents = (skillRes.result as { contents: Array<{ uri: string; mimeType: string; text: string }> }).contents;
+      assert.equal(skillContents.length, 1);
+      assert.equal(skillContents[0].uri, 'stageblock://skill');
+      assert.equal(skillContents[0].mimeType, 'text/markdown');
+      assert.ok(skillContents[0].text.includes('Stageblock'));
+
+      const blocksRes = await handleMcpRequest(
+        { jsonrpc: '2.0', id: 2, method: 'resources/read', params: { uri: 'stageblock://blocks' } },
+        { cwd: tmpDir },
+      );
+      assert.ok(blocksRes && 'result' in blocksRes);
+      const blocksCatalog = JSON.parse(
+        (blocksRes.result as { contents: Array<{ text: string }> }).contents[0].text,
+      ) as { cliVersion: string; count: number; blocks: Array<{ name: string; dependencies: string[] }> };
+      assert.equal(blocksCatalog.cliVersion, '3.0.0');
+      assert.equal(blocksCatalog.count, 25);
+      const viewerEntry = blocksCatalog.blocks.find((b) => b.name === 'viewer');
+      assert.deepEqual(viewerEntry?.dependencies, ['scene', 'webgpu']);
+
+      // 2) resources/read for blueprint & manifests when absent -> clean fallback JSON
+      const missingBpRes = await handleMcpRequest(
+        { jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: 'stageblock://blueprint' } },
+        { cwd: tmpDir },
+      );
+      assert.ok(missingBpRes && 'result' in missingBpRes);
+      assert.equal(
+        JSON.parse((missingBpRes.result as { contents: Array<{ text: string }> }).contents[0].text).exists,
+        false,
+      );
+
+      const missingManRes = await handleMcpRequest(
+        { jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'stageblock://manifests' } },
+        { cwd: tmpDir },
+      );
+      assert.ok(missingManRes && 'result' in missingManRes);
+      assert.equal(
+        JSON.parse((missingManRes.result as { contents: Array<{ text: string }> }).contents[0].text).count,
+        0,
+      );
+
+      // Populate blueprint + manifest in cwd and re-read
+      await fs.mkdir(path.join(tmpDir, '.stageblock'), { recursive: true });
+      await fs.writeFile(
+        path.join(tmpDir, '.stageblock', 'blueprint.json'),
+        JSON.stringify({ subject: 'McpPavilion', realWorldDimensionsMeters: { height: 6 } }, null, 2),
+        'utf8',
+      );
+      await fs.mkdir(path.join(tmpDir, 'public', 'assets', 'stone'), { recursive: true });
+      await fs.writeFile(
+        path.join(tmpDir, 'public', 'assets', 'stone', 'stone.manifest.json'),
+        JSON.stringify({
+          id: 'stone',
+          source: 'local',
+          type: 'texture',
+          license: 'CC0',
+          files: { diffuse: 'stone_diff.webp' },
+          metrics: { totalBytes: 2048 },
+        }),
+        'utf8',
+      );
+
+      const bpRes = await handleMcpRequest(
+        { jsonrpc: '2.0', id: 5, method: 'resources/read', params: { uri: 'stageblock://blueprint' } },
+        { cwd: tmpDir },
+      );
+      assert.ok(bpRes && 'result' in bpRes);
+      assert.equal(
+        JSON.parse((bpRes.result as { contents: Array<{ text: string }> }).contents[0].text).subject,
+        'McpPavilion',
+      );
+
+      const manRes = await handleMcpRequest(
+        { jsonrpc: '2.0', id: 6, method: 'resources/read', params: { uri: 'stageblock://manifests' } },
+        { cwd: tmpDir },
+      );
+      assert.ok(manRes && 'result' in manRes);
+      const manJson = JSON.parse(
+        (manRes.result as { contents: Array<{ text: string }> }).contents[0].text,
+      ) as { count: number; manifests: Array<{ id: string }> };
+      assert.equal(manJson.count, 1);
+      assert.equal(manJson.manifests[0].id, 'stone');
+
+      // Unknown resource URI returns JSON-RPC -32602
+      const unknownRes = await handleMcpRequest(
+        { jsonrpc: '2.0', id: 7, method: 'resources/read', params: { uri: 'stageblock://does-not-exist' } },
+        { cwd: tmpDir },
+      );
+      assert.ok(unknownRes && 'error' in unknownRes);
+      assert.equal(unknownRes.error.code, -32602);
+
+      // 3) CLI-parity tools: add_blocks (transitive viewer deps) + doctor_project (with fix: true)
+      const projDir = path.join(tmpDir, 'mcp-proj');
+      await fs.mkdir(projDir, { recursive: true });
+      await fs.writeFile(
+        path.join(projDir, 'package.json'),
+        JSON.stringify(
+          { name: 'mcp-proj', dependencies: { three: '0.174.0', '@stageblock/layout': '^3.0.0' } },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      const addRes = await handleMcpRequest({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: { name: 'add_blocks', arguments: { dir: projDir, blocks: ['viewer'] } },
+      });
+      assert.ok(addRes && 'result' in addRes);
+      const addStruct = (addRes.result as { structuredContent: { status: string; added: Array<{ name: string }> } }).structuredContent;
+      assert.equal(addStruct.status, 'OK');
+      const addedNames = addStruct.added.map((a) => a.name);
+      assert.ok(addedNames.includes('viewer'));
+      assert.ok(addedNames.includes('scene'));
+      assert.ok(addedNames.includes('webgpu'));
+      assert.ok(addedNames.includes('shaderHook'));
+
+      // Corrupt stage.ts & omit vite.config.ts, then repair via doctor_project({ fix: true })
+      const stagePath = path.join(projDir, 'src', 'stageblock', 'stage.ts');
+      await fs.writeFile(stagePath, '// drifted\n', 'utf8');
+      const docWarnRes = await handleMcpRequest({
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'tools/call',
+        params: { name: 'doctor_project', arguments: { dir: projDir } },
+      });
+      assert.ok(docWarnRes && 'result' in docWarnRes);
+      assert.notEqual(
+        (docWarnRes.result as { structuredContent: { status: string } }).structuredContent.status,
+        'OK',
+      );
+
+      const docFixRes = await handleMcpRequest({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'doctor_project', arguments: { dir: projDir, fix: true } },
+      });
+      assert.ok(docFixRes && 'result' in docFixRes);
+      const docFixStruct = (docFixRes.result as { structuredContent: { status: string } }).structuredContent;
+      assert.equal(docFixStruct.status, 'OK');
+      await fs.access(path.join(projDir, 'vite.config.ts'));
+
+      // 4) CLI-parity tools: ingest_model & pack_card
+      const rawGlbPath = path.join(tmpDir, 'raw_cube.glb');
+      await fs.writeFile(rawGlbPath, await createSyntheticGlbBuffer());
+      const ingestRes = await handleMcpRequest({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: {
+          name: 'ingest_model',
+          arguments: { inputPath: rawGlbPath, outDir: path.join(tmpDir, 'ingested'), name: 'cube_mcp' },
+        },
+      });
+      assert.ok(ingestRes && 'result' in ingestRes);
+      assert.equal(
+        (ingestRes.result as { structuredContent: { status: string; manifest: { id: string } } }).structuredContent.status,
+        'OK',
+      );
+
+      const cardInput = path.join(tmpDir, 'leaf.png');
+      const rawRgba = Buffer.alloc(32 * 32 * 4);
+      for (let y = 0; y < 32; y++) {
+        for (let x = 0; x < 32; x++) {
+          const i = (y * 32 + x) * 4;
+          const inside = x >= 6 && x <= 25 && y >= 6 && y <= 25;
+          rawRgba[i] = inside ? 70 : 0;
+          rawRgba[i + 1] = inside ? 150 : 0;
+          rawRgba[i + 2] = inside ? 60 : 0;
+          rawRgba[i + 3] = inside ? 255 : 0;
+        }
+      }
+      await sharp(rawRgba, { raw: { width: 32, height: 32, channels: 4 } }).png().toFile(cardInput);
+      const cardRes = await handleMcpRequest({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'pack_card',
+          arguments: { inputPath: cardInput, outDir: path.join(tmpDir, 'cards'), name: 'leaf_card', size: 32 },
+        },
+      });
+      assert.ok(cardRes && 'result' in cardRes);
+      assert.equal(
+        (cardRes.result as { structuredContent: { status: string } }).structuredContent.status,
+        'OK',
+      );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('invokes inspect_views, audit_scene, compare_reference(url), live warm-session bridge tools, record_video, and closes warm CDP sessions on shutdown', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-mcp-e2e-'));
     const sceneSrv = await startHttpServer((_req, _body, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -718,7 +1075,7 @@ describe('stageblock mcp server', () => {
       const refImg = path.join(tmpDir, 'ref.png');
       await createSolidPngFile(refImg, 320, 240, 60, 150, 220);
 
-      // 1) inspect_views
+      // 1) inspect_views (including diagnostic G-buffer view "depth")
       const inspectRes = await client.request(
         2,
         'tools/call',
@@ -728,7 +1085,7 @@ describe('stageblock mcp server', () => {
             url: sceneSrv.url,
             outDir: path.join(tmpDir, 'inspect-out'),
             size: '640x360',
-            views: ['hero', 'orbit-left', 'sheet'],
+            views: ['hero', 'orbit-left', 'sheet', 'depth'],
             waitMs: 50,
             includeImages: true,
           },
@@ -741,14 +1098,15 @@ describe('stageblock mcp server', () => {
         captures: Array<{ view: string; path: string }>;
       };
       assert.equal(inspectStruct.status, 'OK');
-      assert.equal(inspectStruct.captures.length, 3);
+      assert.equal(inspectStruct.captures.length, 4);
       const inspectContent = inspectRes.result?.content as unknown[];
-      assert.equal(inspectContent.length, 4); // 1 text + 3 inline PNGs
+      assert.equal(inspectContent.length, 5); // 1 text + 4 inline PNGs
       assertValidPngImageBlock(inspectContent[1]);
       assertValidPngImageBlock(inspectContent[2]);
       assertValidPngImageBlock(inspectContent[3]);
+      assertValidPngImageBlock(inspectContent[4]);
 
-      // 2) audit_scene passing
+      // 2) audit_scene passing (reuses warm session)
       const auditOkRes = await client.request(
         3,
         'tools/call',
@@ -812,7 +1170,7 @@ describe('stageblock mcp server', () => {
       assert.equal(auditFailStruct.status, 'FAIL');
       assert.equal(auditFailStruct.pass, false);
 
-      // 4) compare_reference via url honoring panelWidth/panelHeight
+      // 4) compare_reference via url -> 3-panel perceptual diff PNG (width === 360 * 3 = 1080)
       const cmpUrlRes = await client.request(
         5,
         'tools/call',
@@ -836,18 +1194,110 @@ describe('stageblock mcp server', () => {
         height: number;
         lumaDiffMean: number;
         rgbDiffMean: number;
+        perceptualDiff?: { ssim: number; edgeIoU: number; paletteDeltaE: number; overallScore: number };
         inspect?: { status: string };
       };
       assert.equal(cmpUrlStruct.status, 'OK');
       assert.equal(cmpUrlStruct.inspect?.status, 'OK');
-      assert.equal(cmpUrlStruct.width, 720);
+      assert.equal(cmpUrlStruct.width, 1080);
       assert.equal(cmpUrlStruct.height, 240);
       assert.ok(cmpUrlStruct.lumaDiffMean >= 0 && cmpUrlStruct.lumaDiffMean <= 1);
       assert.ok(cmpUrlStruct.rgbDiffMean >= 0 && cmpUrlStruct.rgbDiffMean <= 1);
+      assert.ok(cmpUrlStruct.perceptualDiff && Number.isFinite(cmpUrlStruct.perceptualDiff.overallScore));
       assertValidPngImageBlock((cmpUrlRes.result?.content as unknown[])[1]);
 
-      // 5) record_video
+      // 4b) Live warm-session bridge tools: query_scene -> patch_scene -> inspect_entity -> validate_blueprint
+      const queryRes = await client.request(
+        51,
+        'tools/call',
+        {
+          name: 'query_scene',
+          arguments: { url: sceneSrv.url, size: '640x360', waitMs: 50 },
+        },
+        60000,
+      );
+      assert.equal(queryRes.result?.isError, undefined);
+      const queryStruct = queryRes.result?.structuredContent as {
+        status: string;
+        reusedSession: boolean;
+        sceneGraph: { entities: Array<{ name: string }> };
+      };
+      assert.equal(queryStruct.status, 'OK');
+      assert.equal(queryStruct.reusedSession, true);
+      assert.equal(queryStruct.sceneGraph.entities[0].name, 'HeroPavilion');
+
+      const patchRes = await client.request(
+        52,
+        'tools/call',
+        {
+          name: 'patch_scene',
+          arguments: {
+            url: sceneSrv.url,
+            size: '640x360',
+            patch: { stage: { exposure: 1.35 } },
+            includeImage: true,
+          },
+        },
+        60000,
+      );
+      assert.equal(patchRes.result?.isError, undefined);
+      const patchStruct = patchRes.result?.structuredContent as {
+        status: string;
+        reusedSession: boolean;
+        applied: string[];
+      };
+      assert.equal(patchStruct.status, 'OK');
+      assert.equal(patchStruct.reusedSession, true);
+      assert.ok(patchStruct.applied.includes('stage.exposure'));
+      assertValidPngImageBlock((patchRes.result?.content as unknown[])[1]);
+
+      const entityRes = await client.request(
+        53,
+        'tools/call',
+        {
+          name: 'inspect_entity',
+          arguments: {
+            url: sceneSrv.url,
+            size: '640x360',
+            entityName: 'HeroPavilion',
+            includeImage: true,
+          },
+        },
+        60000,
+      );
+      assert.equal(entityRes.result?.isError, undefined);
+      const entityStruct = entityRes.result?.structuredContent as {
+        status: string;
+        reusedSession: boolean;
+        entity?: { name: string };
+      };
+      assert.equal(entityStruct.status, 'OK');
+      assert.equal(entityStruct.reusedSession, true);
+      assert.equal(entityStruct.entity?.name, 'HeroPavilion');
+      assertValidPngImageBlock((entityRes.result?.content as unknown[])[1]);
+
+      const bpPassRes = await client.request(
+        54,
+        'tools/call',
+        {
+          name: 'validate_blueprint',
+          arguments: {
+            url: sceneSrv.url,
+            size: '640x360',
+            blueprint: { subject: 'Pavilion', realWorldDimensionsMeters: { height: 2 } },
+          },
+        },
+        60000,
+      );
+      assert.equal(bpPassRes.result?.isError, undefined);
+      assert.equal(
+        (bpPassRes.result?.structuredContent as { status: string; pass: boolean }).pass,
+        true,
+      );
+
+      // 5) record_video (uses system ffmpeg if present, or executable stdin-checking shim when ffmpeg is absent)
       const outMp4 = path.join(tmpDir, 'clip.mp4');
+      const testFfmpegPath = await resolveTestFfmpegPath(tmpDir);
       const recRes = await client.request(
         6,
         'tools/call',
@@ -860,6 +1310,7 @@ describe('stageblock mcp server', () => {
             size: '320x240',
             outPath: outMp4,
             waitMs: 50,
+            ...(testFfmpegPath ? { ffmpegPath: testFfmpegPath } : {}),
           },
         },
         60000,
@@ -879,11 +1330,48 @@ describe('stageblock mcp server', () => {
       const closed = await client.close();
       assert.equal(closed.code, 0);
 
-      // Verify stageblock --help lists both fetch-geo and mcp
+      // 6) Verify in-process runMcpServer() closes warm CDP sessions deterministically on shutdown
+      const inProcInput = new PassThrough();
+      const inProcOutput = new PassThrough();
+      let inProcRaw = '';
+      inProcOutput.setEncoding('utf8');
+      inProcOutput.on('data', (chunk: string) => {
+        inProcRaw += chunk;
+      });
+      const inProcPromise = runMcpServer({ input: inProcInput, output: inProcOutput });
+      inProcInput.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 70,
+          method: 'tools/call',
+          params: {
+            name: 'query_scene',
+            arguments: { url: sceneSrv.url, size: '640x360', waitMs: 50, reuseSession: true },
+          },
+        })}\n`,
+      );
+      inProcInput.end();
+      await inProcPromise;
+      const inProcMsg = JSON.parse(inProcRaw.trim()) as RpcMessage;
+      assert.equal(
+        (inProcMsg.result?.structuredContent as { status?: string })?.status,
+        'OK',
+      );
+      assert.equal(
+        getWarmSessionCount(),
+        0,
+        'runMcpServer() MUST close all warm CDP sessions cleanly on shutdown',
+      );
+
+      // Verify stageblock --help lists v3.0 commands
       const { stdout: helpOut } = await execFileAsync(process.execPath, [CLI_ENTRY, '--help']);
       assert.ok(helpOut.includes('stageblock fetch-geo'));
       assert.ok(helpOut.includes('stageblock mcp'));
+      assert.ok(helpOut.includes('stageblock sync'));
+      assert.ok(helpOut.includes('stageblock export'));
+      assert.ok(helpOut.includes('stageblock cache'));
     } finally {
+      await client.close().catch(() => {});
       await sceneSrv.close();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

@@ -1,9 +1,10 @@
 {
-  "version": "1.0.0",
+  "version": "3.0.0",
   "blocksDir": "src/stageblock",
   "profile": "showcase",
   "installedBlocks": [
     "assets",
+    "audio",
     "csm",
     "foliage",
     "fx",
@@ -13,14 +14,19 @@
     "portal",
     "probes",
     "rig",
+    "scene",
+    "sequencer",
+    "shaderHook",
     "sky",
     "splats",
     "stage",
     "terrain",
     "tiles",
+    "viewer",
     "water",
     "weathering",
     "webgpu",
+    "world",
     "index"
   ]
 }

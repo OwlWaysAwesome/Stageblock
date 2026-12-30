@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
@@ -90,13 +89,36 @@ export interface CameraOverrideSpec {
   fov?: number;
 }
 
+export interface GtaoPassLike extends Pass {
+  output: number;
+  blendIntensity: number;
+  pdRadius?: number;
+  updateGtaoMaterial(parameters: Record<string, unknown>): void;
+  updatePdMaterial(parameters: Record<string, unknown>): void;
+  setSize(width: number, height: number): void;
+  dispose(): void;
+}
+
+interface GtaoPassConstructorLike {
+  new (
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    width?: number,
+    height?: number,
+    parameters?: Record<string, unknown>,
+    aoParameters?: Record<string, unknown>,
+    pdParameters?: Record<string, unknown>,
+  ): GtaoPassLike;
+  OUTPUT?: { Default?: number };
+}
+
 export interface StageHandle {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
   composer: EffectComposer;
-  /** Optional `GTAOPass` instance when `gtao: true` (null if GTAO was disabled at creation). */
-  readonly gtaoPass: GTAOPass | null;
+  /** Optional `GTAOPass` instance when `gtao: true` (null if GTAO was disabled at creation or unavailable on Three.js r188+). */
+  readonly gtaoPass: GtaoPassLike | null;
   /** Optional linear-HDR `DepthOfFieldPass` when `dof` is enabled. */
   readonly dofPass: DepthOfFieldPass | null;
   /** Optional post-tone-mapping `LutPass` when `lut` is enabled (null when fused into `gradePass`). */
@@ -1733,80 +1755,124 @@ export function createStage(opts: StageOptions = {}): StageHandle {
   const renderPass = new RenderPass(scene, camera);
   composer.addPass(renderPass);
 
-  let gtaoPass: GTAOPass | null = null;
-  if (gtaoEnabled) {
-    const gtaoW = Math.max(1, Math.round(initialPixelW * gtaoScale));
-    const gtaoH = Math.max(1, Math.round(initialPixelH * gtaoScale));
-    gtaoPass = new GTAOPass(scene, camera, gtaoW, gtaoH);
-    gtaoPass.output = GTAOPass.OUTPUT.Default;
-    gtaoPass.blendIntensity = 0.65;
-    gtaoPass.updateGtaoMaterial({
-      radius: 0.45,
-      distanceExponent: 1.5,
-      thickness: 1.0,
-      distanceFallOff: 1.0,
-      scale: 1.0,
-      samples: qualityTier === 'cinema' ? 12 : 6,
-    });
-    gtaoPass.updatePdMaterial({
-      lumaPhi: 10,
-      depthPhi: 2,
-      normalPhi: 3,
-      radius: 4,
-      radiusExponent: 2,
-      rings: qualityTier === 'cinema' ? 2 : 1,
-      samples: qualityTier === 'cinema' ? 10 : 6,
-    });
+  let gtaoPass: GtaoPassLike | null = null;
+  let gtaoDesiredEnabled = gtaoEnabled;
+  let gtaoLoadPromise: Promise<GtaoPassLike | null> | null = null;
+  let gtaoWarnedUnavailable = false;
 
-    // Keep GTAO at scaled resolution whenever composer resizes
-    const rawGtaoSetSize = gtaoPass.setSize.bind(gtaoPass);
-    gtaoPass.setSize = (w: number, h: number) => {
-      rawGtaoSetSize(
-        Math.max(1, Math.round(w * gtaoScale)),
-        Math.max(1, Math.round(h * gtaoScale)),
-      );
-    };
-
-    // Version-safe GTAO prepass filter: hides excludeFromGtao subtrees, atmosphere, foliage, and transparent volumes.
-    const rawGtaoRender = gtaoPass.render.bind(gtaoPass);
-    const hiddenForGtao: THREE.Object3D[] = [];
-    gtaoPass.render = (ren, writeBuf, readBuf, deltaTime, maskActive) => {
-      hiddenForGtao.length = 0;
-      scene.traverse((obj) => {
-        if (!obj.visible) return;
-        const meta = obj.userData?.stageblock as
-          | { role?: string; excludeFromGtao?: boolean }
-          | undefined;
-        if (
-          meta?.excludeFromGtao === true ||
-          meta?.role === 'atmosphere' ||
-          meta?.role === 'foliage'
-        ) {
-          hiddenForGtao.push(obj);
-          obj.visible = false;
-          return;
-        }
-        if ((obj as THREE.Mesh).isMesh) {
-          const mat = (obj as THREE.Mesh).material;
-          const isTransparentNoDepth = Array.isArray(mat)
-            ? mat.length > 0 && mat.every((m) => Boolean(m && m.transparent && m.depthWrite === false))
-            : Boolean(mat && mat.transparent && mat.depthWrite === false);
-          if (isTransparentNoDepth) {
-            hiddenForGtao.push(obj);
-            obj.visible = false;
+  function ensureGtaoPass(): void {
+    if (disposed || gtaoPass || gtaoLoadPromise) return;
+    const gtaoSpecifier = 'three/addons/postprocessing/GTAOPass.js';
+    gtaoLoadPromise = import(/* @vite-ignore */ gtaoSpecifier)
+      .then((mod) => {
+        if (disposed) return null;
+        const GtaoCtor = (mod as { GTAOPass?: GtaoPassConstructorLike }).GTAOPass;
+        if (typeof GtaoCtor !== 'function') {
+          if (!gtaoWarnedUnavailable) {
+            gtaoWarnedUnavailable = true;
+            console.warn(
+              '[stageblock/stage] GTAOPass is unavailable in this Three.js version; continuing without screen-space GTAO.',
+            );
           }
+          return null;
         }
-      });
-      try {
-        rawGtaoRender(ren, writeBuf, readBuf, deltaTime, maskActive);
-      } finally {
-        for (let i = 0; i < hiddenForGtao.length; i++) {
-          hiddenForGtao[i].visible = true;
-        }
-      }
-    };
 
-    composer.addPass(gtaoPass);
+        const pixelW = Math.max(1, Math.round(activeComposerW * activeComposerDpr));
+        const pixelH = Math.max(1, Math.round(activeComposerH * activeComposerDpr));
+        const gtaoW = Math.max(1, Math.round(pixelW * gtaoScale));
+        const gtaoH = Math.max(1, Math.round(pixelH * gtaoScale));
+        const pass = new GtaoCtor(scene, camera, gtaoW, gtaoH);
+        if (GtaoCtor.OUTPUT?.Default !== undefined) {
+          pass.output = GtaoCtor.OUTPUT.Default;
+        }
+        pass.blendIntensity = 0.65;
+        pass.updateGtaoMaterial({
+          radius: 0.45,
+          distanceExponent: 1.5,
+          thickness: 1.0,
+          distanceFallOff: 1.0,
+          scale: 1.0,
+          samples: qualityTier === 'cinema' ? 12 : 6,
+        });
+        pass.updatePdMaterial({
+          lumaPhi: 10,
+          depthPhi: 2,
+          normalPhi: 3,
+          radius: 4,
+          radiusExponent: 2,
+          rings: qualityTier === 'cinema' ? 2 : 1,
+          samples: qualityTier === 'cinema' ? 10 : 6,
+        });
+
+        // Keep GTAO at scaled resolution whenever composer resizes
+        const rawGtaoSetSize = pass.setSize.bind(pass);
+        pass.setSize = (w: number, h: number) => {
+          rawGtaoSetSize(
+            Math.max(1, Math.round(w * gtaoScale)),
+            Math.max(1, Math.round(h * gtaoScale)),
+          );
+        };
+
+        // Version-safe GTAO prepass filter: hides excludeFromGtao subtrees, atmosphere, foliage, and transparent volumes.
+        const rawGtaoRender = pass.render.bind(pass);
+        const hiddenForGtao: THREE.Object3D[] = [];
+        pass.render = (
+          ren: THREE.WebGLRenderer,
+          writeBuf: THREE.WebGLRenderTarget,
+          readBuf: THREE.WebGLRenderTarget,
+          deltaTime: number,
+          maskActive: boolean,
+        ) => {
+          hiddenForGtao.length = 0;
+          scene.traverse((obj) => {
+            if (!obj.visible) return;
+            const meta = obj.userData?.stageblock as
+              | { role?: string; excludeFromGtao?: boolean }
+              | undefined;
+            if (
+              meta?.excludeFromGtao === true ||
+              meta?.role === 'atmosphere' ||
+              meta?.role === 'foliage'
+            ) {
+              hiddenForGtao.push(obj);
+              obj.visible = false;
+              return;
+            }
+            if ((obj as THREE.Mesh).isMesh) {
+              const mat = (obj as THREE.Mesh).material;
+              const isTransparentNoDepth = Array.isArray(mat)
+                ? mat.length > 0 && mat.every((m) => Boolean(m && m.transparent && m.depthWrite === false))
+                : Boolean(mat && mat.transparent && mat.depthWrite === false);
+              if (isTransparentNoDepth) {
+                hiddenForGtao.push(obj);
+                obj.visible = false;
+              }
+            }
+          });
+          try {
+            rawGtaoRender(ren, writeBuf, readBuf, deltaTime, maskActive);
+          } finally {
+            for (let i = 0; i < hiddenForGtao.length; i++) {
+              hiddenForGtao[i].visible = true;
+            }
+          }
+        };
+
+        pass.enabled = gtaoDesiredEnabled;
+        const renderIdx = composer.passes.indexOf(renderPass);
+        composer.insertPass(pass, renderIdx >= 0 ? renderIdx + 1 : 1);
+        gtaoPass = pass;
+        return pass;
+      })
+      .catch(() => {
+        if (!disposed && !gtaoWarnedUnavailable) {
+          gtaoWarnedUnavailable = true;
+          console.warn(
+            '[stageblock/stage] GTAOPass addon is unavailable in this Three.js build (removed in Three.js r188+); continuing without screen-space GTAO.',
+          );
+        }
+        return null;
+      });
   }
 
   let dofPass: DepthOfFieldPass | null = null;
@@ -2081,6 +2147,10 @@ export function createStage(opts: StageOptions = {}): StageHandle {
   let lastManualTimeSec: number | null = null;
   let disposed = false;
 
+  if (gtaoEnabled) {
+    ensureGtaoPass();
+  }
+
   const frameWindowMs: number[] = [];
   let recordedFrames = 0;
   let slowFrameStreak = 0;
@@ -2093,6 +2163,7 @@ export function createStage(opts: StageOptions = {}): StageHandle {
       if (slowFrameStreak >= 20) {
         slowFrameStreak = 0;
         if (adaptiveLevel === 0 && gtaoPass && gtaoPass.enabled) {
+          gtaoDesiredEnabled = false;
           gtaoPass.enabled = false;
           adaptiveLevel = 1;
         } else if (adaptiveLevel < 2 && adaptiveDprCap > 1.0) {
@@ -2235,8 +2306,12 @@ export function createStage(opts: StageOptions = {}): StageHandle {
   }
 
   function setGtaoEnabled(enabled: boolean): void {
+    if (disposed) return;
+    gtaoDesiredEnabled = enabled;
     if (gtaoPass) {
       gtaoPass.enabled = enabled;
+    } else if (enabled) {
+      ensureGtaoPass();
     }
   }
 
@@ -2437,7 +2512,9 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     scene,
     camera,
     composer,
-    gtaoPass,
+    get gtaoPass() {
+      return gtaoPass;
+    },
     get dofPass() {
       return dofPass;
     },

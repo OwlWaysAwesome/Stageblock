@@ -74,8 +74,9 @@ function isIncompatibleMaterial(material: THREE.Material): boolean {
  * `sourceLight` mirroring/muting (e.g. `sky.sunLight`).
  */
 export function createCascadedShadows(stage: StageHandle, opts: CsmOptions = {}): CsmHandle {
-  const cascades = Math.round(THREE.MathUtils.clamp(opts.cascades ?? 3, 1, 4));
-  const maxFar = Math.max(1, opts.maxFar ?? 160);
+  const maxFar = Math.max(1, opts.maxFar ?? 140);
+  const defaultCascades = maxFar <= 100 ? 2 : 3;
+  const cascades = Math.round(THREE.MathUtils.clamp(opts.cascades ?? defaultCascades, 1, 4));
   const mode: CsmSplitMode = opts.mode ?? 'practical';
   const shadowMapSize = Math.max(128, Math.round(opts.shadowMapSize ?? 2048));
   const shadowBias = opts.shadowBias ?? -0.00025;
@@ -311,8 +312,14 @@ export function createCascadedShadows(stage: StageHandle, opts: CsmOptions = {})
     csm.updateFrustums();
   }
 
+  let lastUpdateFrameToken = -1;
+  let autoTickSeq = 0;
+
   function update(): void {
     if (disposed) return;
+    // Deduplicate redundant calls within the same tick frame (e.g. autoUpdate + explicit scene csm.update())
+    if (lastUpdateFrameToken === autoTickSeq && autoTickSeq > 0) return;
+    lastUpdateFrameToken = autoTickSeq;
     csm.update();
   }
 
@@ -323,6 +330,7 @@ export function createCascadedShadows(stage: StageHandle, opts: CsmOptions = {})
   let unsubTick: (() => void) | null = null;
   if (opts.autoUpdate !== false) {
     unsubTick = stage.onTick(() => {
+      autoTickSeq++;
       update();
     });
   }

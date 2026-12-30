@@ -764,3 +764,689 @@ export function createProbeController(
     dispose,
   };
 }
+
+// ============================================================================
+// Lightweight 3D Interior Irradiance / SH Bounce Grid (v3.0)
+// ============================================================================
+
+export interface IrradianceGridOptions {
+  /** World-space 3D bounding volume covered by the irradiance probe grid. */
+  bounds: THREE.Box3 | { min: [number, number, number]; max: [number, number, number] };
+  /** Grid probe counts `[nx, ny, nz]` along X, Y, Z (each clamped to `[1..8]`, default `[3, 2, 3]`). */
+  counts?: [number, number, number];
+  /** Low-res cubemap capture resolution per probe during `bake()` (clamped `[8..64]`, default `16`). */
+  resolution?: number;
+  /** CubeCamera near clip in meters (default `0.1`). */
+  near?: number;
+  /** CubeCamera far clip in meters (default `40`). */
+  far?: number;
+  /** Bounce `HemisphereLight` intensity multiplier when inside `bounds` (default `0.45`). */
+  bounceIntensity?: number;
+  /** Optional caller-owned `HemisphereLight` to drive; if omitted and `attachBounceLight !== false`, manages an internal light. */
+  bounceLight?: THREE.HemisphereLight;
+  /** Automatically create and add a subtle bounce `HemisphereLight` to `stage.scene` when `bounceLight` is omitted (default `true`). */
+  attachBounceLight?: boolean;
+  /** Transition falloff distance in meters outside `bounds` where bounce fill smoothly attenuates to 0 (default `2.5`). */
+  transitionMeters?: number;
+  /** Automatically run `bake()` during creation (default `false`). */
+  autoBake?: boolean;
+  /** Objects to hide while baking grid probes. */
+  excludeObjects?: THREE.Object3D[];
+  /** Exclude `role: 'atmosphere'` objects while baking grid probes (default `false`). */
+  excludeAtmosphere?: boolean;
+  /** Optional custom sampler for analytic/procedural overrides or deterministic headless baking. */
+  customSampler?: (worldPos: THREE.Vector3) => {
+    up: THREE.ColorRepresentation;
+    down: THREE.ColorRepresentation;
+    average?: THREE.ColorRepresentation;
+    sh?: THREE.SphericalHarmonics3;
+  };
+}
+
+export interface IrradianceSample {
+  /** Overall average ambient irradiance color. */
+  average: THREE.Color;
+  /** Upper-hemisphere (`+Y`) irradiance color (sky / ceiling fill). */
+  up: THREE.Color;
+  /** Lower-hemisphere (`-Y`) irradiance color (floor / ground bounce). */
+  down: THREE.Color;
+  /** Trilinearly interpolated L2 Spherical Harmonics (`THREE.SphericalHarmonics3`). */
+  sh: THREE.SphericalHarmonics3;
+  /** Smooth `[0..1]` volume membership weight (`1` inside `bounds`, attenuating over `transitionMeters`). */
+  weight: number;
+}
+
+export interface IrradianceGridHandle {
+  readonly bounds: THREE.Box3;
+  readonly counts: readonly [number, number, number];
+  readonly probeCount: number;
+  readonly probePositions: readonly THREE.Vector3[];
+  readonly bounceLight: THREE.HemisphereLight | null;
+  readonly baked: boolean;
+  bake(opts?: { hideObjects?: THREE.Object3D[] }): void;
+  sampleAt(
+    point: THREE.Vector3 | [number, number, number],
+    out?: IrradianceSample,
+  ): IrradianceSample;
+  update(
+    cameraOrPos?: THREE.Camera | THREE.Object3D | THREE.Vector3 | [number, number, number],
+  ): IrradianceSample;
+  createDebugHelpers(): THREE.Group;
+  dispose(): void;
+}
+
+interface GridNodeIrradiance {
+  average: THREE.Color;
+  up: THREE.Color;
+  down: THREE.Color;
+  sh: THREE.SphericalHarmonics3;
+}
+
+function populateHemisphereSh(
+  up: THREE.Color,
+  down: THREE.Color,
+  target: THREE.SphericalHarmonics3,
+): void {
+  target.zero();
+  // Exact Three.js SphericalHarmonics3 band-0 & band-1 projection of a two-tone hemisphere:
+  // coeff[0] = 2*sqrt(pi) * avg, coeff[1] = 0.488603 * pi * (up - down)
+  const k0 = 3.5449077 * 0.5;
+  const k1 = 1.5349901;
+  target.coefficients[0].set(
+    (up.r + down.r) * k0,
+    (up.g + down.g) * k0,
+    (up.b + down.b) * k0,
+  );
+  target.coefficients[1].set(
+    (up.r - down.r) * k1,
+    (up.g - down.g) * k1,
+    (up.b - down.b) * k1,
+  );
+}
+
+function cubeFaceDirection(face: number, u: number, v: number, out: THREE.Vector3): THREE.Vector3 {
+  switch (face) {
+    case 0:
+      return out.set(1, -v, -u).normalize();
+    case 1:
+      return out.set(-1, -v, u).normalize();
+    case 2:
+      return out.set(u, 1, v).normalize();
+    case 3:
+      return out.set(u, -1, -v).normalize();
+    case 4:
+      return out.set(u, -v, 1).normalize();
+    default:
+      return out.set(-u, -v, -1).normalize();
+  }
+}
+
+function createEmptyIrradianceSample(): IrradianceSample {
+  return {
+    average: new THREE.Color(0.55, 0.55, 0.55),
+    up: new THREE.Color(0.68, 0.70, 0.73),
+    down: new THREE.Color(0.42, 0.41, 0.40),
+    sh: new THREE.SphericalHarmonics3(),
+    weight: 0,
+  };
+}
+
+function cloneIrradianceSample(src: IrradianceSample): IrradianceSample {
+  const sh = new THREE.SphericalHarmonics3();
+  sh.copy(src.sh);
+  return {
+    average: src.average.clone(),
+    up: src.up.clone(),
+    down: src.down.clone(),
+    sh,
+    weight: src.weight,
+  };
+}
+
+/**
+ * Lightweight 3D grid of interior bounce / hemisphere L2 Spherical Harmonics samples.
+ * Reuses a single low-res `CubeCamera` + `WebGLCubeRenderTarget` during `bake()`, trilinearly
+ * interpolates irradiance via `sampleAt()`, and smoothly drives a subtle bounce `HemisphereLight`
+ * via `update(cameraOrPos)` at near-zero runtime cost.
+ */
+export function createIrradianceGrid(
+  stage: StageHandle,
+  opts: IrradianceGridOptions,
+): IrradianceGridHandle {
+  const bounds = normalizeBox3(opts.bounds);
+  const rawCounts = opts.counts ?? [3, 2, 3];
+  const nx = THREE.MathUtils.clamp(Math.round(rawCounts[0] ?? 3), 1, 8);
+  const ny = THREE.MathUtils.clamp(Math.round(rawCounts[1] ?? 2), 1, 8);
+  const nz = THREE.MathUtils.clamp(Math.round(rawCounts[2] ?? 3), 1, 8);
+  const counts: readonly [number, number, number] = [nx, ny, nz];
+
+  const resolution = THREE.MathUtils.clamp(Math.round(opts.resolution ?? 16), 8, 64);
+  const near = Math.max(0.01, opts.near ?? 0.1);
+  const far = Math.max(near + 1, opts.far ?? 40);
+  const bounceIntensity = Math.max(0, opts.bounceIntensity ?? 0.45);
+  const transitionMeters = Math.max(0, opts.transitionMeters ?? 2.5);
+  const excludeAtmosphere = opts.excludeAtmosphere ?? false;
+  const excludeObjects = opts.excludeObjects ? opts.excludeObjects.slice() : [];
+  const customSampler = opts.customSampler;
+
+  const probeCount = nx * ny * nz;
+  const probePositions: THREE.Vector3[] = [];
+  const nodes: GridNodeIrradiance[] = [];
+
+  const spanX = bounds.max.x - bounds.min.x;
+  const spanY = bounds.max.y - bounds.min.y;
+  const spanZ = bounds.max.z - bounds.min.z;
+
+  const defaultUp = new THREE.Color(0.68, 0.70, 0.73);
+  const defaultDown = new THREE.Color(0.42, 0.41, 0.40);
+  const defaultAvg = new THREE.Color(0.55, 0.55, 0.55);
+
+  for (let iz = 0; iz < nz; iz++) {
+    const tz = nz === 1 ? 0.5 : iz / (nz - 1);
+    const pz = bounds.min.z + tz * spanZ;
+    for (let iy = 0; iy < ny; iy++) {
+      const ty = ny === 1 ? 0.5 : iy / (ny - 1);
+      const py = bounds.min.y + ty * spanY;
+      for (let ix = 0; ix < nx; ix++) {
+        const tx = nx === 1 ? 0.5 : ix / (nx - 1);
+        const px = bounds.min.x + tx * spanX;
+        probePositions.push(new THREE.Vector3(px, py, pz));
+        const sh = new THREE.SphericalHarmonics3();
+        populateHemisphereSh(defaultUp, defaultDown, sh);
+        nodes.push({
+          average: defaultAvg.clone(),
+          up: defaultUp.clone(),
+          down: defaultDown.clone(),
+          sh,
+        });
+      }
+    }
+  }
+
+  let bounceLight: THREE.HemisphereLight | null = opts.bounceLight ?? null;
+  const ownsBounceLight = !bounceLight && opts.attachBounceLight !== false;
+  const savedExternalBounce = bounceLight
+    ? {
+        color: bounceLight.color.clone(),
+        groundColor: bounceLight.groundColor.clone(),
+        intensity: bounceLight.intensity,
+      }
+    : null;
+
+  if (ownsBounceLight) {
+    bounceLight = new THREE.HemisphereLight(defaultUp.clone(), defaultDown.clone(), 0);
+    bounceLight.name = 'stageblock_irradiance_grid_bounce';
+    stage.scene.add(bounceLight);
+  }
+
+  const cubeRT = new THREE.WebGLCubeRenderTarget(resolution, {
+    type: THREE.HalfFloatType,
+    generateMipmaps: false,
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+  });
+  const cubeCamera = new THREE.CubeCamera(near, far, cubeRT);
+
+  const readPatchSize = Math.min(resolution, 8);
+  const readBuffer = new Uint16Array(readPatchSize * readPatchSize * 4);
+  const readOffset = Math.floor((resolution - readPatchSize) / 2);
+
+  let baked = false;
+  let disposed = false;
+
+  const helperGroups: THREE.Group[] = [];
+  const helperGeometries: THREE.BufferGeometry[] = [];
+  const helperMaterials: THREE.Material[] = [];
+
+  const tmpDir = new THREE.Vector3();
+  const tmpQueryPos = new THREE.Vector3();
+  const tmpSample = createEmptyIrradianceSample();
+  const tmpColor = new THREE.Color();
+
+  function nodeIndex(ix: number, iy: number, iz: number): number {
+    return (iz * ny + iy) * nx + ix;
+  }
+
+  function extractNodeFromCubeRT(node: GridNodeIrradiance): void {
+    const renderer = stage.renderer as THREE.WebGLRenderer & {
+      readRenderTargetPixels?: (
+        renderTarget: THREE.WebGLRenderTarget | THREE.WebGLRenderTarget<THREE.Texture[]>,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        buffer: Uint16Array,
+        activeCubeFaceIndex?: number,
+      ) => void;
+    };
+
+    if (typeof renderer.readRenderTargetPixels !== 'function') {
+      populateHemisphereSh(node.up, node.down, node.sh);
+      return;
+    }
+
+    let totalR = 0;
+    let totalG = 0;
+    let totalB = 0;
+    let totalWeight = 0;
+
+    let upR = 0;
+    let upG = 0;
+    let upB = 0;
+    let upWeight = 0;
+
+    let downR = 0;
+    let downG = 0;
+    let downB = 0;
+    let downWeight = 0;
+
+    const shCoeffs = new Float64Array(9 * 3);
+
+    try {
+      for (let face = 0; face < 6; face++) {
+        renderer.readRenderTargetPixels(
+          cubeRT,
+          readOffset,
+          readOffset,
+          readPatchSize,
+          readPatchSize,
+          readBuffer,
+          face,
+        );
+
+        for (let py = 0; py < readPatchSize; py++) {
+          const v = ((py + 0.5) / readPatchSize) * 2 - 1;
+          for (let px = 0; px < readPatchSize; px++) {
+            const u = ((px + 0.5) / readPatchSize) * 2 - 1;
+            const base = (py * readPatchSize + px) * 4;
+            const r = halfToFloat(readBuffer[base]);
+            const g = halfToFloat(readBuffer[base + 1]);
+            const b = halfToFloat(readBuffer[base + 2]);
+            if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+              continue;
+            }
+            const cr = THREE.MathUtils.clamp(r, 0, 8);
+            const cg = THREE.MathUtils.clamp(g, 0, 8);
+            const cb = THREE.MathUtils.clamp(b, 0, 8);
+
+            cubeFaceDirection(face, u, v, tmpDir);
+            const invDist2 = 1 + u * u + v * v;
+            const dOmega = 1 / (invDist2 * Math.sqrt(invDist2));
+
+            totalR += cr * dOmega;
+            totalG += cg * dOmega;
+            totalB += cb * dOmega;
+            totalWeight += dOmega;
+
+            if (face === 2 || tmpDir.y > 0.15) {
+              const wy = face === 2 ? dOmega * 1.5 : dOmega * tmpDir.y;
+              upR += cr * wy;
+              upG += cg * wy;
+              upB += cb * wy;
+              upWeight += wy;
+            }
+            if (face === 3 || tmpDir.y < -0.15) {
+              const wy = face === 3 ? dOmega * 1.5 : dOmega * -tmpDir.y;
+              downR += cr * wy;
+              downG += cg * wy;
+              downB += cb * wy;
+              downWeight += wy;
+            }
+
+            const x = tmpDir.x;
+            const y = tmpDir.y;
+            const z = tmpDir.z;
+            const b0 = 0.282095 * dOmega;
+            const b1 = 0.488603 * y * dOmega;
+            const b2 = 0.488603 * z * dOmega;
+            const b3 = 0.488603 * x * dOmega;
+            const b4 = 1.092548 * x * y * dOmega;
+            const b5 = 1.092548 * y * z * dOmega;
+            const b6 = 0.315392 * (3 * z * z - 1) * dOmega;
+            const b7 = 1.092548 * x * z * dOmega;
+            const b8 = 0.546274 * (x * x - y * y) * dOmega;
+
+            const basis = [b0, b1, b2, b3, b4, b5, b6, b7, b8];
+            for (let m = 0; m < 9; m++) {
+              const w = basis[m];
+              shCoeffs[m * 3] += cr * w;
+              shCoeffs[m * 3 + 1] += cg * w;
+              shCoeffs[m * 3 + 2] += cb * w;
+            }
+          }
+        }
+      }
+
+      if (totalWeight > 1e-6) {
+        node.average.setRGB(totalR / totalWeight, totalG / totalWeight, totalB / totalWeight);
+        if (upWeight > 1e-6) {
+          node.up.setRGB(upR / upWeight, upG / upWeight, upB / upWeight);
+        } else {
+          node.up.copy(node.average);
+        }
+        if (downWeight > 1e-6) {
+          node.down.setRGB(downR / downWeight, downG / downWeight, downB / downWeight);
+        } else {
+          node.down.copy(node.average);
+        }
+
+        const normOmega = (4 * Math.PI) / totalWeight;
+        for (let m = 0; m < 9; m++) {
+          node.sh.coefficients[m].set(
+            shCoeffs[m * 3] * normOmega,
+            shCoeffs[m * 3 + 1] * normOmega,
+            shCoeffs[m * 3 + 2] * normOmega,
+          );
+        }
+      } else {
+        populateHemisphereSh(node.up, node.down, node.sh);
+      }
+    } catch {
+      // Headless or mock contexts without HalfFloatType readRenderTargetPixels keep safe defaults.
+      populateHemisphereSh(node.up, node.down, node.sh);
+    }
+  }
+
+  function bake(bakeOpts?: { hideObjects?: THREE.Object3D[] }): void {
+    if (disposed) return;
+
+    if (customSampler) {
+      for (let i = 0; i < probeCount; i++) {
+        const res = customSampler(probePositions[i]);
+        const node = nodes[i];
+        node.up.set(res.up);
+        node.down.set(res.down);
+        if (res.average !== undefined) {
+          node.average.set(res.average);
+        } else {
+          node.average.copy(node.up).lerp(node.down, 0.5);
+        }
+        if (res.sh) {
+          node.sh.copy(res.sh);
+        } else {
+          populateHemisphereSh(node.up, node.down, node.sh);
+        }
+      }
+      baked = true;
+      return;
+    }
+
+    const toHide = new Set<THREE.Object3D>();
+    for (let i = 0; i < excludeObjects.length; i++) {
+      if (excludeObjects[i]) toHide.add(excludeObjects[i]);
+    }
+    if (bakeOpts?.hideObjects) {
+      for (let i = 0; i < bakeOpts.hideObjects.length; i++) {
+        if (bakeOpts.hideObjects[i]) toHide.add(bakeOpts.hideObjects[i]);
+      }
+    }
+
+    stage.scene.traverse((obj) => {
+      const meta = obj.userData?.stageblock as StageblockMetaLike | undefined;
+      if (!meta) return;
+      if (meta.excludeFromProbes === true) {
+        toHide.add(obj);
+      } else if (excludeAtmosphere && meta.role === 'atmosphere') {
+        toHide.add(obj);
+      }
+    });
+
+    const hiddenObjects: THREE.Object3D[] = [];
+    for (const obj of toHide) {
+      if (obj.visible) {
+        obj.visible = false;
+        hiddenObjects.push(obj);
+      }
+    }
+
+    const prevBounceIntensity = bounceLight ? bounceLight.intensity : 0;
+    if (bounceLight) {
+      bounceLight.intensity = 0;
+    }
+
+    const hasRenderTargetApi =
+      typeof (stage.renderer as { getRenderTarget?: unknown }).getRenderTarget === 'function' &&
+      typeof (stage.renderer as { setRenderTarget?: unknown }).setRenderTarget === 'function' &&
+      typeof (stage.renderer as { render?: unknown }).render === 'function';
+    const prevRenderTarget = hasRenderTargetApi ? stage.renderer.getRenderTarget() : null;
+
+    try {
+      for (let i = 0; i < probeCount; i++) {
+        const node = nodes[i];
+        if (hasRenderTargetApi) {
+          cubeCamera.position.copy(probePositions[i]);
+          cubeCamera.update(stage.renderer, stage.scene);
+          extractNodeFromCubeRT(node);
+        } else {
+          populateHemisphereSh(node.up, node.down, node.sh);
+        }
+      }
+      baked = true;
+    } finally {
+      if (bounceLight) {
+        bounceLight.intensity = prevBounceIntensity;
+      }
+      for (let i = 0; i < hiddenObjects.length; i++) {
+        hiddenObjects[i].visible = true;
+      }
+      if (hasRenderTargetApi) {
+        stage.renderer.setRenderTarget(prevRenderTarget);
+      }
+    }
+  }
+
+  function computeVolumeWeight(p: THREE.Vector3): number {
+    const dx = Math.max(bounds.min.x - p.x, 0, p.x - bounds.max.x);
+    const dy = Math.max(bounds.min.y - p.y, 0, p.y - bounds.max.y);
+    const dz = Math.max(bounds.min.z - p.z, 0, p.z - bounds.max.z);
+    const dist = Math.hypot(dx, dy, dz);
+    if (dist <= 0) return 1.0;
+    if (transitionMeters <= 0) return 0.0;
+    return 1.0 - smoothstep01(0, transitionMeters, dist);
+  }
+
+  function sampleAt(
+    point: THREE.Vector3 | [number, number, number],
+    out?: IrradianceSample,
+  ): IrradianceSample {
+    const result = out ?? createEmptyIrradianceSample();
+    if (Array.isArray(point)) {
+      tmpQueryPos.set(point[0], point[1], point[2]);
+    } else {
+      tmpQueryPos.copy(point);
+    }
+
+    const u =
+      nx === 1 || Math.abs(spanX) < 1e-6
+        ? 0
+        : THREE.MathUtils.clamp((tmpQueryPos.x - bounds.min.x) / spanX, 0, 1) * (nx - 1);
+    const v =
+      ny === 1 || Math.abs(spanY) < 1e-6
+        ? 0
+        : THREE.MathUtils.clamp((tmpQueryPos.y - bounds.min.y) / spanY, 0, 1) * (ny - 1);
+    const w =
+      nz === 1 || Math.abs(spanZ) < 1e-6
+        ? 0
+        : THREE.MathUtils.clamp((tmpQueryPos.z - bounds.min.z) / spanZ, 0, 1) * (nz - 1);
+
+    const x0 = Math.floor(u);
+    const x1 = Math.min(nx - 1, x0 + 1);
+    const tx = u - x0;
+
+    const y0 = Math.floor(v);
+    const y1 = Math.min(ny - 1, y0 + 1);
+    const ty = v - y0;
+
+    const z0 = Math.floor(w);
+    const z1 = Math.min(nz - 1, z0 + 1);
+    const tz = w - z0;
+
+    const wx0 = 1 - tx;
+    const wy0 = 1 - ty;
+    const wz0 = 1 - tz;
+
+    const corners: Array<[GridNodeIrradiance, number]> = [
+      [nodes[nodeIndex(x0, y0, z0)], wx0 * wy0 * wz0],
+      [nodes[nodeIndex(x1, y0, z0)], tx * wy0 * wz0],
+      [nodes[nodeIndex(x0, y1, z0)], wx0 * ty * wz0],
+      [nodes[nodeIndex(x1, y1, z0)], tx * ty * wz0],
+      [nodes[nodeIndex(x0, y0, z1)], wx0 * wy0 * tz],
+      [nodes[nodeIndex(x1, y0, z1)], tx * wy0 * tz],
+      [nodes[nodeIndex(x0, y1, z1)], wx0 * ty * tz],
+      [nodes[nodeIndex(x1, y1, z1)], tx * ty * tz],
+    ];
+
+    let avgR = 0;
+    let avgG = 0;
+    let avgB = 0;
+    let upR = 0;
+    let upG = 0;
+    let upB = 0;
+    let downR = 0;
+    let downG = 0;
+    let downB = 0;
+
+    result.sh.zero();
+
+    for (let i = 0; i < corners.length; i++) {
+      const [node, weight] = corners[i];
+      if (weight <= 0) continue;
+      avgR += node.average.r * weight;
+      avgG += node.average.g * weight;
+      avgB += node.average.b * weight;
+      upR += node.up.r * weight;
+      upG += node.up.g * weight;
+      upB += node.up.b * weight;
+      downR += node.down.r * weight;
+      downG += node.down.g * weight;
+      downB += node.down.b * weight;
+
+      for (let m = 0; m < 9; m++) {
+        result.sh.coefficients[m].addScaledVector(node.sh.coefficients[m], weight);
+      }
+    }
+
+    result.average.setRGB(avgR, avgG, avgB);
+    result.up.setRGB(upR, upG, upB);
+    result.down.setRGB(downR, downG, downB);
+    result.weight = computeVolumeWeight(tmpQueryPos);
+    return result;
+  }
+
+  function update(
+    cameraOrPos?: THREE.Camera | THREE.Object3D | THREE.Vector3 | [number, number, number],
+  ): IrradianceSample {
+    if (disposed) {
+      return createEmptyIrradianceSample();
+    }
+
+    if (!cameraOrPos) {
+      stage.camera.getWorldPosition(tmpQueryPos);
+    } else if (Array.isArray(cameraOrPos)) {
+      tmpQueryPos.set(cameraOrPos[0], cameraOrPos[1], cameraOrPos[2]);
+    } else if ((cameraOrPos as THREE.Vector3).isVector3) {
+      tmpQueryPos.copy(cameraOrPos as THREE.Vector3);
+    } else {
+      (cameraOrPos as THREE.Object3D).getWorldPosition(tmpQueryPos);
+    }
+
+    sampleAt(tmpQueryPos, tmpSample);
+
+    if (bounceLight) {
+      bounceLight.color.copy(tmpSample.up);
+      bounceLight.groundColor.copy(tmpSample.down);
+      bounceLight.intensity = bounceIntensity * tmpSample.weight;
+    }
+
+    return cloneIrradianceSample(tmpSample);
+  }
+
+  function createDebugHelpers(): THREE.Group {
+    const group = new THREE.Group();
+    group.name = 'stageblock_irradiance_grid_helpers';
+    group.userData.stageblock = {
+      role: 'atmosphere',
+      allowFloat: true,
+      allowOverlap: true,
+      excludeFromGtao: true,
+      excludeFromProbes: true,
+    };
+
+    const geo = new THREE.SphereGeometry(0.18, 14, 10);
+    helperGeometries.push(geo);
+
+    for (let i = 0; i < probeCount; i++) {
+      tmpColor.copy(nodes[i].average);
+      const mat = new THREE.MeshBasicMaterial({ color: tmpColor });
+      helperMaterials.push(mat);
+
+      const sphere = new THREE.Mesh(geo, mat);
+      sphere.name = `stageblock_irradiance_node_${i}`;
+      sphere.position.copy(probePositions[i]);
+      sphere.castShadow = false;
+      sphere.receiveShadow = false;
+      sphere.userData.stageblock = {
+        role: 'atmosphere',
+        allowFloat: true,
+        allowOverlap: true,
+        excludeFromGtao: true,
+        excludeFromProbes: true,
+      };
+      group.add(sphere);
+    }
+
+    helperGroups.push(group);
+    return group;
+  }
+
+  if (opts.autoBake === true) {
+    bake();
+  }
+
+  function dispose(): void {
+    if (disposed) return;
+    disposed = true;
+
+    if (bounceLight) {
+      if (ownsBounceLight) {
+        bounceLight.removeFromParent();
+        bounceLight.dispose();
+      } else if (savedExternalBounce) {
+        bounceLight.color.copy(savedExternalBounce.color);
+        bounceLight.groundColor.copy(savedExternalBounce.groundColor);
+        bounceLight.intensity = savedExternalBounce.intensity;
+      }
+    }
+
+    for (let i = 0; i < helperGroups.length; i++) {
+      helperGroups[i].removeFromParent();
+    }
+    helperGroups.length = 0;
+    for (let i = 0; i < helperGeometries.length; i++) {
+      helperGeometries[i].dispose();
+    }
+    helperGeometries.length = 0;
+    for (let i = 0; i < helperMaterials.length; i++) {
+      helperMaterials[i].dispose();
+    }
+    helperMaterials.length = 0;
+
+    cubeRT.dispose();
+  }
+
+  return {
+    bounds,
+    counts,
+    probeCount,
+    probePositions,
+    bounceLight,
+    get baked() {
+      return baked;
+    },
+    bake,
+    sampleAt,
+    update,
+    createDebugHelpers,
+    dispose,
+  };
+}

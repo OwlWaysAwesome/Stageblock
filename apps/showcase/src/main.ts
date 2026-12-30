@@ -12,8 +12,8 @@ import {
 
 type ViewMode = 'compare' | 'live' | 'sheet';
 type TrackId = 'baseline' | 'stageblock';
-type V09ViewerMode = 'card' | 'live' | 'sheet';
-type V10ViewerMode = 'card' | 'live' | 'sheet';
+type V09ViewerMode = 'card' | 'live' | 'sheet' | 'studio';
+type V10ViewerMode = 'card' | 'live' | 'sheet' | 'studio';
 
 interface AppState {
   sceneId: SceneId;
@@ -41,24 +41,54 @@ const state: AppState = {
 
 const V10_DEMO_URL = './demos/v10-geo-showcase/index.html';
 const V10_SHEET_URL = './demos/v10-geo-showcase/index.html?lens=sheet';
+const V10_STUDIO_URL = './demos/v10-geo-showcase/index.html?lens=studio';
 const V10_WEBGPU_URL = './demos/v10-geo-showcase/index.html?renderer=webgpu';
 
+const V30_HIGHLIGHTS = [
+  {
+    kicker: 'Scene IR + Embed',
+    title: 'scene.ts & <stageblock-viewer>',
+    detail: 'Declarative scene.stageblock.json specs, <100ms live JSON patching, GLB/bundle export, and 3-line Web Component embedding.',
+  },
+  {
+    kicker: 'Live Inspector',
+    title: '?lens=studio & G-Buffers',
+    detail: 'Click-to-pick transform/material/sky drawer, Copy Patch JSON, depth/normals/albedo/roughness passes, and 15-axis SAT OBB checks.',
+  },
+  {
+    kicker: 'WebGPU & Shaders',
+    title: 'TSL Parity + shaderHook.ts',
+    detail: 'Composable hook chaining across all blocks, full TSL PBR weathering + post-FX, and async Blob-worker SH Gaussian Splats.',
+  },
+  {
+    kicker: 'AI Brain v2',
+    title: '20 MCP Tools + 4 Resources',
+    detail: 'Warm-CDP query_scene/patch_scene/inspect_entity, SSIM + Sobel IoU + CIELAB diff heatmaps, executable blueprints, and multi-provider PBR.',
+  },
+  {
+    kicker: 'Living Worlds & GIS',
+    title: '25 Blocks + Layout v3',
+    detail: 'Spatial WebAudio, camera sequencer, chunk streaming, OSM pitched roofs/facades, Voronoi caustics, SH irradiance grids, and createSurfaceIndex.',
+  },
+];
+
 const V10_FEATURES = [
-  { name: 'stageblock mcp', detail: 'Stdio JSON-RPC server exposing all 8 tools + inline PNG screenshots' },
-  { name: 'fetch-geo + tiles.ts', detail: 'Keyless OSM buildings/roads + Terrarium DEM + optional 3D Tiles fallback' },
-  { name: 'webgpu.ts + TSL', detail: 'Opt-in three/webgpu forward stage + createTslPbrMaterial (?renderer=webgpu)' },
-  { name: 'geo.ts + audit()', detail: 'Grounded Civic Monument inside 16-building city plaza (0 float, 0 overlap)' },
+  { name: 'stageblock mcp', detail: 'Stdio JSON-RPC v2 server exposing 20 tools + 4 Resources + warm-CDP live PNGs' },
+  { name: 'fetch-geo + tiles.ts', detail: 'Keyless OSM pitched roofs & procedural facades + Terrarium DEM + road curbs' },
+  { name: 'webgpu.ts + TSL', detail: 'Opt-in three/webgpu forward stage + full TSL weathering & post-FX (?renderer=webgpu)' },
+  { name: 'geo.ts + audit()', detail: 'Grounded Civic Monument inside 16-building city plaza (0 float, 0 SAT OBB overlap)' },
 ];
 
 const V09_DEMO_URL = './demos/v09-living-world/index.html';
 const V09_SHEET_URL = './demos/v09-living-world/index.html?lens=sheet';
+const V09_STUDIO_URL = './demos/v09-living-world/index.html?lens=studio';
 
 const V09_FEATURES = [
   { name: 'terrain.ts', detail: '4-layer splatmap + spline-carved river gorge & plateau' },
-  { name: 'water.ts', detail: 'Spline rivers + waterfall cascade + plunge pool foam' },
-  { name: 'sky.ts', detail: 'Golden-hour Rayleigh/Mie sky + animated volumetric clouds' },
-  { name: 'csm.ts', detail: '3-cascade directional shadows chained to sky.sunLight' },
-  { name: 'probes.ts', detail: 'Sanctuary interior reflection probe + bounce light' },
+  { name: 'water.ts', detail: 'Spline rivers, waterfall cascade, Voronoi caustics & Beer-Lambert absorption' },
+  { name: 'sky.ts', detail: 'Deep cobalt-to-amber twilight sky + animated volumetric clouds & dust shafts' },
+  { name: 'csm.ts', detail: '3-cascade directional shadows chained safely via shaderHook.ts' },
+  { name: 'probes.ts', detail: 'Interior reflection probes + 3D SH irradiance bounce grid' },
   { name: 'fx.ts', detail: 'GPU instanced waterfall spray, fireflies & drifting leaves' },
   { name: 'stage.ts', detail: 'Linear-HDR Depth of Field + Kodak-Warm 3D LUT + KTX2' },
 ];
@@ -66,27 +96,27 @@ const V09_FEATURES = [
 const WORKFLOW_STEPS = [
   {
     num: '01',
-    name: 'Init',
-    desc: 'Scaffold pure TypeScript Stage Kit modules into your project and wire Three.js Vite deduplication.',
-    cmd: 'npx stageblock init --install-skill && npx stageblock add --all',
+    name: 'Init & Sync',
+    desc: 'Scaffold all 25 pure TypeScript Stage Kit modules (including Scene IR, Audio, Sequencer, World, and Viewer) and keep them drift-free.',
+    cmd: 'npx stageblock init --install-skill && npx stageblock add --all && npx stageblock sync',
   },
   {
     num: '02',
-    name: 'Fetch',
-    desc: 'Pull CC0 HDRIs, 1K WebP PBR maps, and Meshopt-decimated GLBs inside a strict download budget.',
-    cmd: 'npx stageblock fetch "overcast coastal sky" --type hdri --out assets',
+    name: 'Generate & Fetch',
+    desc: 'Synthesize cached multi-provider PBR materials with semantic roughness priors, keyless EZ-Tree forests, or OSM + DEM city blocks.',
+    cmd: 'npx stageblock generate-pbr "weathered limestone plinth" --provider auto --out public/assets --json',
   },
   {
     num: '03',
-    name: 'Layout',
-    desc: 'Ground hero props semantically on terrain slopes, fit shadow frustums tightly, and guard camera orbit.',
-    cmd: 'place(cairn).on(terrain, { sink: 0.02, role: "hero" }); fitShadowFrustum(rig.sunLight, [cairn]);',
+    name: 'Layout v3',
+    desc: 'Accelerate terrain queries via createSurfaceIndex, ground wide props with 5-point corner footprints, and distribute along splines.',
+    cmd: 'place(bench).on(terrain, { footprint: "corners", surfaceIndex }); distributeAlong(lamp, road, { spacing: 12 });',
   },
   {
     num: '04',
-    name: 'Audit',
-    desc: 'Inspect Hero, Clay, Top, Front, and Side panels plus spatial floating, overlap, and FPS telemetry.',
-    cmd: 'attachDirectorLens(stage, { heroRoot }); window.__stageblock.audit();',
+    name: 'Inspect & Patch',
+    desc: 'Audit with G-buffer views, executable blueprints, 3-panel perceptual diff heatmaps, or live ?lens=studio / MCP patch_scene.',
+    cmd: 'npx stageblock inspect --url http://localhost:4173/ --views hero,sheet,depth,normals --blueprint .stageblock/blueprint.json',
   },
 ];
 
@@ -159,16 +189,26 @@ function buildPageSkeleton(): void {
     `;
   }).join('');
 
+  const v30HighlightsHtml = V30_HIGHLIGHTS.map(
+    (item) => `
+      <div class="agg-cell">
+        <div class="agg-label">${item.kicker}</div>
+        <div class="agg-value is-amber" style="font-size:15px;">${item.title}</div>
+        <div class="agg-detail">${item.detail}</div>
+      </div>
+    `,
+  ).join('');
+
   appRoot!.innerHTML = `
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand">
           <span class="brand-dot" aria-hidden="true"></span>
           <span>Stageblock</span>
-          <span class="version-pill">v1.0.0</span>
+          <span class="version-pill">v3.0.0</span>
         </div>
         <div class="topbar-right">
-          <span class="topbar-tagline">Stageblock MCP · Real-World GIS · Opt-In WebGPU/TSL · Director Lens</span>
+          <span class="topbar-tagline">25 Stage Kit Blocks · 20 MCP Tools + 4 Resources · ?lens=studio · WebGPU/TSL</span>
           <button type="button" class="install-pill" data-copy-text="npm i stageblock">
             <span>npm i stageblock</span>
             <span class="install-pill-action">Copy</span>
@@ -207,18 +247,61 @@ function buildPageSkeleton(): void {
         <div class="telemetry-strip" id="telemetry-strip"></div>
       </section>
 
+      <section class="section-block" aria-labelledby="v30-heading">
+        <div class="section-head">
+          <div>
+            <p class="section-kicker">Stageblock v3.0 · AI-Native Live 3D World Engine</p>
+            <h2 class="section-title" id="v30-heading">Five Compounding v3.0 Upgrades</h2>
+          </div>
+          <div class="mode-controls">
+            <a
+              class="copy-btn"
+              href="${V10_STUDIO_URL}"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="display:inline-flex;align-items:center;text-decoration:none;"
+            >
+              Launch ?lens=studio
+            </a>
+            <a
+              class="copy-btn"
+              href="${V10_WEBGPU_URL}"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="display:inline-flex;align-items:center;text-decoration:none;"
+            >
+              Try ?renderer=webgpu
+            </a>
+          </div>
+        </div>
+
+        <div class="aggregate-strip" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr));">
+          ${v30HighlightsHtml}
+        </div>
+      </section>
+
       <section class="section-block" aria-labelledby="v10-heading">
         <div class="section-head">
           <div>
-            <p class="section-kicker">v1.0 Real-World GIS + Stageblock MCP + WebGPU/TSL</p>
+            <p class="section-kicker">v3.0 Real-World GIS + Stageblock MCP v2 + WebGPU/TSL</p>
             <h2 class="section-title" id="v10-heading">Civic Plaza — OSM + DEM City Context &amp; Opt-In WebGPU</h2>
           </div>
           <div class="mode-controls">
-            <div class="segmented" id="v10-mode-switch" role="tablist" aria-label="v1.0 Geo Showcase Modes">
+            <div class="segmented" id="v10-mode-switch" role="tablist" aria-label="v3.0 Geo Showcase Modes">
               <button type="button" class="mode-btn is-active" data-v10-mode="card">Overview</button>
               <button type="button" class="mode-btn" data-v10-mode="live">Live 3D</button>
               <button type="button" class="mode-btn" data-v10-mode="sheet">Director Sheet</button>
+              <button type="button" class="mode-btn" data-v10-mode="studio">Studio</button>
             </div>
+            <a
+              class="copy-btn"
+              href="${V10_STUDIO_URL}"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="display:inline-flex;align-items:center;text-decoration:none;"
+            >
+              ?lens=studio
+            </a>
             <a
               class="copy-btn"
               href="${V10_WEBGPU_URL}"
@@ -256,7 +339,7 @@ function buildPageSkeleton(): void {
             </div>
             <div class="telemetry-item">
               <span class="telemetry-k">MCP Server</span>
-              <span class="telemetry-v">8 Stdio Tools + Inline PNGs</span>
+              <span class="telemetry-v">20 Tools + 4 Resources</span>
             </div>
             <div class="telemetry-item">
               <span class="telemetry-k">Payload</span>
@@ -273,14 +356,24 @@ function buildPageSkeleton(): void {
         <div class="section-head">
           <div>
             <p class="section-kicker">v0.9 Living Worlds &amp; Studio Lighting</p>
-            <h2 class="section-title" id="v09-heading">Cascading Sanctuary — All 7 v0.9 Modules Live</h2>
+            <h2 class="section-title" id="v09-heading">Cascading Sanctuary — Living World Modules Live</h2>
           </div>
           <div class="mode-controls">
             <div class="segmented" id="v09-mode-switch" role="tablist" aria-label="v0.9 Living World Modes">
               <button type="button" class="mode-btn is-active" data-v09-mode="card">Overview</button>
               <button type="button" class="mode-btn" data-v09-mode="live">Live 3D</button>
               <button type="button" class="mode-btn" data-v09-mode="sheet">Director Sheet</button>
+              <button type="button" class="mode-btn" data-v09-mode="studio">Studio</button>
             </div>
+            <a
+              class="copy-btn"
+              href="${V09_STUDIO_URL}"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="display:inline-flex;align-items:center;text-decoration:none;"
+            >
+              ?lens=studio
+            </a>
             <a
               class="copy-btn"
               href="${V09_DEMO_URL}"
@@ -301,7 +394,7 @@ function buildPageSkeleton(): void {
           <div class="telemetry-items">
             <div class="telemetry-item">
               <span class="telemetry-k">Stack</span>
-              <span class="telemetry-v is-amber">7 v0.9 Modules</span>
+              <span class="telemetry-v is-amber">25 Stage Kit Blocks</span>
             </div>
             <div class="telemetry-item">
               <span class="telemetry-k">Shadows</span>
@@ -317,7 +410,7 @@ function buildPageSkeleton(): void {
             </div>
           </div>
           <div class="telemetry-takeaway">
-            Interactive starter scene built with Stageblock v0.9 Stage Kit modules
+            Interactive starter scene built with Stageblock Stage Kit modules
           </div>
         </div>
       </section>
@@ -449,13 +542,13 @@ function buildPageSkeleton(): void {
             <p class="section-kicker">Agent Workflow</p>
             <h2 class="section-title" id="workflow-heading">Four Steps From Empty Repo to Verified Scene</h2>
           </div>
-          <p class="section-note">Zero runtime CAD WASM · Copy-in Stage Kit modules</p>
+          <p class="section-note">Zero runtime npm deps outside three · 25 Copy-In Stage Kit Modules</p>
         </div>
         <div class="workflow-list">${workflowHtml}</div>
       </section>
 
       <footer class="footer">
-        <span>Stageblock v1.0.0 · MIT License</span>
+        <span>Stageblock v3.0.0 · MIT License</span>
         <span>All benchmark telemetry imported directly from audited showdown JSON logs</span>
       </footer>
     </main>
@@ -763,6 +856,11 @@ function renderV09Section(): void {
     return;
   }
 
+  if (state.v09Mode === 'studio') {
+    bodyEl.appendChild(createLivePane('Director Studio (?lens=studio)', V09_STUDIO_URL, true));
+    return;
+  }
+
   const card = document.createElement('div');
   card.style.cssText = [
     'width:100%',
@@ -781,20 +879,23 @@ function renderV09Section(): void {
   topRow.innerHTML = `
     <div style="max-width:620px;">
       <div style="font-family:var(--font-mono);font-size:11px;color:var(--amber);letter-spacing:0.08em;text-transform:uppercase;margin-bottom:6px;">
-        Interactive v0.9 Starter Showcase
+        Interactive Living World Showcase
       </div>
       <h3 style="margin:0 0 8px;font-size:clamp(18px,2vw,24px);letter-spacing:-0.02em;">
         Cascading Sanctuary · Golden-Hour Living World
       </h3>
       <p style="margin:0;font-size:13.5px;line-height:1.5;color:var(--text-muted);">
-        Exercises all 7 Stageblock v0.9 capabilities in one scene: spline-carved 4-layer splatmap terrain,
-        ballistic waterfall &amp; plunge pool, volumetric drifting clouds, 3-cascade CSM shadows,
-        sanctuary interior reflection probe, GPU particles, and linear-HDR DOF + Kodak-Warm 3D LUT.
+        Exercises spline-carved 4-layer splatmap terrain, ballistic waterfall &amp; plunge pool,
+        volumetric drifting clouds, 3-cascade CSM shadows, interior reflection probes, GPU particles,
+        and linear-HDR DOF + Kodak-Warm 3D LUT in a single scene.
       </p>
     </div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
       <button type="button" class="mode-btn is-active" data-v09-launch="live" style="height:34px;padding:0 16px;border-radius:9px;">
         Launch Live 3D World
+      </button>
+      <button type="button" class="copy-btn" data-v09-launch="studio" style="height:34px;">
+        Open ?lens=studio
       </button>
       <button type="button" class="copy-btn" data-v09-launch="sheet" style="height:34px;">
         Inspect ?lens=sheet
@@ -836,12 +937,17 @@ function renderV10Section(): void {
   }
 
   if (state.v10Mode === 'live') {
-    bodyEl.appendChild(createLivePane('v1.0 Civic Plaza GIS', V10_DEMO_URL, true));
+    bodyEl.appendChild(createLivePane('Civic Plaza GIS', V10_DEMO_URL, true));
     return;
   }
 
   if (state.v10Mode === 'sheet') {
-    bodyEl.appendChild(createLivePane('v1.0 Director Lens (?lens=sheet)', V10_SHEET_URL, true));
+    bodyEl.appendChild(createLivePane('Director Lens (?lens=sheet)', V10_SHEET_URL, true));
+    return;
+  }
+
+  if (state.v10Mode === 'studio') {
+    bodyEl.appendChild(createLivePane('Director Studio (?lens=studio)', V10_STUDIO_URL, true));
     return;
   }
 
@@ -863,7 +969,7 @@ function renderV10Section(): void {
   topRow.innerHTML = `
     <div style="max-width:640px;">
       <div style="font-family:var(--font-mono);font-size:11px;color:var(--amber);letter-spacing:0.08em;text-transform:uppercase;margin-bottom:6px;">
-        Interactive v1.0 Real-World GIS + WebGPU Showcase
+        Interactive v3.0 Real-World GIS + WebGPU Showcase
       </div>
       <h3 style="margin:0 0 8px;font-size:clamp(18px,2vw,24px);letter-spacing:-0.02em;">
         Civic Plaza · Keyless OSM + DEM Context &amp; Dual WebGL2 / WebGPU Forward Stage
@@ -871,12 +977,16 @@ function renderV10Section(): void {
       <p style="margin:0;font-size:13.5px;line-height:1.5;color:var(--text-muted);">
         Grounds a sculpted marble &amp; bronze Civic Monument inside a 33&times;33 hillside DEM terrain,
         16 surrounding OpenStreetMap buildings, road network, and reflecting basin via <code>tiles.ts</code>,
-        with opt-in <code>three/webgpu</code> + TSL node materials via <code>?renderer=webgpu</code>.
+        with opt-in <code>three/webgpu</code> + TSL weathering &amp; post-FX via <code>?renderer=webgpu</code>
+        and interactive picking via <code>?lens=studio</code>.
       </p>
     </div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
       <button type="button" class="mode-btn is-active" data-v10-launch="live" style="height:34px;padding:0 16px;border-radius:9px;">
         Launch Live 3D World
+      </button>
+      <button type="button" class="copy-btn" data-v10-launch="studio" style="height:34px;">
+        Open ?lens=studio
       </button>
       <button type="button" class="copy-btn" data-v10-launch="sheet" style="height:34px;">
         Inspect ?lens=sheet

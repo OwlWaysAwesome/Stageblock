@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { appendShaderHook } from './shaderHook';
 
 export type MaterialRecipeKind =
   | 'glazed-candy'
@@ -66,30 +67,6 @@ export interface MaterialRecipeOptions {
   subsurface?: boolean | SubsurfaceWrapOptions;
   /** Optional sugar glitter micro-flake override (`false` disables recipe default sparkle). */
   sparkle?: boolean | SugarSparkleOptions;
-}
-
-function appendCompileHook(
-  material: THREE.Material,
-  cacheTag: string,
-  applyShader: (shader: THREE.WebGLProgramParametersWithUniforms) => void,
-): void {
-  const prevCompile = material.onBeforeCompile;
-  const hasPrevKey =
-    material.customProgramCacheKey !== THREE.Material.prototype.customProgramCacheKey;
-  const prevKey = hasPrevKey ? material.customProgramCacheKey.bind(material) : null;
-
-  material.customProgramCacheKey = () => {
-    const base = prevKey ? prevKey() : '';
-    return base ? `${base}|${cacheTag}` : cacheTag;
-  };
-
-  material.onBeforeCompile = (shader, renderer) => {
-    if (prevCompile) {
-      prevCompile.call(material, shader, renderer);
-    }
-    applyShader(shader);
-  };
-  material.needsUpdate = true;
 }
 
 function injectSharedWorldVaryings(shader: THREE.WebGLProgramParametersWithUniforms): void {
@@ -160,7 +137,7 @@ export function applySubsurfaceWrap<
     uSbSssLightDir: { value: lightDir },
   };
 
-  appendCompileHook(material, 'sb_mat_sss_v1', (shader) => {
+  appendShaderHook(material, 'sb_mat_sss_v1', (shader) => {
     injectSharedWorldVaryings(shader);
     Object.assign(shader.uniforms, uniforms);
 
@@ -215,7 +192,7 @@ export function applySugarSparkle<
     uSbSparkleSharpness: { value: sharpness },
   };
 
-  appendCompileHook(material, 'sb_mat_sparkle_v1', (shader) => {
+  appendShaderHook(material, 'sb_mat_sparkle_v1', (shader) => {
     injectSharedWorldVaryings(shader);
     Object.assign(shader.uniforms, uniforms);
 

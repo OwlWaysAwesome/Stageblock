@@ -5,6 +5,74 @@ const SH_C0 = 0.28209479177387814;
 const SPZ_COLOR_SCALE = 0.15;
 const SPLATS_PER_ROW = 256; // 256 * 4 = 1024 RGBA32F texels wide (WebGL2 safe even on 2048px GPUs)
 const TEX_WIDTH = SPLATS_PER_ROW * 4;
+const SH1_TEX_WIDTH = SPLATS_PER_ROW * 3;
+const ASYNC_SORT_DEFAULT_MIN_COUNT = 8192;
+
+const SPLAT_SORT_WORKER_SOURCE = `
+let count = 0;
+let positions = null;
+const BUCKETS = 65536;
+const counts = new Uint32Array(BUCKETS);
+let depths = null;
+let buckets = null;
+
+self.onmessage = function(ev) {
+  const msg = ev.data;
+  if (!msg) return;
+  if (msg.type === 'init') {
+    count = msg.count | 0;
+    positions = new Float32Array(msg.positions);
+    depths = new Float32Array(count);
+    buckets = new Uint16Array(count);
+    return;
+  }
+  if (msg.type === 'sort') {
+    if (!positions || count <= 1) return;
+    const m20 = msg.m20;
+    const m21 = msg.m21;
+    const m22 = msg.m22;
+    const m23 = msg.m23;
+    const out = msg.outBuffer ? new Float32Array(msg.outBuffer) : new Float32Array(count);
+
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < count; i++) {
+      const p3 = i * 3;
+      const z = m20 * positions[p3] + m21 * positions[p3 + 1] + m22 * positions[p3 + 2] + m23;
+      depths[i] = z;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+
+    const span = maxZ - minZ;
+    const invSpan = span > 1e-6 ? 65535 / span : 0;
+    counts.fill(0);
+
+    for (let i = 0; i < count; i++) {
+      const b = Math.max(0, Math.min(65535, ((depths[i] - minZ) * invSpan) | 0));
+      buckets[i] = b;
+      counts[b]++;
+    }
+
+    let running = 0;
+    for (let b = 0; b < BUCKETS; b++) {
+      const c = counts[b];
+      counts[b] = running;
+      running += c;
+    }
+
+    for (let i = 0; i < count; i++) {
+      const dst = counts[buckets[i]]++;
+      out[dst] = i;
+    }
+
+    self.postMessage(
+      { type: 'sorted', generation: msg.generation, indices: out.buffer },
+      [out.buffer]
+    );
+  }
+};
+`;
 
 export interface SplatAssetManifest {
   id: string;
@@ -41,6 +109,14 @@ export interface ParsedSplatData {
   rotations: Float32Array;
   /** Interleaved sRGB RGBA bytes (`count * 4`). */
   colors: Uint8Array;
+  /** Spherical harmonics degree decoded from the payload (`0`–`3`; default `0`). */
+  shDegree?: number;
+  /**
+   * Interleaved floating-point SH coefficients in `[-1, 1]` (`count * shDim * 3`,
+   * where `shDim = 3` for degree 1, `8` for degree 2, `15` for degree 3).
+   * Present when `shDegree >= 1`.
+   */
+  shCoeffs?: Float32Array;
 }
 
 export interface GaussianSplatOptions {
@@ -52,6 +128,14 @@ export interface GaussianSplatOptions {
   maxPixelRadius?: number;
   /** Enable hardware depth testing against opaque PBR meshes (default `true`). */
   depthTest?: boolean;
+  /**
+   * Offload back-to-front 16-bit counting sort to a zero-dependency inline `Blob` Web Worker
+   * using transferable `ArrayBuffer` ping-ponging (default `true` in browsers when
+   * `typeof Worker !== 'undefined' && count >= 8192`).
+   * Synchronous sorting is always used when `update(camera, /* force *\/ true)` is called so
+   * `stage.renderFrame(timeSec)` recordings remain 100% deterministic.
+   */
+  asyncSort?: boolean;
   /** Stageblock role tag for Director's Lens & `@stageblock/layout` (default `'prop'`). */
   role?: 'hero' | 'support' | 'prop' | 'foliage' | 'terrain' | 'water' | 'collider' | 'atmosphere';
   /** Allow floating in Director's Lens grounding audit (default `false`; set `true` for sky/horizon backdrops). */
@@ -76,8 +160,14 @@ export interface GaussianSplatHandle {
   material: THREE.ShaderMaterial;
   geometry: THREE.InstancedBufferGeometry;
   dataTexture: THREE.DataTexture;
+  /** Optional SH band-1 DataTexture created when `shDegree >= 1`. */
+  sh1Texture?: THREE.DataTexture | null;
   /** Number of rendered Gaussian splats. */
   count: number;
+  /** Active Spherical Harmonics degree (`0` when DC-only, `1`–`3` when SH coefficients were supplied). */
+  shDegree?: number;
+  /** Whether background Web Worker sorting is active for interactive camera updates. */
+  isAsyncSorting?: boolean;
   /** Exact local-space bounding box of the splat cloud. */
   boundingBox: THREE.Box3;
   /** Parsed manifest when loaded via `loadSplat('*.manifest.json')`. */
@@ -85,12 +175,12 @@ export interface GaussianSplatHandle {
   /**
    * Re-sorts splats back-to-front relative to `camera`.
    * Automatically throttled when camera view direction & position barely changed unless `force = true`
-   * (pass `force = true` inside deterministic `stage.renderFrame()` offline recordings).
+   * (pass `force = true` inside deterministic `stage.renderFrame()` offline recordings — always runs synchronously).
    */
   update: (camera: THREE.Camera, force?: boolean) => boolean;
   /** Adjust global opacity at runtime. */
   setOpacity: (opacity: number) => void;
-  /** Release GPU geometry, DataTexture, and ShaderMaterial. */
+  /** Release GPU geometry, DataTexture(s), ShaderMaterial, and terminate any async sort worker. */
   dispose: () => void;
 }
 
@@ -176,6 +266,8 @@ export async function decodeSpzBuffer(input: Uint8Array): Promise<ParsedSplatDat
   const scaleBytes = raw.subarray(offset, offset + count * 3);
   offset += count * 3;
   const rotBytes = raw.subarray(offset, offset + count * rotBytesPerPoint);
+  offset += count * rotBytesPerPoint;
+  const shBytes = shDim > 0 ? raw.subarray(offset, offset + count * shDim * 3) : null;
 
   const positions = new Float32Array(count * 3);
   const scales = new Float32Array(count * 3);
@@ -246,7 +338,25 @@ export async function decodeSpzBuffer(input: Uint8Array): Promise<ParsedSplatDat
     }
   }
 
-  return { count, positions, scales, rotations, colors };
+  let shCoeffs: Float32Array | undefined;
+  const decodedShDegree = shDim > 0 ? shDegree : 0;
+  if (shBytes && shDim > 0) {
+    const shTotal = count * shDim * 3;
+    shCoeffs = new Float32Array(shTotal);
+    for (let i = 0; i < shTotal; i++) {
+      shCoeffs[i] = (shBytes[i] - 128.0) / 128.0;
+    }
+  }
+
+  return {
+    count,
+    positions,
+    scales,
+    rotations,
+    colors,
+    shDegree: decodedShDegree,
+    ...(shCoeffs ? { shCoeffs } : {}),
+  };
 }
 
 /**
@@ -295,7 +405,7 @@ export function decodeDotSplatBuffer(input: Uint8Array): ParsedSplatData {
     rotations[c4 + 3] = qw / len;
   }
 
-  return { count, positions, scales, rotations, colors };
+  return { count, positions, scales, rotations, colors, shDegree: 0 };
 }
 
 /**
@@ -428,6 +538,62 @@ export function createGaussianSplat(
   dataTexture.generateMipmaps = false;
   dataTexture.needsUpdate = true;
 
+  // Optional SH band-1 DataTexture (only allocated & sampled when shDegree >= 1 -> zero overhead for SH0)
+  const rawShDegree = data.shDegree ?? 0;
+  const rawShDim = shDimForDegree(rawShDegree);
+  const hasSh1 = Boolean(
+    rawShDegree >= 1 &&
+      rawShDim >= 3 &&
+      data.shCoeffs &&
+      data.shCoeffs.length >= count * rawShDim * 3,
+  );
+  const activeShDegree = hasSh1 ? rawShDegree : 0;
+
+  let sh1Texture: THREE.DataTexture | null = null;
+  if (hasSh1 && data.shCoeffs) {
+    const sh1Data = new Float32Array(SH1_TEX_WIDTH * texHeight * 4);
+    const shStride = rawShDim * 3;
+    const coeffs = data.shCoeffs;
+    for (let i = 0; i < count; i++) {
+      const shBase = i * shStride;
+      const row = Math.floor(i / SPLATS_PER_ROW);
+      const col = (i - row * SPLATS_PER_ROW) * 3;
+      const dstBase = (row * SH1_TEX_WIDTH + col) * 4;
+
+      // Slot 0: SH1_0 (band 1, m=-1 -> -y)
+      sh1Data[dstBase] = coeffs[shBase];
+      sh1Data[dstBase + 1] = coeffs[shBase + 1];
+      sh1Data[dstBase + 2] = coeffs[shBase + 2];
+      sh1Data[dstBase + 3] = 0;
+
+      // Slot 1: SH1_1 (band 1, m=0 -> +z)
+      sh1Data[dstBase + 4] = coeffs[shBase + 3];
+      sh1Data[dstBase + 5] = coeffs[shBase + 4];
+      sh1Data[dstBase + 6] = coeffs[shBase + 5];
+      sh1Data[dstBase + 7] = 0;
+
+      // Slot 2: SH1_2 (band 1, m=+1 -> -x)
+      sh1Data[dstBase + 8] = coeffs[shBase + 6];
+      sh1Data[dstBase + 9] = coeffs[shBase + 7];
+      sh1Data[dstBase + 10] = coeffs[shBase + 8];
+      sh1Data[dstBase + 11] = 0;
+    }
+
+    sh1Texture = new THREE.DataTexture(
+      sh1Data,
+      SH1_TEX_WIDTH,
+      texHeight,
+      THREE.RGBAFormat,
+      THREE.FloatType,
+    );
+    sh1Texture.minFilter = THREE.NearestFilter;
+    sh1Texture.magFilter = THREE.NearestFilter;
+    sh1Texture.wrapS = THREE.ClampToEdgeWrapping;
+    sh1Texture.wrapT = THREE.ClampToEdgeWrapping;
+    sh1Texture.generateMipmaps = false;
+    sh1Texture.needsUpdate = true;
+  }
+
   // Base instanced unit quad [-1..1]^2
   const quadPositions = new Float32Array([
     -1, -1, 0,
@@ -458,8 +624,46 @@ export function createGaussianSplat(
     uViewport: { value: new THREE.Vector2(1280, 720) },
     uOpacity: { value: opacity },
     uMaxPixelRadius: { value: maxPixelRadius },
+    ...(sh1Texture
+      ? {
+          uSplatSh1Tex: { value: sh1Texture },
+          uSh1TexSize: { value: new THREE.Vector2(SH1_TEX_WIDTH, texHeight) },
+        }
+      : {}),
     ...(opts.fogUniforms ?? {}),
   };
+
+  const sh1VertexDecls = hasSh1
+    ? /* glsl */ `
+      uniform sampler2D uSplatSh1Tex;
+      uniform vec2 uSh1TexSize;
+
+      vec3 fetchSplatSh1(float splatIdx, float slot) {
+        float row = floor(splatIdx / ${SPLATS_PER_ROW.toFixed(1)});
+        float col = (splatIdx - row * ${SPLATS_PER_ROW.toFixed(1)}) * 3.0 + slot;
+        vec2 uv = vec2((col + 0.5) / uSh1TexSize.x, (row + 0.5) / uSh1TexSize.y);
+        return texture2D(uSplatSh1Tex, uv).rgb;
+      }`
+    : '';
+
+  const sh1ColorEval = hasSh1
+    ? /* glsl */ `
+        vec3 sh1_0 = fetchSplatSh1(aSplatIndex, 0.0);
+        vec3 sh1_1 = fetchSplatSh1(aSplatIndex, 1.0);
+        vec3 sh1_2 = fetchSplatSh1(aSplatIndex, 2.0);
+        vec3 viewW = worldPos - cameraPosition;
+        vec3 localView = vec3(
+          dot(modelMatrix[0].xyz, viewW),
+          dot(modelMatrix[1].xyz, viewW),
+          dot(modelMatrix[2].xyz, viewW)
+        );
+        float lvLen = length(localView);
+        vec3 shDir = lvLen > 1e-6 ? (localView / lvLen) : vec3(0.0, 0.0, -1.0);
+        vec3 shDelta = 0.4886025119 * (-shDir.y * sh1_0 + shDir.z * sh1_1 - shDir.x * sh1_2);
+        vec3 baseSrgb = pow(max(t3.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+        vec3 shSrgb = max(baseSrgb + shDelta, vec3(0.0));
+        vColor = vec4(pow(shSrgb, vec3(2.2)), t3.a);`
+    : `vColor = t3;`;
 
   const material = new THREE.ShaderMaterial({
     uniforms,
@@ -470,6 +674,7 @@ export function createGaussianSplat(
       uniform vec2 uTexSize;
       uniform vec2 uViewport;
       uniform float uMaxPixelRadius;
+      ${sh1VertexDecls}
 
       varying vec4 vColor;
       varying vec2 vOffset;
@@ -567,9 +772,10 @@ export function createGaussianSplat(
         vec3 ndcCenter = clipCenter.xyz / clipCenter.w;
         gl_Position = vec4(ndcCenter.xy + ndcOffset, ndcCenter.z, 1.0);
 
+        vec3 worldPos = (modelMatrix * vec4(center, 1.0)).xyz;
         vOffset = position.xy * 2.8;
-        vColor = t3;
-        vWorldPos = (modelMatrix * vec4(center, 1.0)).xyz;
+        vWorldPos = worldPos;
+        ${sh1ColorEval}
       }
     `,
     fragmentShader: /* glsl */ `
@@ -627,35 +833,120 @@ export function createGaussianSplat(
   const lastCamPos = new THREE.Vector3(NaN, NaN, NaN);
   const tmpVp = new THREE.Vector4();
   let hasSortedOnce = false;
+  let disposed = false;
 
-  const update = (camera: THREE.Camera, force = false): boolean => {
-    if (count <= 1) return false;
-    camera.updateMatrixWorld();
-    mesh.updateMatrixWorld();
+  // Optional zero-dependency inline Blob Web Worker for off-main-thread counting sort
+  const canUseWorker =
+    count > 1 &&
+    typeof Worker !== 'undefined' &&
+    typeof Blob !== 'undefined' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function';
+  const wantAsyncSort =
+    opts.asyncSort !== undefined
+      ? Boolean(opts.asyncSort) && canUseWorker
+      : canUseWorker && count >= ASYNC_SORT_DEFAULT_MIN_COUNT;
 
-    camera.getWorldDirection(tmpCamDir);
-    camera.getWorldPosition(tmpCamPos);
+  let sortWorker: Worker | null = null;
+  let workerUrl: string | null = null;
+  let workerBusy = false;
+  let sortGeneration = 0;
+  let syncGeneration = 0;
+  let spareIndexBuffer: ArrayBuffer | null = null;
+  let pendingSortRow: [number, number, number, number] | null = null;
 
-    if (
-      !force &&
-      hasSortedOnce &&
-      tmpCamDir.dot(lastCamDir) > 0.9996 &&
-      tmpCamPos.distanceToSquared(lastCamPos) < 0.0004
-    ) {
-      return false;
+  const dispatchWorkerSort = (m20: number, m21: number, m22: number, m23: number): void => {
+    if (!sortWorker || disposed) return;
+    workerBusy = true;
+    const generation = ++sortGeneration;
+    const outBuf = spareIndexBuffer;
+    spareIndexBuffer = null;
+    if (outBuf) {
+      sortWorker.postMessage(
+        { type: 'sort', generation, m20, m21, m22, m23, outBuffer: outBuf },
+        [outBuf],
+      );
+    } else {
+      sortWorker.postMessage({ type: 'sort', generation, m20, m21, m22, m23 });
     }
+  };
 
-    lastCamDir.copy(tmpCamDir);
-    lastCamPos.copy(tmpCamPos);
-    hasSortedOnce = true;
+  if (wantAsyncSort) {
+    try {
+      const blob = new Blob([SPLAT_SORT_WORKER_SOURCE], { type: 'application/javascript' });
+      workerUrl = URL.createObjectURL(blob);
+      sortWorker = new Worker(workerUrl);
+      spareIndexBuffer = new Float32Array(count).buffer;
 
-    tmpMv.multiplyMatrices(camera.matrixWorldInverse, mesh.matrixWorld);
-    const e = tmpMv.elements;
-    const m20 = e[2];
-    const m21 = e[6];
-    const m22 = e[10];
-    const m23 = e[14];
+      const posCopy = new Float32Array(data.positions);
+      sortWorker.postMessage(
+        { type: 'init', count, positions: posCopy.buffer },
+        [posCopy.buffer],
+      );
 
+      sortWorker.onmessage = (
+        ev: MessageEvent<{ type?: string; generation?: number; indices?: ArrayBuffer }>,
+      ) => {
+        if (disposed) return;
+        const msg = ev.data;
+        if (!msg || msg.type !== 'sorted' || !(msg.indices instanceof ArrayBuffer)) {
+          workerBusy = false;
+          return;
+        }
+
+        const gen = msg.generation ?? 0;
+        if (gen < syncGeneration) {
+          // A deterministic synchronous sort superseded this worker result; recycle its buffer.
+          spareIndexBuffer = msg.indices;
+        } else {
+          const prevArr = indexAttr.array as Float32Array;
+          const prevBuf =
+            prevArr.buffer instanceof ArrayBuffer &&
+            prevArr.byteOffset === 0 &&
+            prevArr.byteLength === prevArr.buffer.byteLength
+              ? prevArr.buffer
+              : null;
+          indexAttr.array = new Float32Array(msg.indices);
+          indexAttr.needsUpdate = true;
+          spareIndexBuffer = prevBuf;
+        }
+
+        if (pendingSortRow) {
+          const [p20, p21, p22, p23] = pendingSortRow;
+          pendingSortRow = null;
+          dispatchWorkerSort(p20, p21, p22, p23);
+        } else {
+          workerBusy = false;
+        }
+      };
+
+      sortWorker.onerror = () => {
+        if (sortWorker) {
+          sortWorker.terminate();
+          sortWorker = null;
+        }
+        if (workerUrl) {
+          URL.revokeObjectURL(workerUrl);
+          workerUrl = null;
+        }
+        workerBusy = false;
+        pendingSortRow = null;
+        spareIndexBuffer = null;
+      };
+    } catch {
+      if (sortWorker) {
+        sortWorker.terminate();
+        sortWorker = null;
+      }
+      if (workerUrl) {
+        URL.revokeObjectURL(workerUrl);
+        workerUrl = null;
+      }
+      spareIndexBuffer = null;
+    }
+  }
+
+  const runSyncSort = (m20: number, m21: number, m22: number, m23: number): void => {
     const pos = data.positions;
     let minZ = Infinity;
     let maxZ = -Infinity;
@@ -685,12 +976,57 @@ export function createGaussianSplat(
       running += c;
     }
 
+    const outArr = indexAttr.array as Float32Array;
     for (let i = 0; i < count; i++) {
       const dst = counts[buckets[i]]++;
-      sortedIndices[dst] = i;
+      outArr[dst] = i;
     }
 
     indexAttr.needsUpdate = true;
+  };
+
+  const update = (camera: THREE.Camera, force = false): boolean => {
+    if (disposed || count <= 1) return false;
+    camera.updateMatrixWorld();
+    mesh.updateMatrixWorld();
+
+    camera.getWorldDirection(tmpCamDir);
+    camera.getWorldPosition(tmpCamPos);
+
+    if (
+      !force &&
+      hasSortedOnce &&
+      tmpCamDir.dot(lastCamDir) > 0.9996 &&
+      tmpCamPos.distanceToSquared(lastCamPos) < 0.0004
+    ) {
+      return false;
+    }
+
+    const isFirstSort = !hasSortedOnce;
+    lastCamDir.copy(tmpCamDir);
+    lastCamPos.copy(tmpCamPos);
+    hasSortedOnce = true;
+
+    tmpMv.multiplyMatrices(camera.matrixWorldInverse, mesh.matrixWorld);
+    const e = tmpMv.elements;
+    const m20 = e[2];
+    const m21 = e[6];
+    const m22 = e[10];
+    const m23 = e[14];
+
+    // Always sort synchronously when force=true (deterministic renderFrame) or on the initial frame
+    if (force || isFirstSort || !sortWorker) {
+      syncGeneration = ++sortGeneration;
+      pendingSortRow = null;
+      runSyncSort(m20, m21, m22, m23);
+      return true;
+    }
+
+    if (workerBusy) {
+      pendingSortRow = [m20, m21, m22, m23];
+    } else {
+      dispatchWorkerSort(m20, m21, m22, m23);
+    }
     return true;
   };
 
@@ -707,9 +1043,22 @@ export function createGaussianSplat(
   };
 
   const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    if (sortWorker) {
+      sortWorker.terminate();
+      sortWorker = null;
+    }
+    if (workerUrl) {
+      URL.revokeObjectURL(workerUrl);
+      workerUrl = null;
+    }
+    pendingSortRow = null;
+    spareIndexBuffer = null;
     geometry.dispose();
     material.dispose();
     dataTexture.dispose();
+    sh1Texture?.dispose();
   };
 
   return {
@@ -717,7 +1066,10 @@ export function createGaussianSplat(
     material,
     geometry,
     dataTexture,
+    sh1Texture,
     count,
+    shDegree: activeShDegree,
+    isAsyncSorting: Boolean(sortWorker),
     boundingBox,
     update,
     setOpacity,

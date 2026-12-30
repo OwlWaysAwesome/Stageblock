@@ -2,6 +2,18 @@ import * as THREE from 'three';
 
 export type GeoProviderKind = 'auto' | 'osm' | 'google-3dtiles' | 'cesium-ion';
 export type DemProviderKind = 'terrarium' | 'open-elevation' | 'flat';
+export type OsmRoofShape = 'flat' | 'gabled' | 'hipped' | 'pyramidal';
+export type GeoBuildingStyle = 'massing' | 'procedural-facade';
+export type FacadeBuildingCategory = 'residential' | 'commercial' | 'historic' | 'industrial';
+
+export interface BuildingGeometryOptions {
+  /** OSM roof profile (`'flat'` default). */
+  roofShape?: OsmRoofShape | string;
+  /** Optional roof rise in meters above the wall eave (clamped cleanly to building height). */
+  roofHeightMeters?: number;
+  /** Optional floor-to-floor story height in meters for story-scaled wall UVs. */
+  storyHeightMeters?: number;
+}
 
 export interface GeoBuildingFeature {
   id: string;
@@ -14,6 +26,7 @@ export interface GeoBuildingFeature {
   levels?: number;
   color?: string;
   roofShape?: string;
+  roofHeightMeters?: number;
 }
 
 export interface GeoRoadFeature {
@@ -100,6 +113,10 @@ export interface GeoContextBuildOptions {
   roadMaterial?: THREE.Material;
   waterMaterial?: THREE.Material;
   buildingSinkMeters?: number;
+  /** Building visual style: `'massing'` (default) or `'procedural-facade'` (procedural window/mullion/cornice textures). */
+  buildingStyle?: GeoBuildingStyle;
+  /** Add raised curb edges and dashed center lane markings on roads (default `false`). */
+  roadCurbs?: boolean;
   castShadow?: boolean;
   receiveShadow?: boolean;
 }
@@ -410,7 +427,17 @@ export function parseOverpassGeoContext(
       if (Number.isFinite(parsedLevels) && parsedLevels > 0) building.levels = parsedLevels;
       const colour = tags['building:colour'] ?? tags.colour;
       if (colour) building.color = colour;
-      if (tags['roof:shape']) building.roofShape = tags['roof:shape'];
+      const rawRoofShape = tags['roof:shape']?.trim();
+      if (rawRoofShape) building.roofShape = rawRoofShape;
+      const parsedRoofHeight = parseLengthMeters(tags['roof:height']);
+      if (parsedRoofHeight !== undefined) {
+        building.roofHeightMeters = parsedRoofHeight;
+      } else if (tags['roof:levels']) {
+        const roofLevels = Number(tags['roof:levels'].trim());
+        if (Number.isFinite(roofLevels) && roofLevels > 0) {
+          building.roofHeightMeters = Math.round(roofLevels * 2.8 * 1000) / 1000;
+        }
+      }
       buildings.push(building);
     } else if (tags.highway) {
       const points = dedupePointsXZ(localPts, false);
@@ -523,11 +550,270 @@ export function buildGeoTerrainGeometry(dem: GeoDemGrid): THREE.BufferGeometry {
   return geo;
 }
 
+interface OrientedBBox2D {
+  cx: number;
+  cz: number;
+  ux: number;
+  uz: number;
+  vx: number;
+  vz: number;
+  halfU: number;
+  halfV: number;
+}
+
+type Pt2D = [number, number];
+type Tri2D = [Pt2D, Pt2D, Pt2D];
+
+function normalizeRoofShape(raw?: string): OsmRoofShape {
+  if (!raw) return 'flat';
+  const s = raw.trim().toLowerCase();
+  if (s === 'gabled' || s === 'gable' || s === 'saltbox') return 'gabled';
+  if (s === 'hipped' || s === 'hip' || s === 'half-hipped' || s === 'mansard' || s === 'gambrel') {
+    return 'hipped';
+  }
+  if (s === 'pyramidal' || s === 'pyramid' || s === 'conical' || s === 'dome') {
+    return 'pyramidal';
+  }
+  return 'flat';
+}
+
+function computeOrientedBBoxXZ(pts: ReadonlyArray<Pt2D>): OrientedBBox2D {
+  let bestArea = Infinity;
+  let bestUx = 1;
+  let bestUz = 0;
+  let bestVx = 0;
+  let bestVz = 1;
+  let bestMinU = 0;
+  let bestMaxU = 0;
+  let bestMinV = 0;
+  let bestMaxV = 0;
+
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const [ax, az] = pts[i];
+    const [bx, bz] = pts[(i + 1) % n];
+    const dx = bx - ax;
+    const dz = bz - az;
+    const len = Math.hypot(dx, dz);
+    if (len < 1e-6) continue;
+
+    const ux = dx / len;
+    const uz = dz / len;
+    const vx = -uz;
+    const vz = ux;
+
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (let j = 0; j < n; j++) {
+      const [px, pz] = pts[j];
+      const pu = px * ux + pz * uz;
+      const pv = px * vx + pz * vz;
+      if (pu < minU) minU = pu;
+      if (pu > maxU) maxU = pu;
+      if (pv < minV) minV = pv;
+      if (pv > maxV) maxV = pv;
+    }
+    const area = (maxU - minU) * (maxV - minV);
+    if (area < bestArea) {
+      bestArea = area;
+      bestUx = ux;
+      bestUz = uz;
+      bestVx = vx;
+      bestVz = vz;
+      bestMinU = minU;
+      bestMaxU = maxU;
+      bestMinV = minV;
+      bestMaxV = maxV;
+    }
+  }
+
+  let spanU = bestMaxU - bestMinU;
+  let spanV = bestMaxV - bestMinV;
+  let ux = bestUx;
+  let uz = bestUz;
+  let vx = bestVx;
+  let vz = bestVz;
+  let midU = (bestMinU + bestMaxU) * 0.5;
+  let midV = (bestMinV + bestMaxV) * 0.5;
+
+  // Ensure U is the long axis and V is the short axis
+  if (spanV > spanU) {
+    const tmpSpan = spanU;
+    spanU = spanV;
+    spanV = tmpSpan;
+    const tmpMid = midU;
+    midU = midV;
+    midV = -tmpMid;
+    const newUx = vx;
+    const newUz = vz;
+    vx = -ux;
+    vz = -uz;
+    ux = newUx;
+    uz = newUz;
+  }
+
+  const cx = ux * midU + vx * midV;
+  const cz = uz * midU + vz * midV;
+  return {
+    cx,
+    cz,
+    ux,
+    uz,
+    vx,
+    vz,
+    halfU: Math.max(1e-4, spanU * 0.5),
+    halfV: Math.max(1e-4, spanV * 0.5),
+  };
+}
+
+function isStarShapedAroundXZ(pts: ReadonlyArray<Pt2D>, cx: number, cz: number): boolean {
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const [ax, az] = pts[i];
+    const [bx, bz] = pts[(i + 1) % n];
+    const cross = (bx - ax) * (cz - az) - (bz - az) * (cx - ax);
+    if (cross <= 1e-4) return false;
+  }
+  return true;
+}
+
+function triArea2DXZ(a: Pt2D, b: Pt2D, c: Pt2D): number {
+  return Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * 0.5;
+}
+
+function clipTrianglesByLineXZ(
+  tris: Tri2D[],
+  evalLine: (x: number, z: number) => number,
+): Tri2D[] {
+  const EPS = 1e-6;
+  const out: Tri2D[] = [];
+
+  for (let tIdx = 0; tIdx < tris.length; tIdx++) {
+    const tri = tris[tIdx];
+    const d0 = evalLine(tri[0][0], tri[0][1]);
+    const d1 = evalLine(tri[1][0], tri[1][1]);
+    const d2 = evalLine(tri[2][0], tri[2][1]);
+
+    const ds = [d0, d1, d2];
+    const posIdx: number[] = [];
+    const negIdx: number[] = [];
+    const zeroIdx: number[] = [];
+    for (let k = 0; k < 3; k++) {
+      if (ds[k] > EPS) posIdx.push(k);
+      else if (ds[k] < -EPS) negIdx.push(k);
+      else zeroIdx.push(k);
+    }
+
+    if (posIdx.length === 0 || negIdx.length === 0) {
+      out.push(tri);
+      continue;
+    }
+
+    if (posIdx.length === 1 && negIdx.length === 1 && zeroIdx.length === 1) {
+      const pZ = tri[zeroIdx[0]];
+      const pP = tri[posIdx[0]];
+      const pN = tri[negIdx[0]];
+      const dP = ds[posIdx[0]];
+      const dN = ds[negIdx[0]];
+      const frac = dP / (dP - dN);
+      const mid: Pt2D = [pP[0] + (pN[0] - pP[0]) * frac, pP[1] + (pN[1] - pP[1]) * frac];
+      if (triArea2DXZ(pZ, pP, mid) > 1e-8) out.push([pZ, pP, mid]);
+      if (triArea2DXZ(pZ, mid, pN) > 1e-8) out.push([pZ, mid, pN]);
+      continue;
+    }
+
+    const soloIdx = posIdx.length === 1 ? posIdx[0] : negIdx[0];
+    const otherA = (soloIdx + 1) % 3;
+    const otherB = (soloIdx + 2) % 3;
+    const p0 = tri[soloIdx];
+    const p1 = tri[otherA];
+    const p2 = tri[otherB];
+    const s0 = ds[soloIdx];
+    const s1 = ds[otherA];
+    const s2 = ds[otherB];
+
+    const f1 = s0 / (s0 - s1);
+    const f2 = s0 / (s0 - s2);
+    const m1: Pt2D = [p0[0] + (p1[0] - p0[0]) * f1, p0[1] + (p1[1] - p0[1]) * f1];
+    const m2: Pt2D = [p0[0] + (p2[0] - p0[0]) * f2, p0[1] + (p2[1] - p0[1]) * f2];
+
+    if (triArea2DXZ(p0, m1, m2) > 1e-8) out.push([p0, m1, m2]);
+    if (triArea2DXZ(m1, p1, p2) > 1e-8) out.push([m1, p1, p2]);
+    if (triArea2DXZ(m1, p2, m2) > 1e-8) out.push([m1, p2, m2]);
+  }
+
+  return out;
+}
+
+function pushFlatTriangle(
+  positions: number[],
+  normals: number[],
+  uvs: number[],
+  indices: number[],
+  ax: number,
+  ay: number,
+  az: number,
+  au: number,
+  av: number,
+  bx: number,
+  by: number,
+  bz: number,
+  bu: number,
+  bv: number,
+  cx: number,
+  cy: number,
+  cz: number,
+  cu: number,
+  cv: number,
+  hintNx: number,
+  hintNy: number,
+  hintNz: number,
+): void {
+  const e1x = bx - ax;
+  const e1y = by - ay;
+  const e1z = bz - az;
+  const e2x = cx - ax;
+  const e2y = cy - ay;
+  const e2z = cz - az;
+
+  let nx = e1y * e2z - e1z * e2y;
+  let ny = e1z * e2x - e1x * e2z;
+  let nz = e1x * e2y - e1y * e2x;
+  const lenSq = nx * nx + ny * ny + nz * nz;
+  if (lenSq <= 1e-10) return;
+
+  const flip = nx * hintNx + ny * hintNy + nz * hintNz < 0;
+  if (flip) {
+    nx = -nx;
+    ny = -ny;
+    nz = -nz;
+  }
+  const invLen = 1 / Math.sqrt(lenSq);
+  nx *= invLen;
+  ny *= invLen;
+  nz *= invLen;
+
+  const base = positions.length / 3;
+  if (flip) {
+    positions.push(ax, ay, az, cx, cy, cz, bx, by, bz);
+    normals.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    uvs.push(au, av, cu, cv, bu, bv);
+  } else {
+    positions.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    normals.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    uvs.push(au, av, bu, bv, cu, cv);
+  }
+  indices.push(base, base + 1, base + 2);
+}
+
 export function buildBuildingGeometry(
   footprint: Array<[number, number]>,
   heightMeters: number,
   minHeightMeters = 0,
   baseElevation = 0,
+  opts?: BuildingGeometryOptions,
 ): THREE.BufferGeometry {
   const cleaned = dedupePointsXZ(footprint, true);
   if (cleaned.length < 3) {
@@ -545,14 +831,110 @@ export function buildBuildingGeometry(
     Number.isFinite(heightMeters) && heightMeters > safeMinH ? heightMeters : safeMinH + 1.0;
   const y0 = baseElevation + safeMinH;
   const y1 = baseElevation + safeH;
-  const wallH = y1 - y0;
+  const totalH = y1 - y0;
+
+  const storyHeight =
+    opts?.storyHeightMeters !== undefined &&
+    Number.isFinite(opts.storyHeightMeters) &&
+    opts.storyHeightMeters > 0.2
+      ? opts.storyHeightMeters
+      : null;
+  const uvScale = storyHeight ? 1 / storyHeight : 1;
+
+  const requestedRoofShape = normalizeRoofShape(opts?.roofShape);
+  const ombb = requestedRoofShape !== 'flat' ? computeOrientedBBoxXZ(pts) : null;
+
+  let roofShape: OsmRoofShape = requestedRoofShape;
+  let roofH = 0;
+  if (roofShape !== 'flat' && totalH > 0.6 && ombb) {
+    const defaultRise = clamp(ombb.halfV * 0.58, 0.6, Math.min(5.0, totalH * 0.42));
+    const explicitRise =
+      opts?.roofHeightMeters !== undefined &&
+      Number.isFinite(opts.roofHeightMeters) &&
+      opts.roofHeightMeters > 0
+        ? opts.roofHeightMeters
+        : defaultRise;
+    roofH = clamp(explicitRise, 0.2, Math.max(0.2, totalH * 0.65));
+  } else {
+    roofShape = 'flat';
+    roofH = 0;
+  }
+
+  const eaveY = y1 - roofH;
+
+  // Build crease lines and continuous roof height function for pitched roof shapes
+  const creaseLines: Array<(x: number, z: number) => number> = [];
+  let roofHeightAt = (_x: number, _z: number): number => y1;
+  let useStarPyramid = false;
+  let starApex: Pt2D = [0, 0];
+
+  if (roofShape === 'gabled' && ombb) {
+    const lvFn = (x: number, z: number): number =>
+      (x - ombb.cx) * ombb.vx + (z - ombb.cz) * ombb.vz;
+    creaseLines.push(lvFn);
+    roofHeightAt = (x: number, z: number): number => {
+      const lv = Math.abs(lvFn(x, z));
+      return eaveY + roofH * clamp(1 - lv / ombb.halfV, 0, 1);
+    };
+  } else if (roofShape === 'hipped' && ombb) {
+    const luFn = (x: number, z: number): number =>
+      (x - ombb.cx) * ombb.ux + (z - ombb.cz) * ombb.uz;
+    const lvFn = (x: number, z: number): number =>
+      (x - ombb.cx) * ombb.vx + (z - ombb.cz) * ombb.vz;
+    const ridgeHalfU = Math.max(0, ombb.halfU - ombb.halfV);
+
+    if (ridgeHalfU > 1e-4) {
+      creaseLines.push(
+        lvFn,
+        (x, z) => luFn(x, z) - ridgeHalfU - lvFn(x, z),
+        (x, z) => luFn(x, z) - ridgeHalfU + lvFn(x, z),
+        (x, z) => -luFn(x, z) - ridgeHalfU - lvFn(x, z),
+        (x, z) => -luFn(x, z) - ridgeHalfU + lvFn(x, z),
+      );
+    } else {
+      creaseLines.push(
+        (x, z) => luFn(x, z) - lvFn(x, z),
+        (x, z) => luFn(x, z) + lvFn(x, z),
+      );
+    }
+
+    roofHeightAt = (x: number, z: number): number => {
+      const absU = Math.abs(luFn(x, z));
+      const absV = Math.abs(lvFn(x, z));
+      const d = Math.max(absV, Math.max(0, absU - ridgeHalfU));
+      return eaveY + roofH * clamp(1 - d / ombb.halfV, 0, 1);
+    };
+  } else if (roofShape === 'pyramidal' && ombb) {
+    const centroid = computePolygonCentroidXZ(pts);
+    if (isStarShapedAroundXZ(pts, centroid[0], centroid[1])) {
+      useStarPyramid = true;
+      starApex = centroid;
+      roofHeightAt = () => eaveY;
+    } else {
+      const luFn = (x: number, z: number): number =>
+        (x - ombb.cx) * ombb.ux + (z - ombb.cz) * ombb.uz;
+      const lvFn = (x: number, z: number): number =>
+        (x - ombb.cx) * ombb.vx + (z - ombb.cz) * ombb.vz;
+      creaseLines.push(
+        (x, z) => ombb.halfV * luFn(x, z) - ombb.halfU * lvFn(x, z),
+        (x, z) => ombb.halfV * luFn(x, z) + ombb.halfU * lvFn(x, z),
+      );
+      roofHeightAt = (x: number, z: number): number => {
+        const dNorm = Math.max(
+          Math.abs(luFn(x, z)) / ombb.halfU,
+          Math.abs(lvFn(x, z)) / ombb.halfV,
+        );
+        return eaveY + roofH * clamp(1 - dNorm, 0, 1);
+      };
+    }
+  }
 
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
 
-  // 1) Perimeter walls with split per-face vertices and outward normals
+  // 1) Perimeter walls with split per-face vertices, gable/crease splits, and outward normals
   let uCursor = 0;
   const n = pts.length;
   for (let i = 0; i < n; i++) {
@@ -567,40 +949,176 @@ export function buildBuildingGeometry(
     const nx = dz / edgeLen;
     const nz = -dx / edgeLen;
 
-    const baseV = positions.length / 3;
-    // b0, b1, t1, t0
-    positions.push(ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y1, az);
-    normals.push(nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz);
-    uvs.push(uCursor, 0, uCursor + edgeLen, 0, uCursor + edgeLen, wallH, uCursor, wallH);
-    uCursor += edgeLen;
+    const splitParams: number[] = [0, 1];
+    for (let li = 0; li < creaseLines.length; li++) {
+      const fn = creaseLines[li];
+      const fa = fn(ax, az);
+      const fb = fn(bx, bz);
+      if ((fa > 1e-6 && fb < -1e-6) || (fa < -1e-6 && fb > 1e-6)) {
+        const t = fa / (fa - fb);
+        if (t > 1e-5 && t < 1 - 1e-5) {
+          splitParams.push(t);
+        }
+      }
+    }
+    splitParams.sort((a, b) => a - b);
 
-    indices.push(baseV, baseV + 2, baseV + 1, baseV, baseV + 3, baseV + 2);
+    const uniqueParams: number[] = [0];
+    for (let k = 1; k < splitParams.length; k++) {
+      if (splitParams[k] - uniqueParams[uniqueParams.length - 1] > 1e-5) {
+        uniqueParams.push(splitParams[k]);
+      }
+    }
+    if (uniqueParams[uniqueParams.length - 1] < 1 - 1e-5) {
+      uniqueParams.push(1);
+    } else {
+      uniqueParams[uniqueParams.length - 1] = 1;
+    }
+
+    for (let k = 0; k < uniqueParams.length - 1; k++) {
+      const t0 = uniqueParams[k];
+      const t1 = uniqueParams[k + 1];
+      const px = ax + dx * t0;
+      const pz = az + dz * t0;
+      const qx = ax + dx * t1;
+      const qz = az + dz * t1;
+      const segLen = edgeLen * (t1 - t0);
+      if (segLen < 1e-5) continue;
+
+      const yTopP = roofHeightAt(px, pz);
+      const yTopQ = roofHeightAt(qx, qz);
+      const uA = uCursor * uvScale;
+      const uB = (uCursor + segLen) * uvScale;
+      const vTopP = (yTopP - y0) * uvScale;
+      const vTopQ = (yTopQ - y0) * uvScale;
+      uCursor += segLen;
+
+      const baseV = positions.length / 3;
+      // b0, b1, t1, t0
+      positions.push(px, y0, pz, qx, y0, qz, qx, yTopQ, qz, px, yTopP, pz);
+      normals.push(nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz);
+      uvs.push(uA, 0, uB, 0, uB, vTopQ, uA, vTopP);
+
+      indices.push(baseV, baseV + 2, baseV + 1, baseV, baseV + 3, baseV + 2);
+    }
   }
 
-  // 2) Triangulated roof (+Y) and base (-Y) caps
+  const wallIndexCount = indices.length;
+
+  // 2) Roof (flat or synthesized pitched) and base (-Y) caps
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (const [x, z] of pts) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  const spanX = Math.max(1e-3, maxX - minX);
+  const spanZ = Math.max(1e-3, maxZ - minZ);
+
   const contour = pts.map(([x, z]) => new THREE.Vector2(x, z));
   const tris = THREE.ShapeUtils.triangulateShape(contour, []);
   if (tris.length > 0) {
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minZ = Infinity;
-    let maxZ = -Infinity;
-    for (const [x, z] of pts) {
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (z < minZ) minZ = z;
-      if (z > maxZ) maxZ = z;
-    }
-    const spanX = Math.max(1e-3, maxX - minX);
-    const spanZ = Math.max(1e-3, maxZ - minZ);
+    // 2a) Roof surface
+    if (roofShape === 'flat') {
+      const roofBaseV = positions.length / 3;
+      for (const [x, z] of pts) {
+        positions.push(x, y1, z);
+        normals.push(0, 1, 0);
+        uvs.push((x - minX) / spanX, (z - minZ) / spanZ);
+      }
 
-    const roofBaseV = positions.length / 3;
-    for (const [x, z] of pts) {
-      positions.push(x, y1, z);
-      normals.push(0, 1, 0);
-      uvs.push((x - minX) / spanX, (z - minZ) / spanZ);
+      for (const [ia, ib, ic] of tris) {
+        const a = pts[ia];
+        const b = pts[ib];
+        const c = pts[ic];
+        const cross2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if (Math.abs(cross2) < 1e-10) continue;
+
+        if (cross2 > 0) {
+          indices.push(roofBaseV + ia, roofBaseV + ic, roofBaseV + ib);
+        } else {
+          indices.push(roofBaseV + ia, roofBaseV + ib, roofBaseV + ic);
+        }
+      }
+    } else if (useStarPyramid) {
+      const [cx, cz] = starApex;
+      const apexU = (cx - minX) / spanX;
+      const apexV = (cz - minZ) / spanZ;
+      for (let i = 0; i < n; i++) {
+        const [ax, az] = pts[i];
+        const [bx, bz] = pts[(i + 1) % n];
+        pushFlatTriangle(
+          positions,
+          normals,
+          uvs,
+          indices,
+          ax,
+          eaveY,
+          az,
+          (ax - minX) / spanX,
+          (az - minZ) / spanZ,
+          cx,
+          y1,
+          cz,
+          apexU,
+          apexV,
+          bx,
+          eaveY,
+          bz,
+          (bx - minX) / spanX,
+          (bz - minZ) / spanZ,
+          0,
+          1,
+          0,
+        );
+      }
+    } else {
+      let roofTris: Tri2D[] = [];
+      for (const [ia, ib, ic] of tris) {
+        const a = pts[ia];
+        const b = pts[ib];
+        const c = pts[ic];
+        if (triArea2DXZ(a, b, c) > 1e-8) {
+          roofTris.push([a, b, c]);
+        }
+      }
+      for (let li = 0; li < creaseLines.length; li++) {
+        roofTris = clipTrianglesByLineXZ(roofTris, creaseLines[li]);
+      }
+      for (let ti = 0; ti < roofTris.length; ti++) {
+        const [a, b, c] = roofTris[ti];
+        pushFlatTriangle(
+          positions,
+          normals,
+          uvs,
+          indices,
+          a[0],
+          roofHeightAt(a[0], a[1]),
+          a[1],
+          (a[0] - minX) / spanX,
+          (a[1] - minZ) / spanZ,
+          b[0],
+          roofHeightAt(b[0], b[1]),
+          b[1],
+          (b[0] - minX) / spanX,
+          (b[1] - minZ) / spanZ,
+          c[0],
+          roofHeightAt(c[0], c[1]),
+          c[1],
+          (c[0] - minX) / spanX,
+          (c[1] - minZ) / spanZ,
+          0,
+          1,
+          0,
+        );
+      }
     }
 
+    // 2b) Base (-Y) floor cap
     const floorBaseV = positions.length / 3;
     for (const [x, z] of pts) {
       positions.push(x, y0, z);
@@ -616,11 +1134,8 @@ export function buildBuildingGeometry(
       if (Math.abs(cross2) < 1e-10) continue;
 
       if (cross2 > 0) {
-        // 2D CCW maps to -Y in 3D (x, y, z): reverse for +Y roof cap, keep for -Y base cap
-        indices.push(roofBaseV + ia, roofBaseV + ic, roofBaseV + ib);
         indices.push(floorBaseV + ia, floorBaseV + ib, floorBaseV + ic);
       } else {
-        indices.push(roofBaseV + ia, roofBaseV + ib, roofBaseV + ic);
         indices.push(floorBaseV + ia, floorBaseV + ic, floorBaseV + ib);
       }
     }
@@ -635,6 +1150,10 @@ export function buildBuildingGeometry(
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setIndex(new THREE.Uint32BufferAttribute(indices, 1));
+  if (wallIndexCount > 0 && indices.length > wallIndexCount) {
+    geo.addGroup(0, wallIndexCount, 0);
+    geo.addGroup(wallIndexCount, indices.length - wallIndexCount, 1);
+  }
   geo.computeBoundingBox();
   geo.computeBoundingSphere();
   return geo;
@@ -669,27 +1188,28 @@ function sampleDemGridElevation(dem: GeoDemGrid, x: number, z: number): number {
   return h0 * (1 - tz) + h1 * tz;
 }
 
-function buildRoadRibbonGeometry(
-  road: GeoRoadFeature,
-  sampleElevation: (x: number, z: number) => number,
-): THREE.BufferGeometry {
-  const raw = road.points;
-  if (raw.length < 2) return createEmptyIndexedGeometry();
-
-  // Subdivide segments > 8m so ribbons hug undulating terrain
-  const dense: Array<[number, number]> = [];
+function densifyRoadCenterline(raw: ReadonlyArray<Pt2D>, maxStepMeters = 8): Pt2D[] {
+  const dense: Pt2D[] = [];
+  if (raw.length < 2) return dense;
   for (let i = 0; i < raw.length - 1; i++) {
     const [ax, az] = raw[i];
     const [bx, bz] = raw[i + 1];
     const dist = Math.hypot(bx - ax, bz - az);
-    const steps = Math.max(1, Math.ceil(dist / 8));
+    const steps = Math.max(1, Math.ceil(dist / maxStepMeters));
     for (let s = 0; s < steps; s++) {
       const t = s / steps;
       dense.push([ax + (bx - ax) * t, az + (bz - az) * t]);
     }
   }
   dense.push(raw[raw.length - 1]);
+  return dense;
+}
 
+function buildRoadRibbonGeometry(
+  road: GeoRoadFeature,
+  sampleElevation: (x: number, z: number) => number,
+): THREE.BufferGeometry {
+  const dense = densifyRoadCenterline(road.points, 8);
   if (dense.length < 2) return createEmptyIndexedGeometry();
 
   const halfW = Math.max(0.5, road.widthMeters * 0.5);
@@ -750,6 +1270,550 @@ function buildRoadRibbonGeometry(
   return geo;
 }
 
+function buildRoadCurbsGeometry(
+  roads: ReadonlyArray<GeoRoadFeature>,
+  sampleElevation: (x: number, z: number) => number,
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  const curbW = 0.24;
+  const curbH = 0.14;
+
+  for (const road of roads) {
+    const dense = densifyRoadCenterline(road.points, 8);
+    if (dense.length < 2) continue;
+
+    const halfW = Math.max(0.5, road.widthMeters * 0.5);
+    const tangents: Pt2D[] = [];
+    const accDists: number[] = [0];
+
+    for (let i = 0; i < dense.length; i++) {
+      const prev = dense[Math.max(0, i - 1)];
+      const next = dense[Math.min(dense.length - 1, i + 1)];
+      if (i > 0) {
+        accDists.push(
+          accDists[i - 1] + Math.hypot(dense[i][0] - dense[i - 1][0], dense[i][1] - dense[i - 1][1]),
+        );
+      }
+      let tx = next[0] - prev[0];
+      let tz = next[1] - prev[1];
+      const tLen = Math.hypot(tx, tz);
+      if (tLen < 1e-6) {
+        tx = 1;
+        tz = 0;
+      } else {
+        tx /= tLen;
+        tz /= tLen;
+      }
+      tangents.push([tx, tz]);
+    }
+
+    for (const sideSign of [-1, 1] as const) {
+      for (let i = 0; i < dense.length - 1; i++) {
+        const [ax, az] = dense[i];
+        const [bx, bz] = dense[i + 1];
+        const [tx0, tz0] = tangents[i];
+        const [tx1, tz1] = tangents[i + 1];
+        const rx0 = -tz0 * sideSign;
+        const rz0 = tx0 * sideSign;
+        const rx1 = -tz1 * sideSign;
+        const rz1 = tx1 * sideSign;
+
+        const inAx = ax + rx0 * halfW;
+        const inAz = az + rz0 * halfW;
+        const outAx = ax + rx0 * (halfW + curbW);
+        const outAz = az + rz0 * (halfW + curbW);
+
+        const inBx = bx + rx1 * halfW;
+        const inBz = bz + rz1 * halfW;
+        const outBx = bx + rx1 * (halfW + curbW);
+        const outBz = bz + rz1 * (halfW + curbW);
+
+        const baseInA = sampleElevation(inAx, inAz) + 0.05;
+        const baseOutA = sampleElevation(outAx, outAz) + 0.02;
+        const topInA = baseInA + curbH;
+        const topOutA = Math.max(baseOutA + curbH, topInA);
+
+        const baseInB = sampleElevation(inBx, inBz) + 0.05;
+        const baseOutB = sampleElevation(outBx, outBz) + 0.02;
+        const topInB = baseInB + curbH;
+        const topOutB = Math.max(baseOutB + curbH, topInB);
+
+        const v0 = accDists[i];
+        const v1 = accDists[i + 1];
+        const midRx = (rx0 + rx1) * 0.5;
+        const midRz = (rz0 + rz1) * 0.5;
+
+        // Inner curb face (facing inward toward road centerline: -midR)
+        pushFlatTriangle(
+          positions, normals, uvs, indices,
+          inAx, baseInA, inAz, 0, v0,
+          inBx, baseInB, inBz, 0, v1,
+          inBx, topInB, inBz, curbH, v1,
+          -midRx, 0, -midRz,
+        );
+        pushFlatTriangle(
+          positions, normals, uvs, indices,
+          inAx, baseInA, inAz, 0, v0,
+          inBx, topInB, inBz, curbH, v1,
+          inAx, topInA, inAz, curbH, v0,
+          -midRx, 0, -midRz,
+        );
+
+        // Top curb face (+Y)
+        pushFlatTriangle(
+          positions, normals, uvs, indices,
+          inAx, topInA, inAz, 0, v0,
+          outAx, topOutA, outAz, curbW, v0,
+          outBx, topOutB, outBz, curbW, v1,
+          0, 1, 0,
+        );
+        pushFlatTriangle(
+          positions, normals, uvs, indices,
+          inAx, topInA, inAz, 0, v0,
+          outBx, topOutB, outBz, curbW, v1,
+          inBx, topInB, inBz, 0, v1,
+          0, 1, 0,
+        );
+
+        // Outer curb face (facing outward away from road: +midR)
+        pushFlatTriangle(
+          positions, normals, uvs, indices,
+          outAx, baseOutA, outAz, 0, v0,
+          outAx, topOutA, outAz, curbH, v0,
+          outBx, topOutB, outBz, curbH, v1,
+          midRx, 0, midRz,
+        );
+        pushFlatTriangle(
+          positions, normals, uvs, indices,
+          outAx, baseOutA, outAz, 0, v0,
+          outBx, topOutB, outBz, curbH, v1,
+          outBx, baseOutB, outBz, 0, v1,
+          midRx, 0, midRz,
+        );
+      }
+    }
+  }
+
+  if (indices.length === 0) {
+    return createEmptyIndexedGeometry();
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(new THREE.Uint32BufferAttribute(indices, 1));
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+function buildRoadCenterMarkingsGeometry(
+  roads: ReadonlyArray<GeoRoadFeature>,
+  sampleElevation: (x: number, z: number) => number,
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  const dashLen = 3.0;
+  const cycleLen = 6.0;
+  const halfStripeW = 0.08;
+
+  for (const road of roads) {
+    if (road.widthMeters < 5.0) continue;
+    const dense = densifyRoadCenterline(road.points, 6);
+    if (dense.length < 2) continue;
+
+    let distCursor = 0;
+    for (let i = 0; i < dense.length - 1; i++) {
+      const [ax, az] = dense[i];
+      const [bx, bz] = dense[i + 1];
+      const dx = bx - ax;
+      const dz = bz - az;
+      const segLen = Math.hypot(dx, dz);
+      if (segLen < 1e-4) continue;
+
+      const tx = dx / segLen;
+      const tz = dz / segLen;
+      const rx = -tz;
+      const rz = tx;
+
+      let localPos = 0;
+      while (localPos < segLen - 1e-4) {
+        const globalPos = distCursor + localPos;
+        const phase = globalPos % cycleLen;
+        if (phase < dashLen) {
+          const remainDash = dashLen - phase;
+          const step = Math.min(remainDash, segLen - localPos);
+          if (step > 0.15) {
+            const t0 = localPos / segLen;
+            const t1 = (localPos + step) / segLen;
+            const p0x = ax + dx * t0;
+            const p0z = az + dz * t0;
+            const p1x = ax + dx * t1;
+            const p1z = az + dz * t1;
+
+            const l0x = p0x - rx * halfStripeW;
+            const l0z = p0z - rz * halfStripeW;
+            const r0x = p0x + rx * halfStripeW;
+            const r0z = p0z + rz * halfStripeW;
+            const l1x = p1x - rx * halfStripeW;
+            const l1z = p1z - rz * halfStripeW;
+            const r1x = p1x + rx * halfStripeW;
+            const r1z = p1z + rz * halfStripeW;
+
+            const y0 = sampleElevation(p0x, p0z) + 0.085;
+            const y1 = sampleElevation(p1x, p1z) + 0.085;
+
+            pushFlatTriangle(
+              positions, normals, uvs, indices,
+              l0x, y0, l0z, 0, 0,
+              r0x, y0, r0z, 1, 0,
+              r1x, y1, r1z, 1, 1,
+              0, 1, 0,
+            );
+            pushFlatTriangle(
+              positions, normals, uvs, indices,
+              l0x, y0, l0z, 0, 0,
+              r1x, y1, r1z, 1, 1,
+              l1x, y1, l1z, 0, 1,
+              0, 1, 0,
+            );
+          }
+          localPos += step;
+        } else {
+          const remainGap = cycleLen - phase;
+          localPos += Math.max(1e-3, remainGap);
+        }
+      }
+      distCursor += segLen;
+    }
+  }
+
+  if (indices.length === 0) {
+    return createEmptyIndexedGeometry();
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(new THREE.Uint32BufferAttribute(indices, 1));
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+// ============================================================================
+// Procedural Architectural Facade Texture Synthesis (Browser Canvas w/ Node Fallback)
+// ============================================================================
+
+const HISTORIC_BUILDING_TYPES = new Set([
+  'historic',
+  'church',
+  'cathedral',
+  'chapel',
+  'temple',
+  'mosque',
+  'synagogue',
+  'castle',
+  'palace',
+  'monument',
+  'museum',
+  'theatre',
+  'library',
+]);
+
+const INDUSTRIAL_BUILDING_TYPES = new Set([
+  'industrial',
+  'warehouse',
+  'factory',
+  'hangar',
+  'silo',
+  'garages',
+  'garage',
+  'storage_tank',
+  'service',
+  'utility',
+  'train_station',
+]);
+
+const COMMERCIAL_BUILDING_TYPES = new Set([
+  'commercial',
+  'office',
+  'retail',
+  'supermarket',
+  'mall',
+  'kiosk',
+  'bank',
+  'civic',
+  'public',
+  'hospital',
+  'school',
+  'university',
+  'hotel',
+]);
+
+function classifyBuildingFacadeCategory(building: GeoBuildingFeature): FacadeBuildingCategory {
+  const raw = (building.buildingType ?? '').trim().toLowerCase();
+  if (HISTORIC_BUILDING_TYPES.has(raw)) return 'historic';
+  if (INDUSTRIAL_BUILDING_TYPES.has(raw)) return 'industrial';
+  if (COMMERCIAL_BUILDING_TYPES.has(raw)) return 'commercial';
+  if (RESIDENTIAL_BUILDING_TYPES.has(raw) || raw === 'apartments' || raw === 'dormitory') {
+    return 'residential';
+  }
+  return building.heightMeters >= 15 ? 'commercial' : 'residential';
+}
+
+function facadeStoryHeightForCategory(category: FacadeBuildingCategory): number {
+  switch (category) {
+    case 'residential':
+      return 3.0;
+    case 'commercial':
+      return 3.6;
+    case 'historic':
+      return 3.8;
+    case 'industrial':
+      return 4.4;
+  }
+}
+
+interface ProceduralFacadePalette {
+  wallBase: string;
+  trim: string;
+  mullion: string;
+  glassDark: string;
+  glassLit: string;
+  roofBase: string;
+  wallRough: number;
+  glassRough: number;
+  metalness: number;
+}
+
+const FACADE_PALETTES: Record<FacadeBuildingCategory, ProceduralFacadePalette> = {
+  residential: {
+    wallBase: '#d4c8b8',
+    trim: '#ebe3d5',
+    mullion: '#47433e',
+    glassDark: '#263445',
+    glassLit: '#c9a675',
+    roofBase: '#7c4c3c',
+    wallRough: 0.86,
+    glassRough: 0.20,
+    metalness: 0.04,
+  },
+  commercial: {
+    wallBase: '#8a95a3',
+    trim: '#626c78',
+    mullion: '#2c333c',
+    glassDark: '#2b4257',
+    glassLit: '#7fa1b8',
+    roofBase: '#696e75',
+    wallRough: 0.56,
+    glassRough: 0.14,
+    metalness: 0.22,
+  },
+  historic: {
+    wallBase: '#cfc3ae',
+    trim: '#dfd5c3',
+    mullion: '#3d3731',
+    glassDark: '#232c38',
+    glassLit: '#bfa174',
+    roofBase: '#4d5259',
+    wallRough: 0.88,
+    glassRough: 0.22,
+    metalness: 0.04,
+  },
+  industrial: {
+    wallBase: '#8c8984',
+    trim: '#6e6c68',
+    mullion: '#36383b',
+    glassDark: '#2c353d',
+    glassLit: '#86949c',
+    roofBase: '#5d6064',
+    wallRough: 0.84,
+    glassRough: 0.26,
+    metalness: 0.16,
+  },
+};
+
+function createProceduralFacadeCanvasTextures(
+  category: FacadeBuildingCategory,
+  tintHex?: string,
+): { map: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture } | null {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return null;
+  }
+
+  const size = 256;
+  let diffCanvas: HTMLCanvasElement;
+  let roughCanvas: HTMLCanvasElement;
+  let dCtx: CanvasRenderingContext2D | null;
+  let rCtx: CanvasRenderingContext2D | null;
+  try {
+    diffCanvas = document.createElement('canvas');
+    diffCanvas.width = size;
+    diffCanvas.height = size;
+    dCtx = diffCanvas.getContext('2d');
+
+    roughCanvas = document.createElement('canvas');
+    roughCanvas.width = size;
+    roughCanvas.height = size;
+    rCtx = roughCanvas.getContext('2d');
+    if (!dCtx || !rCtx) return null;
+  } catch {
+    return null;
+  }
+
+  const pal = FACADE_PALETTES[category];
+  let wallStyle = pal.wallBase;
+  if (tintHex) {
+    try {
+      const c = new THREE.Color(tintHex);
+      wallStyle = `#${c.getHexString()}`;
+    } catch {
+      wallStyle = pal.wallBase;
+    }
+  }
+
+  const wallRoughByte = Math.round(clamp(pal.wallRough, 0.05, 1) * 255);
+  const glassRoughByte = Math.round(clamp(pal.glassRough, 0.05, 1) * 255);
+  const wallRoughStyle = `rgb(${wallRoughByte},${wallRoughByte},${wallRoughByte})`;
+  const glassRoughStyle = `rgb(${glassRoughByte},${glassRoughByte},${glassRoughByte})`;
+
+  dCtx.fillStyle = wallStyle;
+  dCtx.fillRect(0, 0, size, size);
+  rCtx.fillStyle = wallRoughStyle;
+  rCtx.fillRect(0, 0, size, size);
+
+  const cols = 4;
+  const rows = 4;
+  const cellW = size / cols;
+  const cellH = size / rows;
+
+  // Subtle horizontal masonry / spandrel courses
+  for (let row = 0; row < rows; row++) {
+    const y0 = row * cellH;
+    // Floor stringcourse / cornice band at top of each story
+    dCtx.fillStyle = pal.trim;
+    dCtx.fillRect(0, y0, size, category === 'historic' ? 6 : 4);
+    dCtx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+    dCtx.fillRect(0, y0 + (category === 'historic' ? 6 : 4), size, 2);
+
+    if (category === 'historic') {
+      // Ashlar stone course lines & subtle cornice dentils
+      dCtx.fillStyle = 'rgba(0, 0, 0, 0.08)';
+      dCtx.fillRect(0, y0 + cellH * 0.5, size, 1);
+      for (let d = 2; d < size; d += 8) {
+        dCtx.fillStyle = 'rgba(255, 255, 255, 0.20)';
+        dCtx.fillRect(d, y0 + 1, 4, 3);
+      }
+    } else if (category === 'industrial') {
+      // Vertical ribbed cladding seams
+      dCtx.fillStyle = 'rgba(0, 0, 0, 0.07)';
+      for (let x = 0; x < size; x += 16) {
+        dCtx.fillRect(x, y0, 2, cellH);
+      }
+    }
+
+    for (let col = 0; col < cols; col++) {
+      const x0 = col * cellW;
+      const hash = ((row * 31 + col * 17 + category.length * 13) % 11) / 11;
+      const isLit = hash > 0.72;
+
+      let winX: number;
+      let winY: number;
+      let winW: number;
+      let winH: number;
+
+      if (category === 'commercial') {
+        // Curtain-wall wide ribbon windows
+        winX = x0 + 4;
+        winY = y0 + 10;
+        winW = cellW - 8;
+        winH = cellH - 18;
+      } else if (category === 'industrial') {
+        // High clerestory horizontal factory bays
+        winX = x0 + 6;
+        winY = y0 + 12;
+        winW = cellW - 12;
+        winH = cellH * 0.48;
+      } else if (category === 'historic') {
+        // Tall classical recessed windows
+        winX = x0 + 14;
+        winY = y0 + 13;
+        winW = cellW - 28;
+        winH = cellH - 22;
+      } else {
+        // Residential double-hung windows
+        winX = x0 + 13;
+        winY = y0 + 14;
+        winW = cellW - 26;
+        winH = cellH - 26;
+      }
+
+      // Outer frame / reveal shadow
+      dCtx.fillStyle = pal.mullion;
+      dCtx.fillRect(winX - 2, winY - 2, winW + 4, winH + 4);
+
+      // Glazing pane with subtle sky-to-interior vertical gradient
+      const grad = dCtx.createLinearGradient(0, winY, 0, winY + winH);
+      grad.addColorStop(0, isLit ? pal.glassLit : pal.glassDark);
+      grad.addColorStop(1, isLit ? pal.glassDark : '#161e28');
+      dCtx.fillStyle = grad;
+      dCtx.fillRect(winX, winY, winW, winH);
+
+      rCtx.fillStyle = glassRoughStyle;
+      rCtx.fillRect(winX, winY, winW, winH);
+
+      // Mullions & muntins
+      dCtx.fillStyle = pal.mullion;
+      rCtx.fillStyle = wallRoughStyle;
+      if (category === 'commercial') {
+        const midX = winX + winW * 0.5;
+        dCtx.fillRect(midX - 1, winY, 2, winH);
+        rCtx.fillRect(midX - 1, winY, 2, winH);
+      } else if (category === 'industrial') {
+        const thirdW = winW / 3;
+        dCtx.fillRect(winX + thirdW - 1, winY, 2, winH);
+        dCtx.fillRect(winX + thirdW * 2 - 1, winY, 2, winH);
+        dCtx.fillRect(winX, winY + winH * 0.5 - 1, winW, 2);
+      } else {
+        // Center vertical mullion + horizontal transom bar
+        dCtx.fillRect(winX + winW * 0.5 - 1, winY, 2, winH);
+        dCtx.fillRect(winX, winY + winH * 0.44 - 1, winW, 2);
+        // Projecting lintel & sill
+        dCtx.fillStyle = pal.trim;
+        dCtx.fillRect(winX - 3, winY - 4, winW + 6, 3);
+        dCtx.fillRect(winX - 3, winY + winH + 2, winW + 6, 3);
+      }
+    }
+  }
+
+  const map = new THREE.CanvasTexture(diffCanvas);
+  map.wrapS = THREE.RepeatWrapping;
+  map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(1 / cols, 1 / rows);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 4;
+  map.needsUpdate = true;
+
+  const roughnessMap = new THREE.CanvasTexture(roughCanvas);
+  roughnessMap.wrapS = THREE.RepeatWrapping;
+  roughnessMap.wrapT = THREE.RepeatWrapping;
+  roughnessMap.repeat.set(1 / cols, 1 / rows);
+  roughnessMap.anisotropy = 4;
+  roughnessMap.needsUpdate = true;
+
+  return { map, roughnessMap };
+}
+
 // ============================================================================
 // Context Assembly
 // ============================================================================
@@ -760,6 +1824,7 @@ export function createGeoContext(
 ): GeoContextHandle {
   const ownedGeometries: THREE.BufferGeometry[] = [];
   const ownedMaterials: THREE.Material[] = [];
+  const ownedTextures: THREE.Texture[] = [];
 
   const root = new THREE.Group();
   root.name = `${data.id}_geo_context`;
@@ -796,12 +1861,14 @@ export function createGeoContext(
   };
 
   const sinkMeters = opts.buildingSinkMeters ?? 0.5;
+  const buildingStyle: GeoBuildingStyle = opts.buildingStyle ?? 'massing';
   const buildingCastShadow = opts.castShadow ?? true;
   const buildingReceiveShadow = opts.receiveShadow ?? true;
   const buildingMaterialCache = new Map<string, THREE.MeshStandardMaterial>();
+  const facadeMaterialCache = new Map<string, [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial]>();
   let defaultBuildingMat: THREE.MeshStandardMaterial | null = null;
 
-  const getBuildingMaterial = (hexColor?: string): THREE.Material => {
+  const getMassingBuildingMaterial = (hexColor?: string): THREE.Material => {
     if (opts.buildingMaterial) return opts.buildingMaterial;
     if (hexColor) {
       const key = hexColor.trim().toLowerCase();
@@ -831,14 +1898,75 @@ export function createGeoContext(
     return defaultBuildingMat;
   };
 
+  const getProceduralFacadeMaterials = (
+    building: GeoBuildingFeature,
+  ): THREE.Material | THREE.Material[] => {
+    if (opts.buildingMaterial) return opts.buildingMaterial;
+    const category = classifyBuildingFacadeCategory(building);
+    const colorKey = building.color ? building.color.trim().toLowerCase() : '';
+    const cacheKey = `${category}|${colorKey}`;
+    const cached = facadeMaterialCache.get(cacheKey);
+    if (cached) return cached;
+
+    const pal = FACADE_PALETTES[category];
+    const texPair = createProceduralFacadeCanvasTextures(category, building.color);
+    let wallColor = new THREE.Color(pal.wallBase);
+    if (building.color) {
+      try {
+        wallColor = new THREE.Color(building.color);
+      } catch {
+        // keep category default
+      }
+    }
+
+    const wallMat = new THREE.MeshStandardMaterial({
+      color: texPair ? 0xffffff : wallColor,
+      map: texPair?.map ?? null,
+      roughnessMap: texPair?.roughnessMap ?? null,
+      roughness: texPair ? 1.0 : pal.wallRough,
+      metalness: pal.metalness,
+    });
+    wallMat.userData.stageblockFacadeCategory = category;
+
+    const roofMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(pal.roofBase),
+      roughness: 0.88,
+      metalness: 0.04,
+    });
+    roofMat.userData.stageblockFacadeCategory = `${category}:roof`;
+
+    if (texPair) {
+      ownedTextures.push(texPair.map, texPair.roughnessMap);
+    }
+    ownedMaterials.push(wallMat, roofMat);
+
+    const pair: [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial] = [wallMat, roofMat];
+    facadeMaterialCache.set(cacheKey, pair);
+    return pair;
+  };
+
   for (const building of data.buildings) {
     const groundY = sampleElevation(building.centroid[0], building.centroid[1]);
     const baseY = groundY - sinkMeters;
+    const facadeCategory =
+      buildingStyle === 'procedural-facade' ? classifyBuildingFacadeCategory(building) : null;
+    const bGeoOpts: BuildingGeometryOptions | undefined =
+      building.roofShape || building.roofHeightMeters !== undefined || facadeCategory
+        ? {
+            roofShape: building.roofShape,
+            roofHeightMeters: building.roofHeightMeters,
+            storyHeightMeters: facadeCategory
+              ? facadeStoryHeightForCategory(facadeCategory)
+              : undefined,
+          }
+        : undefined;
+
     const bGeo = buildBuildingGeometry(
       building.footprint,
       building.heightMeters + sinkMeters,
       building.minHeightMeters,
       baseY,
+      bGeoOpts,
     );
     const pos = bGeo.getAttribute('position');
     if (!pos || pos.count === 0) {
@@ -847,7 +1975,12 @@ export function createGeoContext(
     }
     ownedGeometries.push(bGeo);
 
-    const mesh = new THREE.Mesh(bGeo, getBuildingMaterial(building.color));
+    const bMat =
+      buildingStyle === 'procedural-facade'
+        ? getProceduralFacadeMaterials(building)
+        : getMassingBuildingMaterial(building.color);
+
+    const mesh = new THREE.Mesh(bGeo, bMat);
     mesh.name = building.name ?? building.id;
     mesh.castShadow = buildingCastShadow;
     mesh.receiveShadow = buildingReceiveShadow;
@@ -889,6 +2022,48 @@ export function createGeoContext(
     mesh.name = road.name ?? road.id;
     mesh.receiveShadow = true;
     roadsGroup.add(mesh);
+  }
+
+  if (opts.roadCurbs === true && data.roads.length > 0) {
+    const curbsGeo = buildRoadCurbsGeometry(data.roads, sampleElevation);
+    const curbPos = curbsGeo.getAttribute('position');
+    if (curbPos && curbPos.count > 0) {
+      ownedGeometries.push(curbsGeo);
+      const curbMat = new THREE.MeshStandardMaterial({
+        color: 0x9fa3a8,
+        roughness: 0.88,
+        metalness: 0.02,
+      });
+      ownedMaterials.push(curbMat);
+      const curbMesh = new THREE.Mesh(curbsGeo, curbMat);
+      curbMesh.name = `${data.id}_road_curbs`;
+      curbMesh.receiveShadow = true;
+      curbMesh.castShadow = opts.castShadow ?? true;
+      roadsGroup.add(curbMesh);
+    } else {
+      curbsGeo.dispose();
+    }
+
+    const markingsGeo = buildRoadCenterMarkingsGeometry(data.roads, sampleElevation);
+    const markPos = markingsGeo.getAttribute('position');
+    if (markPos && markPos.count > 0) {
+      ownedGeometries.push(markingsGeo);
+      const markMat = new THREE.MeshStandardMaterial({
+        color: 0xe4e0d5,
+        roughness: 0.78,
+        metalness: 0.02,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      ownedMaterials.push(markMat);
+      const markMesh = new THREE.Mesh(markingsGeo, markMat);
+      markMesh.name = `${data.id}_road_markings`;
+      markMesh.receiveShadow = true;
+      roadsGroup.add(markMesh);
+    } else {
+      markingsGeo.dispose();
+    }
   }
   root.add(roadsGroup);
 
@@ -952,8 +2127,10 @@ export function createGeoContext(
   const dispose = (): void => {
     for (const g of ownedGeometries) g.dispose();
     for (const m of ownedMaterials) m.dispose();
+    for (const t of ownedTextures) t.dispose();
     ownedGeometries.length = 0;
     ownedMaterials.length = 0;
+    ownedTextures.length = 0;
   };
 
   return {

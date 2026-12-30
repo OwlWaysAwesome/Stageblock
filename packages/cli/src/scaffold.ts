@@ -21,10 +21,32 @@ export const VITE_CONFIG_CANDIDATES = [
 ] as const;
 
 export const BLOCK_DEPENDENCIES: Record<string, readonly string[]> = {
+  foliage: ['shaderHook'],
+  weathering: ['shaderHook'],
+  materials: ['shaderHook'],
+  sky: ['shaderHook'],
+  terrain: ['shaderHook'],
   assets: ['weathering', 'foliage'],
   csm: ['stage'],
   probes: ['stage'],
   webgpu: ['stage'],
+  audio: ['stage'],
+  sequencer: ['stage'],
+  world: ['stage'],
+  scene: [
+    'stage',
+    'sky',
+    'rig',
+    'terrain',
+    'water',
+    'materials',
+    'weathering',
+    'assets',
+    'geo',
+    'splats',
+    'lens',
+  ],
+  viewer: ['scene', 'webgpu'],
 };
 
 export interface BlockEntry {
@@ -64,7 +86,7 @@ export interface CreateProjectOptions {
   skillPath?: string;
 }
 
-const DEFAULT_VITE_CONFIG = `import { defineConfig } from 'vite';
+export const DEFAULT_VITE_CONFIG = `import { defineConfig } from 'vite';
 
 export default defineConfig({
   resolve: {

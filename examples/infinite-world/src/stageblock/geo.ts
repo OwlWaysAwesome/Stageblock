@@ -2732,3 +2732,743 @@ export function createBranchingTree(opts: BranchingTreeOptions = {}): THREE.Grou
   group.userData.stageblock = { role: 'foliage', boundsShape: 'cylinder' };
   return group;
 }
+
+// ============================================================================
+// Architectural Chamfered & Structural Steel Primitives (v2.0)
+// ============================================================================
+
+export type StructuralBeamProfile = 'i-beam' | 'h-beam' | 'c-channel' | 'l-angle' | 'w-beam';
+
+export interface StructuralBeamOptions {
+  /** Structural cross-section profile (default `'i-beam'`). */
+  profile?: StructuralBeamProfile;
+  /** Length along local X axis in meters (default `3.0`). */
+  length?: number;
+  /** Overall section height along Y in meters (default `0.18`). */
+  height?: number;
+  /** Overall section width along Z in meters (default `0.12`). */
+  width?: number;
+  /** Flange/web steel wall thickness in meters (default `0.014`). */
+  thickness?: number;
+  /** UV meters per repeat along beam length (default `1.0`). */
+  uvLengthScale?: number;
+}
+
+export interface ContactShadowDecalOptions {
+  /** Width along X in meters (default `1.2`). */
+  width?: number;
+  /** Depth along Z in meters (default `1.2`). */
+  depth?: number;
+  /** Shape falloff: `'ellipse'` or `'rounded-rect'` (default `'ellipse'`). */
+  shape?: 'ellipse' | 'rounded-rect';
+  /** Peak shadow opacity in `[0..1]` (default `0.48`). */
+  opacity?: number;
+  /** Softness of edge falloff in `[0.05..0.95]` (default `0.45`). */
+  softness?: number;
+  /** Contact shadow tint (default `'#0a0c12'`). */
+  color?: THREE.ColorRepresentation;
+  /** Slight vertical lift in meters to prevent z-fighting (default `0.004`). */
+  yOffset?: number;
+  name?: string;
+}
+
+/**
+ * Creates a chamfered/beveled box `BufferGeometry` with clean planar UVs and beveled edges
+ * that catch crisp specular highlights (eliminating razor-sharp CG primitive edges on concrete
+ * slabs, pedestals, curbs, timber beams, and architectural frames).
+ */
+export function createBeveledBoxGeometry(
+  width: number,
+  height: number,
+  depth: number,
+  bevel = 0.015,
+  bevelSegments = 2,
+): THREE.BufferGeometry {
+  const w = Math.max(0.01, width);
+  const h = Math.max(0.01, height);
+  const d = Math.max(0.01, depth);
+  const maxBevel = Math.min(w, h, d) * 0.38;
+  const b = Math.max(0.001, Math.min(bevel, maxBevel));
+  const segs = Math.max(1, Math.min(5, Math.round(bevelSegments)));
+
+  const innerW = Math.max(0.002, w - b * 2);
+  const innerH = Math.max(0.002, h - b * 2);
+  const innerD = Math.max(0.002, d - b * 2);
+
+  // Rounded rectangle in XY, extruded along Z with matching bevel so all 12 edges are chamfered
+  const hw = innerW * 0.5;
+  const hh = innerH * 0.5;
+  const r = Math.min(b * 0.65, hw * 0.45, hh * 0.45);
+
+  const shape = new THREE.Shape();
+  shape.moveTo(-hw + r, -hh);
+  shape.lineTo(hw - r, -hh);
+  shape.quadraticCurveTo(hw, -hh, hw, -hh + r);
+  shape.lineTo(hw, hh - r);
+  shape.quadraticCurveTo(hw, hh, hw - r, hh);
+  shape.lineTo(-hw + r, hh);
+  shape.quadraticCurveTo(-hw, hh, -hw, hh - r);
+  shape.lineTo(-hw, -hh + r);
+  shape.quadraticCurveTo(-hw, -hh, -hw + r, -hh);
+
+  const raw = new THREE.ExtrudeGeometry(shape, {
+    depth: innerD,
+    bevelEnabled: true,
+    bevelThickness: b,
+    bevelSize: b,
+    bevelSegments: segs,
+    curveSegments: segs + 1,
+  });
+  raw.translate(0, 0, -innerD * 0.5);
+  raw.computeVertexNormals();
+
+  // Compute world-scale planar box UVs so PBR maps tile cleanly without stretching across bevels
+  const pos = raw.getAttribute('position') as THREE.BufferAttribute;
+  const norm = raw.getAttribute('normal') as THREE.BufferAttribute;
+  const uvs = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    const [u, v] = computePlanarUv(
+      pos.getX(i),
+      pos.getY(i),
+      pos.getZ(i),
+      norm.getX(i),
+      norm.getY(i),
+      norm.getZ(i),
+    );
+    uvs[i * 2] = u;
+    uvs[i * 2 + 1] = v;
+  }
+  raw.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+
+  const clean = sanitizeAndIndexGeometry(raw, { weldEpsilon: 1e-5 });
+  raw.dispose();
+  return clean;
+}
+
+/**
+ * Generates an extruded architectural structural steel section (`i-beam`, `h-beam`,
+ * `c-channel`, `l-angle`, or highway `w-beam` guardrail) centered along local X.
+ */
+export function createStructuralBeamGeometry(
+  opts: StructuralBeamOptions = {},
+): THREE.BufferGeometry {
+  const profile: StructuralBeamProfile = opts.profile ?? 'i-beam';
+  const length = Math.max(0.05, opts.length ?? 3.0);
+  const h = Math.max(0.02, opts.height ?? 0.18);
+  const w = Math.max(0.02, opts.width ?? (profile === 'h-beam' ? h : h * 0.65));
+  const t = Math.max(0.003, Math.min(opts.thickness ?? Math.min(h, w) * 0.12, Math.min(h, w) * 0.42));
+  const uvScale = Math.max(0.05, opts.uvLengthScale ?? 1.0);
+
+  const hw = w * 0.5;
+  const hh = h * 0.5;
+  const ht = t * 0.5;
+  const shape = new THREE.Shape();
+
+  if (profile === 'i-beam' || profile === 'h-beam') {
+    shape.moveTo(-hw, -hh);
+    shape.lineTo(hw, -hh);
+    shape.lineTo(hw, -hh + t);
+    shape.lineTo(ht, -hh + t);
+    shape.lineTo(ht, hh - t);
+    shape.lineTo(hw, hh - t);
+    shape.lineTo(hw, hh);
+    shape.lineTo(-hw, hh);
+    shape.lineTo(-hw, hh - t);
+    shape.lineTo(-ht, hh - t);
+    shape.lineTo(-ht, -hh + t);
+    shape.lineTo(-hw, -hh + t);
+    shape.closePath();
+  } else if (profile === 'c-channel') {
+    shape.moveTo(-hw, -hh);
+    shape.lineTo(hw, -hh);
+    shape.lineTo(hw, -hh + t);
+    shape.lineTo(-hw + t, -hh + t);
+    shape.lineTo(-hw + t, hh - t);
+    shape.lineTo(hw, hh - t);
+    shape.lineTo(hw, hh);
+    shape.lineTo(-hw, hh);
+    shape.closePath();
+  } else if (profile === 'l-angle') {
+    shape.moveTo(-hw, -hh);
+    shape.lineTo(hw, -hh);
+    shape.lineTo(hw, -hh + t);
+    shape.lineTo(-hw + t, -hh + t);
+    shape.lineTo(-hw + t, hh);
+    shape.lineTo(-hw, hh);
+    shape.closePath();
+  } else {
+    // Highway W-beam corrugated guardrail section
+    const d1 = w * 0.55;
+    const d2 = w * 0.22;
+    const d3 = w * 0.68;
+    const pts: Array<[number, number]> = [
+      [0, -hh],
+      [d1, -hh * 0.72],
+      [d2, -hh * 0.28],
+      [d3, 0],
+      [d2, hh * 0.28],
+      [d1, hh * 0.72],
+      [0, hh],
+      [-t, hh],
+      [d1 - t, hh * 0.72],
+      [d2 - t, hh * 0.28],
+      [d3 - t, 0],
+      [d2 - t, -hh * 0.28],
+      [d1 - t, -hh * 0.72],
+      [-t, -hh],
+    ];
+    shape.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) {
+      shape.lineTo(pts[i][0], pts[i][1]);
+    }
+    shape.closePath();
+  }
+
+  const raw = new THREE.ExtrudeGeometry(shape, {
+    depth: length,
+    bevelEnabled: false,
+  });
+  raw.rotateY(Math.PI / 2);
+  raw.translate(-length * 0.5, 0, 0);
+  raw.computeVertexNormals();
+
+  // Remap UVs cleanly along beam length (U) and cross-section height (V)
+  const pos = raw.getAttribute('position') as THREE.BufferAttribute;
+  const uvs = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    uvs[i * 2] = (pos.getX(i) + length * 0.5) / uvScale;
+    uvs[i * 2 + 1] = (pos.getY(i) + hh) / Math.max(h, 0.01);
+  }
+  raw.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+
+  const clean = sanitizeAndIndexGeometry(raw, { weldEpsilon: 1e-5 });
+  raw.dispose();
+  return clean;
+}
+
+/**
+ * Creates a lightweight analytical contact-shadow decal plane to ground columns, benches,
+ * signs, and street furniture onto floors/platforms with crisp ambient occlusion seams
+ * (zero GTAO overhead required).
+ */
+export function createContactShadowDecal(opts: ContactShadowDecalOptions = {}): THREE.Mesh {
+  const width = Math.max(0.05, opts.width ?? 1.2);
+  const depth = Math.max(0.05, opts.depth ?? 1.2);
+  const shape = opts.shape ?? 'ellipse';
+  const opacity = THREE.MathUtils.clamp(opts.opacity ?? 0.48, 0.02, 0.95);
+  const softness = THREE.MathUtils.clamp(opts.softness ?? 0.45, 0.05, 0.95);
+  const color = new THREE.Color(opts.color ?? '#0a0c12');
+  const yOffset = opts.yOffset ?? 0.004;
+
+  const geo = new THREE.PlaneGeometry(width, depth);
+  geo.rotateX(-Math.PI / 2);
+  geo.translate(0, yOffset, 0);
+
+  const mat = new THREE.ShaderMaterial({
+    name: `${opts.name ?? 'stageblock_contact_shadow'}_mat`,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+    uniforms: {
+      uColor: { value: color },
+      uOpacity: { value: opacity },
+      uSoftness: { value: softness },
+      uRoundedRect: { value: shape === 'rounded-rect' ? 1.0 : 0.0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform float uSoftness;
+      uniform float uRoundedRect;
+      varying vec2 vUv;
+
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float d;
+        if (uRoundedRect > 0.5) {
+          vec2 q = abs(p) - vec2(1.0 - uSoftness);
+          d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+          float alpha = (1.0 - smoothstep(-uSoftness * 0.25, uSoftness, d)) * uOpacity;
+          if (alpha < 0.003) discard;
+          gl_FragColor = vec4(uColor, alpha);
+        } else {
+          d = length(p);
+          float alpha = pow(clamp(1.0 - smoothstep(1.0 - uSoftness, 1.0, d), 0.0, 1.0), 1.45) * uOpacity;
+          if (alpha < 0.003) discard;
+          gl_FragColor = vec4(uColor, alpha);
+        }
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = opts.name ?? 'stageblock_contact_shadow';
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.renderOrder = 2;
+  mesh.userData.stageblock = {
+    role: 'prop',
+    allowFloat: true,
+    allowOverlap: true,
+    excludeFromGtao: true,
+  };
+  return mesh;
+}
+
+// ============================================================================
+// Real-World Architectural Wear, Distress & Distance-Scaled Geometry LOD (v2.1)
+// ============================================================================
+
+export interface RealWorldWearOptions {
+  /** Edge & corner chipping/battering displacement amplitude in meters (default `0.004`). */
+  edgeChip?: number;
+  /** Gentle organic bow/twist/sag warp along the longest span in meters (default `0.005`). */
+  plankWarp?: number;
+  /** Subtle low-frequency organic surface undulation in meters (default `0.0025`). */
+  surfaceUndulation?: number;
+  /** Spatial noise frequency for chips & surface wear in cycles/meter (default `14.0`). */
+  frequency?: number;
+  /** Auto-subdivide triangles with edges longer than this threshold (meters) so wear curves smoothly (default `0.28`; set `0` to skip). */
+  maxEdgeLength?: number;
+  /** Max subdivision passes (1..2, default `2`). */
+  maxSubdivisions?: number;
+  /** Deterministic wear seed (default `1337`). */
+  seed?: number;
+}
+
+function wearHash3(x: number, y: number, z: number, seed: number): number {
+  const s = Math.sin(x * 127.1 + y * 311.7 + z * 74.7 + seed * 19.19) * 43758.5453123;
+  return s - Math.floor(s);
+}
+
+function wearValueNoise3(x: number, y: number, z: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fy = y - iy;
+  const fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const uz = fz * fz * (3 - 2 * fz);
+
+  const n000 = wearHash3(ix, iy, iz, seed);
+  const n100 = wearHash3(ix + 1, iy, iz, seed);
+  const n010 = wearHash3(ix, iy + 1, iz, seed);
+  const n110 = wearHash3(ix + 1, iy + 1, iz, seed);
+  const n001 = wearHash3(ix, iy, iz + 1, seed);
+  const n101 = wearHash3(ix + 1, iy, iz + 1, seed);
+  const n011 = wearHash3(ix, iy + 1, iz + 1, seed);
+  const n111 = wearHash3(ix + 1, iy + 1, iz + 1, seed);
+
+  const nx00 = n000 + (n100 - n000) * ux;
+  const nx10 = n010 + (n110 - n010) * ux;
+  const nx01 = n001 + (n101 - n001) * ux;
+  const nx11 = n011 + (n111 - n011) * ux;
+  const nxy0 = nx00 + (nx10 - nx00) * uy;
+  const nxy1 = nx01 + (nx11 - nx01) * uy;
+  return nxy0 + (nxy1 - nxy0) * uz;
+}
+
+function subdivideLongTriangles(
+  geo: THREE.BufferGeometry,
+  maxEdgeLen: number,
+  passes: number,
+): THREE.BufferGeometry {
+  const maxLenSq = maxEdgeLen * maxEdgeLen;
+  let current = geo;
+
+  for (let pass = 0; pass < passes; pass++) {
+    const pos = current.getAttribute('position') as THREE.BufferAttribute;
+    const uv = current.getAttribute('uv') as THREE.BufferAttribute | undefined;
+    const idx = current.getIndex();
+    const triCount = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+    if (triCount === 0 || triCount > 12000) break;
+
+    let anySplit = false;
+    const outPos: number[] = [];
+    const outUv: number[] = [];
+
+    const readVert = (vi: number): [number, number, number, number, number] => [
+      pos.getX(vi),
+      pos.getY(vi),
+      pos.getZ(vi),
+      uv ? uv.getX(vi) : 0,
+      uv ? uv.getY(vi) : 0,
+    ];
+    const pushV = (v: [number, number, number, number, number]): void => {
+      outPos.push(v[0], v[1], v[2]);
+      outUv.push(v[3], v[4]);
+    };
+    const midV = (
+      a: [number, number, number, number, number],
+      b: [number, number, number, number, number],
+    ): [number, number, number, number, number] => [
+      (a[0] + b[0]) * 0.5,
+      (a[1] + b[1]) * 0.5,
+      (a[2] + b[2]) * 0.5,
+      (a[3] + b[3]) * 0.5,
+      (a[4] + b[4]) * 0.5,
+    ];
+    const distSq = (
+      a: [number, number, number, number, number],
+      b: [number, number, number, number, number],
+    ): number => {
+      const dx = a[0] - b[0];
+      const dy = a[1] - b[1];
+      const dz = a[2] - b[2];
+      return dx * dx + dy * dy + dz * dz;
+    };
+
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idx ? idx.getX(t * 3) : t * 3;
+      const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+      const a = readVert(i0);
+      const b = readVert(i1);
+      const c = readVert(i2);
+      const d01 = distSq(a, b);
+      const d12 = distSq(b, c);
+      const d20 = distSq(c, a);
+      const longest = Math.max(d01, d12, d20);
+
+      if (longest <= maxLenSq) {
+        pushV(a);
+        pushV(b);
+        pushV(c);
+        continue;
+      }
+
+      anySplit = true;
+      if (d01 >= d12 && d01 >= d20) {
+        const m = midV(a, b);
+        pushV(a); pushV(m); pushV(c);
+        pushV(m); pushV(b); pushV(c);
+      } else if (d12 >= d01 && d12 >= d20) {
+        const m = midV(b, c);
+        pushV(a); pushV(b); pushV(m);
+        pushV(a); pushV(m); pushV(c);
+      } else {
+        const m = midV(c, a);
+        pushV(a); pushV(b); pushV(m);
+        pushV(m); pushV(b); pushV(c);
+      }
+    }
+
+    if (!anySplit) break;
+
+    const nextGeo = new THREE.BufferGeometry();
+    nextGeo.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
+    nextGeo.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
+    if (current !== geo) current.dispose();
+    current = nextGeo;
+  }
+
+  return current;
+}
+
+/**
+ * Breaks CAD-perfect sharp geometry on public benches, concrete slabs, pedestals, timber planks,
+ * and curbs by adding deterministic organic edge chipping, subtle plank warp/bowing, and
+ * micro-surface undulation so silhouettes and grazing sunset highlights read as real-world aged objects.
+ */
+export function applyRealWorldWear(
+  geometry: THREE.BufferGeometry,
+  opts: RealWorldWearOptions = {},
+): THREE.BufferGeometry {
+  const edgeChip = Math.max(0, opts.edgeChip ?? 0.004);
+  const plankWarp = Math.max(0, opts.plankWarp ?? 0.005);
+  const surfaceUndulation = Math.max(0, opts.surfaceUndulation ?? 0.0025);
+  const frequency = Math.max(0.5, opts.frequency ?? 14.0);
+  const maxEdgeLen = opts.maxEdgeLength ?? 0.28;
+  const maxSubdiv = THREE.MathUtils.clamp(Math.round(opts.maxSubdivisions ?? 2), 0, 2);
+  const seed = opts.seed ?? 1337;
+
+  const working =
+    maxEdgeLen > 0 && maxSubdiv > 0
+      ? subdivideLongTriangles(geometry, maxEdgeLen, maxSubdiv)
+      : geometry.clone();
+
+  working.computeBoundingBox();
+  const box = working.boundingBox;
+  if (!box || box.isEmpty()) {
+    return sanitizeAndIndexGeometry(working, { recomputeNormals: true, weldEpsilon: 1e-5 });
+  }
+
+  const center = new THREE.Vector3();
+  const size = new THREE.Vector3();
+  box.getCenter(center);
+  box.getSize(size);
+  const hx = Math.max(size.x * 0.5, 1e-4);
+  const hy = Math.max(size.y * 0.5, 1e-4);
+  const hz = Math.max(size.z * 0.5, 1e-4);
+  const longAlongX = size.x >= size.z;
+
+  const pos = working.getAttribute('position') as THREE.BufferAttribute;
+  const phaseA = (seed % 997) * 0.13;
+  const phaseB = (seed % 613) * 0.21;
+
+  for (let i = 0; i < pos.count; i++) {
+    let px = pos.getX(i);
+    let py = pos.getY(i);
+    let pz = pos.getZ(i);
+
+    const nx = (px - center.x) / hx;
+    const ny = (py - center.y) / hy;
+    const nz = (pz - center.z) / hz;
+    const ax = Math.min(1, Math.abs(nx));
+    const ay = Math.min(1, Math.abs(ny));
+    const az = Math.min(1, Math.abs(nz));
+
+    // Edge/corner proximity weight: highest where 2 or 3 axes approach the bounding envelope
+    const ex = THREE.MathUtils.smoothstep(ax, 0.72, 1.0);
+    const ey = THREE.MathUtils.smoothstep(ay, 0.72, 1.0);
+    const ez = THREE.MathUtils.smoothstep(az, 0.72, 1.0);
+    const edgeWeight = Math.min(1, ex * ey + ey * ez + ez * ex);
+
+    if (edgeChip > 0 && edgeWeight > 0.01) {
+      const nChip =
+        wearValueNoise3(px * frequency, py * frequency, pz * frequency, seed) * 0.65 +
+        wearValueNoise3(px * frequency * 2.3, py * frequency * 2.3, pz * frequency * 2.3, seed + 17) * 0.35;
+      // Bias slightly inward so battered edges feel chipped/worn down rather than spiky
+      const chipAmt = (nChip - 0.62) * edgeChip * edgeWeight;
+      px += Math.sign(nx || 1) * chipAmt * ex;
+      py += Math.sign(ny || 1) * chipAmt * ey;
+      pz += Math.sign(nz || 1) * chipAmt * ez;
+    }
+
+    if (surfaceUndulation > 0) {
+      const nSurf =
+        wearValueNoise3(px * frequency * 0.32, py * frequency * 0.32, pz * frequency * 0.32, seed + 41) -
+        0.5;
+      py += nSurf * surfaceUndulation;
+      px += nSurf * surfaceUndulation * 0.4;
+      pz += nSurf * surfaceUndulation * 0.4;
+    }
+
+    if (plankWarp > 0) {
+      const spanT = longAlongX ? nx : nz;
+      // Gentle bow + slight sag in middle + subtle twist along length
+      const bow = Math.sin(spanT * Math.PI * 0.5 + phaseA) * plankWarp * 0.45 - (1 - spanT * spanT) * plankWarp * 0.55;
+      const twist = Math.sin(spanT * 1.4 + phaseB) * plankWarp * 0.35 * (longAlongX ? nz : nx);
+      py += bow + twist;
+    }
+
+    pos.setXYZ(i, px, py, pz);
+  }
+  pos.needsUpdate = true;
+
+  const clean = sanitizeAndIndexGeometry(working, {
+    recomputeNormals: true,
+    weldEpsilon: 1e-5,
+  });
+  if (working !== geometry) working.dispose();
+  return clean;
+}
+
+export interface DistanceLodLevel {
+  /** Minimum camera distance in meters where this level activates (first level should be `0`). */
+  distance: number;
+  /** Mesh or Group rendered at this distance tier. */
+  object: THREE.Object3D;
+}
+
+export interface DistanceLodOptions {
+  name?: string;
+  hysteresis?: number;
+  castShadow?: boolean;
+  receiveShadow?: boolean;
+}
+
+/**
+ * Builds a Stageblock distance-scaled geometry LOD container (`THREE.LOD`) so hero props
+ * render crisp beveled/worn high-detail meshes up close and switch automatically to
+ * lightweight geometry tiers at medium/far camera distances.
+ */
+export function createDistanceLod(
+  levels: DistanceLodLevel[],
+  opts: DistanceLodOptions = {},
+): THREE.LOD {
+  const lod = new THREE.LOD();
+  lod.name = opts.name ?? 'stageblock_distance_lod';
+  const sorted = [...levels].sort((a, b) => a.distance - b.distance);
+  const hyst = THREE.MathUtils.clamp(opts.hysteresis ?? 0.08, 0, 0.4);
+
+  for (const lvl of sorted) {
+    if (opts.castShadow !== undefined || opts.receiveShadow !== undefined) {
+      lvl.object.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          if (opts.castShadow !== undefined) child.castShadow = opts.castShadow;
+          if (opts.receiveShadow !== undefined) child.receiveShadow = opts.receiveShadow;
+        }
+      });
+    }
+    lod.addLevel(lvl.object, Math.max(0, lvl.distance), hyst);
+  }
+  return lod;
+}
+
+// ============================================================================
+// Sculpted Natural Boulders, Coastal Rocks & Breakwater Tetrapods (v2.2)
+// Replaces faceted low-poly non-indexed DodecahedronGeometry origami rocks!
+// ============================================================================
+
+export type SculptedRockStyle = 'boulder' | 'stratified' | 'coastal-slab' | 'tetrapod';
+
+export interface SculptedRockOptions {
+  /** Rock silhouette style (default `'boulder'`). */
+  style?: SculptedRockStyle;
+  /** Nominal rock radius in meters (default `1.0`). */
+  radius?: number;
+  /** Non-uniform axis scale `[sx, sy, sz]` (default `[1.25, 0.72, 1.05]`). */
+  scale?: [number, number, number];
+  /** Mesh subdivision detail (`1..3`, default `2` -> smooth 22×16 indexed rock). */
+  detail?: number;
+  /** Angular cleavage / cragginess intensity `[0..1]` (default `0.42`). */
+  cragginess?: number;
+  /** Flatten bottom slightly so boulders sit heavily into shore/earth (default `true`). */
+  flatBase?: boolean;
+  /** Deterministic RNG seed (default `1337`). */
+  seed?: number;
+}
+
+/**
+ * Generates an indexed, smoothly shaded, naturally fractured boulder, stratified coastal
+ * rock, or Japanese concrete breakwater tetrapod — completely replacing faceted non-indexed
+ * `DodecahedronGeometry` / `IcosahedronGeometry` origami rocks.
+ */
+export function createSculptedRockGeometry(
+  opts: SculptedRockOptions = {},
+): THREE.BufferGeometry {
+  const style: SculptedRockStyle = opts.style ?? 'boulder';
+  const radius = Math.max(0.05, opts.radius ?? 1.0);
+  const [sx, sy, sz] = opts.scale ?? [1.25, 0.72, 1.05];
+  const detail = THREE.MathUtils.clamp(Math.round(opts.detail ?? 2), 1, 3);
+  const crag = THREE.MathUtils.clamp(opts.cragginess ?? 0.42, 0, 1);
+  const flatBase = opts.flatBase ?? true;
+  const seed = opts.seed ?? 1337;
+
+  if (style === 'tetrapod') {
+    // Authentic Japanese concrete breakwater tetrapod: 4 tapered chamfered legs radiating at 109.5°
+    const legDirs = [
+      new THREE.Vector3(0, 1, 0),
+      new THREE.Vector3(Math.sqrt(8 / 9), -1 / 3, 0),
+      new THREE.Vector3(-Math.sqrt(2 / 9), -1 / 3, Math.sqrt(2 / 3)),
+      new THREE.Vector3(-Math.sqrt(2 / 9), -1 / 3, -Math.sqrt(2 / 3)),
+    ];
+    const parts: THREE.BufferGeometry[] = [];
+    const hub = new THREE.SphereGeometry(radius * 0.44, 12, 10);
+    parts.push(hub);
+    const upAxis = new THREE.Vector3(0, 1, 0);
+    const q = new THREE.Quaternion();
+    const m = new THREE.Matrix4();
+    const legLen = radius * 1.15;
+    for (const dir of legDirs) {
+      const leg = new THREE.CylinderGeometry(radius * 0.24, radius * 0.42, legLen, 10, 3);
+      leg.translate(0, legLen * 0.5, 0);
+      const cap = new THREE.SphereGeometry(radius * 0.24, 10, 6);
+      cap.translate(0, legLen, 0);
+      q.setFromUnitVectors(upAxis, dir.clone().normalize());
+      m.makeRotationFromQuaternion(q);
+      leg.applyMatrix4(m);
+      cap.applyMatrix4(m);
+      parts.push(leg, cap);
+    }
+    const merged = mergeIndexedGeometries(parts);
+    for (const p of parts) p.dispose();
+    const worn = applyRealWorldWear(merged, {
+      edgeChip: radius * 0.018,
+      plankWarp: 0,
+      surfaceUndulation: radius * 0.015,
+      frequency: 6.0 / Math.max(radius, 0.2),
+      maxEdgeLength: 0,
+      seed,
+    });
+    merged.dispose();
+    return worn;
+  }
+
+  const segW = detail === 1 ? 14 : detail === 3 ? 28 : 20;
+  const segH = detail === 1 ? 10 : detail === 3 ? 20 : 14;
+  const geo = new THREE.SphereGeometry(radius, segW, segH);
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+
+  // Deterministic cleavage planes (like natural volcanic/granite fracture facets, smoothly beveled!)
+  const planes: Array<{ nx: number; ny: number; nz: number; dist: number }> = [];
+  const planeCount = style === 'coastal-slab' ? 6 : 5;
+  for (let p = 0; p < planeCount; p++) {
+    const a = wearHash3(p, 1.3, 2.7, seed) * Math.PI * 2;
+    const b = (wearHash3(p, 4.1, 7.9, seed) - 0.35) * Math.PI * 0.7;
+    const nx = Math.cos(a) * Math.cos(b);
+    const ny = Math.sin(b);
+    const nz = Math.sin(a) * Math.cos(b);
+    const dist = radius * (0.68 + wearHash3(p, 9.2, 3.4, seed) * 0.24);
+    planes.push({ nx, ny, nz, dist });
+  }
+
+  for (let i = 0; i < pos.count; i++) {
+    const ox = pos.getX(i);
+    const oy = pos.getY(i);
+    const oz = pos.getZ(i);
+    const invR = 1 / Math.max(radius, 1e-4);
+    const ux = ox * invR;
+    const uy = oy * invR;
+    const uz = oz * invR;
+
+    // Multi-octave 3D organic rock massing + ridged crags
+    const n1 = wearValueNoise3(ux * 1.85 + 3.1, uy * 1.85 - 1.7, uz * 1.85 + 4.3, seed) - 0.5;
+    const n2 = wearValueNoise3(ux * 3.9 - 2.4, uy * 3.9 + 5.1, uz * 3.9 - 3.2, seed + 31) - 0.5;
+    const n3 = wearValueNoise3(ux * 7.6 + 7.2, uy * 7.6 + 2.8, uz * 7.6 - 6.4, seed + 73) - 0.5;
+    let disp = 1.0 + n1 * (0.34 + crag * 0.26) + n2 * (0.14 + crag * 0.14) + n3 * (0.04 + crag * 0.05);
+
+    if (style === 'stratified') {
+      // Sedimentary/basalt horizontal bedding ledges
+      const strata = Math.sin(uy * 7.5 + n1 * 3.2) * 0.08 * (0.5 + crag);
+      disp += strata;
+    }
+
+    let px = ox * disp;
+    let py = oy * disp;
+    let pz = oz * disp;
+
+    // Smoothly bevel against natural cleavage planes (smin-like clamp for natural weathered faces, zero razor spikes!)
+    for (let p = 0; p < planes.length; p++) {
+      const pl = planes[p];
+      const d = px * pl.nx + py * pl.ny + pz * pl.nz;
+      const excess = d - pl.dist;
+      if (excess > 0) {
+        const push = excess * (0.38 + crag * 0.36);
+        px -= pl.nx * push;
+        py -= pl.ny * push;
+        pz -= pl.nz * push;
+      }
+    }
+
+    px *= sx;
+    py *= sy;
+    pz *= sz;
+
+    if (flatBase && py < -radius * sy * 0.42) {
+      py = -radius * sy * 0.42 + (py + radius * sy * 0.42) * 0.28;
+    }
+
+    pos.setXYZ(i, px, py, pz);
+  }
+  pos.needsUpdate = true;
+
+  const clean = sanitizeAndIndexGeometry(geo, {
+    recomputeNormals: true,
+    weldEpsilon: 1e-4,
+  });
+  geo.dispose();
+  return clean;
+}
