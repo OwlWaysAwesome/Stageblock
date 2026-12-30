@@ -384,13 +384,16 @@ export interface DoctorResult {
   };
 }
 
-export type CreateTemplate = 'minimal' | 'stylized' | 'architectural';
+export type CreateTemplate = 'blank' | 'minimal' | 'stylized' | 'architectural';
 
 export interface CreateProjectResult {
   status: 'OK';
   projectDir: string;
   template: CreateTemplate;
   profile: QualityProfile;
+  includeStarterMeshes: boolean;
+  world?: string;
+  blueprintPath?: string;
   blocksDir: string;
   configPath: string;
   viteConfigPath: string;
@@ -667,7 +670,7 @@ export interface SyncBlocksResult {
   warnings?: string[];
 }
 
-export type ExportSceneFormat = 'bundle' | 'glb';
+export type ExportSceneFormat = 'bundle' | 'glb' | 'html' | 'react';
 
 export interface ExportManifestAssetEntry {
   path: string;

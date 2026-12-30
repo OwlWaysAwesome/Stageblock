@@ -383,7 +383,7 @@ describe('stageblock mcp server', () => {
         name: string;
         inputSchema: { type: string; additionalProperties: boolean; required?: string[] };
       }>;
-      assert.equal(tools.length, 20);
+      assert.equal(tools.length, 22);
       assert.deepEqual(
         tools.map((t) => t.name),
         [
@@ -407,9 +407,11 @@ describe('stageblock mcp server', () => {
           'patch_scene',
           'inspect_entity',
           'validate_blueprint',
+          'auto_fix_scene',
+          'plan_world',
         ],
       );
-      const optionalOnlyTools = new Set(['doctor_project', 'add_blocks']);
+      const optionalOnlyTools = new Set(['doctor_project', 'add_blocks', 'auto_fix_scene']);
       for (const tool of tools) {
         assert.equal(tool.inputSchema.type, 'object');
         assert.equal(tool.inputSchema.additionalProperties, false);
@@ -451,6 +453,32 @@ describe('stageblock mcp server', () => {
       assert.equal(errStructured.status, 'ERROR');
       assert.ok(errStructured.error?.includes('heroImagePath'));
 
+      // 3b) MCP create_project with explicit world kind omits predefined starter meshes
+      const customWorldDir = path.join(tmpDir, 'underwater-temple');
+      const customResp = await client.request(6, 'tools/call', {
+        name: 'create_project',
+        arguments: {
+          dir: customWorldDir,
+          world: 'underwater coral temple',
+          profile: 'showcase',
+          installSkill: true,
+        },
+      });
+      const customStruct = customResp.result?.structuredContent as {
+        status: string;
+        template: string;
+        world?: string;
+        includeStarterMeshes: boolean;
+      };
+      assert.equal(customStruct.status, 'OK');
+      assert.equal(customStruct.template, 'blank');
+      assert.equal(customStruct.world, 'underwater coral temple');
+      assert.equal(customStruct.includeStarterMeshes, false);
+      const customMain = await fs.readFile(path.join(customWorldDir, 'src', 'main.ts'), 'utf8');
+      assert.ok(customMain.includes('World intent: underwater coral temple'));
+      assert.ok(!customMain.includes('hero_block'));
+      assert.ok(!customMain.includes('glazed-candy'));
+
       const closed = await client.close();
       assert.equal(closed.code, 0);
 
@@ -489,10 +517,12 @@ describe('stageblock mcp server', () => {
       assert.ok(createMsg, 'Expected create_project response even after immediate stdin EOF');
       const createStruct = createMsg.result?.structuredContent as {
         status: string;
+        includeStarterMeshes: boolean;
         addedBlocks: string[];
       };
       assert.equal(createStruct.status, 'OK');
-      assert.equal(createStruct.addedBlocks.length, 25);
+      assert.equal(createStruct.includeStarterMeshes, true);
+      assert.equal(createStruct.addedBlocks.length, 31);
       await fs.access(path.join(projDir, 'stageblock.json'));
       for (const f of ['shaderHook.ts', 'scene.ts', 'audio.ts', 'sequencer.ts', 'world.ts', 'viewer.ts', 'tiles.ts', 'webgpu.ts']) {
         await fs.access(path.join(projDir, 'src', 'stageblock', f));
@@ -850,7 +880,7 @@ describe('stageblock mcp server', () => {
         (fallbackInit.result as { protocolVersion: string }).protocolVersion,
         '2025-03-26',
       );
-      assert.equal(MCP_TOOLS.length, 20);
+      assert.equal(MCP_TOOLS.length, 22);
       assert.equal(MCP_RESOURCES.length, 4);
     } finally {
       await mockSrv.close();
@@ -882,7 +912,7 @@ describe('stageblock mcp server', () => {
         (blocksRes.result as { contents: Array<{ text: string }> }).contents[0].text,
       ) as { cliVersion: string; count: number; blocks: Array<{ name: string; dependencies: string[] }> };
       assert.equal(blocksCatalog.cliVersion, '3.0.0');
-      assert.equal(blocksCatalog.count, 25);
+      assert.equal(blocksCatalog.count, 31);
       const viewerEntry = blocksCatalog.blocks.find((b) => b.name === 'viewer');
       assert.deepEqual(viewerEntry?.dependencies, ['scene', 'webgpu']);
 

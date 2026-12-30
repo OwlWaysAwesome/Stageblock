@@ -1048,3 +1048,320 @@ export function createExplorerController(
     dispose,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Auto-LOD Vertex-Clustering Simplifier & Spatial Instanced Chunk Culler
+// ---------------------------------------------------------------------------
+
+/**
+ * Deterministic, zero-dependency vertex-clustering geometry simplifier.
+ * Quantizes vertices into a uniform 3D cell grid of `gridResolution` cells per bounding-box
+ * axis, averages vertex positions/normals/UVs per cell, and discards degenerate triangles.
+ */
+export function simplifyGeometryVertexCluster(
+  source: THREE.BufferGeometry,
+  gridResolution = 16,
+): THREE.BufferGeometry {
+  const res = Math.max(2, Math.min(128, Math.round(gridResolution)));
+  const geo = source.index ? source.toNonIndexed() : source.clone();
+  const posAttr = geo.getAttribute('position');
+  if (!posAttr || posAttr.count < 3) return geo;
+
+  geo.computeBoundingBox();
+  const bb = geo.boundingBox!;
+  const size = bb.getSize(new THREE.Vector3());
+  const invX = size.x > 1e-6 ? res / size.x : 0;
+  const invY = size.y > 1e-6 ? res / size.y : 0;
+  const invZ = size.z > 1e-6 ? res / size.z : 0;
+
+  const normAttr = geo.getAttribute('normal');
+  const uvAttr = geo.getAttribute('uv');
+
+  interface CellAcc {
+    id: number;
+    count: number;
+    px: number;
+    py: number;
+    pz: number;
+    nx: number;
+    ny: number;
+    nz: number;
+    u: number;
+    v: number;
+  }
+
+  const cells = new Map<string, CellAcc>();
+  const vertToCell = new Int32Array(posAttr.count);
+  let nextId = 0;
+
+  for (let i = 0; i < posAttr.count; i++) {
+    const x = posAttr.getX(i);
+    const y = posAttr.getY(i);
+    const z = posAttr.getZ(i);
+    const cx = Math.min(res, Math.max(0, Math.floor((x - bb.min.x) * invX)));
+    const cy = Math.min(res, Math.max(0, Math.floor((y - bb.min.y) * invY)));
+    const cz = Math.min(res, Math.max(0, Math.floor((z - bb.min.z) * invZ)));
+    const key = `${cx},${cy},${cz}`;
+    let cell = cells.get(key);
+    if (!cell) {
+      cell = { id: nextId++, count: 0, px: 0, py: 0, pz: 0, nx: 0, ny: 0, nz: 0, u: 0, v: 0 };
+      cells.set(key, cell);
+    }
+    cell.count += 1;
+    cell.px += x;
+    cell.py += y;
+    cell.pz += z;
+    if (normAttr) {
+      cell.nx += normAttr.getX(i);
+      cell.ny += normAttr.getY(i);
+      cell.nz += normAttr.getZ(i);
+    }
+    if (uvAttr) {
+      cell.u += uvAttr.getX(i);
+      cell.v += uvAttr.getY(i);
+    }
+    vertToCell[i] = cell.id;
+  }
+
+  const uniqueCount = cells.size;
+  const outPos = new Float32Array(uniqueCount * 3);
+  const outNorm = new Float32Array(uniqueCount * 3);
+  const outUv = uvAttr ? new Float32Array(uniqueCount * 2) : null;
+
+  for (const cell of cells.values()) {
+    const inv = 1 / Math.max(cell.count, 1);
+    const i3 = cell.id * 3;
+    outPos[i3] = cell.px * inv;
+    outPos[i3 + 1] = cell.py * inv;
+    outPos[i3 + 2] = cell.pz * inv;
+    const nl = Math.hypot(cell.nx, cell.ny, cell.nz);
+    if (nl > 1e-6) {
+      outNorm[i3] = cell.nx / nl;
+      outNorm[i3 + 1] = cell.ny / nl;
+      outNorm[i3 + 2] = cell.nz / nl;
+    } else {
+      outNorm[i3 + 1] = 1;
+    }
+    if (outUv) {
+      outUv[cell.id * 2] = cell.u * inv;
+      outUv[cell.id * 2 + 1] = cell.v * inv;
+    }
+  }
+
+  const indices: number[] = [];
+  for (let i = 0; i + 2 < posAttr.count; i += 3) {
+    const a = vertToCell[i];
+    const b = vertToCell[i + 1];
+    const c = vertToCell[i + 2];
+    if (a !== b && b !== c && a !== c) {
+      indices.push(a, b, c);
+    }
+  }
+
+  geo.dispose();
+  const simplified = new THREE.BufferGeometry();
+  simplified.setAttribute('position', new THREE.BufferAttribute(outPos, 3));
+  simplified.setAttribute('normal', new THREE.BufferAttribute(outNorm, 3));
+  if (outUv) simplified.setAttribute('uv', new THREE.BufferAttribute(outUv, 2));
+  simplified.setIndex(indices);
+  if (!normAttr) simplified.computeVertexNormals();
+  simplified.computeBoundingBox();
+  simplified.computeBoundingSphere();
+  return simplified;
+}
+
+export interface AutoLodLevelSpec {
+  /** Camera distance threshold in meters at which this LOD level activates. */
+  distance: number;
+  /** Vertex-clustering grid resolution (omit or pass `0` for full-detail original geometry). */
+  gridResolution?: number;
+}
+
+export interface AutoLodOptions {
+  levels?: AutoLodLevelSpec[];
+  name?: string;
+}
+
+export interface AutoLodHandle {
+  lod: THREE.LOD;
+  triangleCounts: number[];
+  dispose(): void;
+}
+
+function countTriangles(geo: THREE.BufferGeometry): number {
+  if (geo.index) return Math.floor(geo.index.count / 3);
+  const pos = geo.getAttribute('position');
+  return pos ? Math.floor(pos.count / 3) : 0;
+}
+
+/**
+ * Generates a multi-level `THREE.LOD` chain automatically from any source `THREE.Mesh`
+ * using deterministic vertex clustering for distant levels.
+ */
+export function createAutoLod(source: THREE.Mesh, opts?: AutoLodOptions): AutoLodHandle {
+  const levels = opts?.levels ?? [
+    { distance: 0, gridResolution: 0 },
+    { distance: 18, gridResolution: 14 },
+    { distance: 48, gridResolution: 6 },
+  ];
+  const lod = new THREE.LOD();
+  lod.name = opts?.name ?? `${source.name || 'mesh'}_lod`;
+  lod.position.copy(source.position);
+  lod.rotation.copy(source.rotation);
+  lod.scale.copy(source.scale);
+
+  const ownedGeos: THREE.BufferGeometry[] = [];
+  const triangleCounts: number[] = [];
+
+  for (let i = 0; i < levels.length; i++) {
+    const lvl = levels[i];
+    const geo =
+      lvl.gridResolution && lvl.gridResolution > 0
+        ? simplifyGeometryVertexCluster(source.geometry, lvl.gridResolution)
+        : source.geometry;
+    if (geo !== source.geometry) ownedGeos.push(geo);
+
+    const mesh = new THREE.Mesh(geo, source.material);
+    mesh.name = `${lod.name}_L${i}`;
+    mesh.castShadow = i === 0 ? source.castShadow : false;
+    mesh.receiveShadow = source.receiveShadow;
+    lod.addLevel(mesh, Math.max(0, lvl.distance));
+    triangleCounts.push(countTriangles(geo));
+  }
+
+  return {
+    lod,
+    triangleCounts,
+    dispose() {
+      for (const g of ownedGeos) g.dispose();
+    },
+  };
+}
+
+export interface InstancedChunkCullerOptions {
+  geometry: THREE.BufferGeometry;
+  material: THREE.Material;
+  /** World-space transform matrix for every instance (scales smoothly to 50k–100k+ props). */
+  matrices: THREE.Matrix4[];
+  /** Optional per-instance colors matching `matrices.length`. */
+  colors?: THREE.Color[];
+  /** Spatial XZ chunk cell size in meters (default `32`). */
+  chunkSize?: number;
+  /** Maximum draw distance from camera before a chunk is culled (default `180`). */
+  maxDistance?: number;
+  castShadow?: boolean;
+  receiveShadow?: boolean;
+  name?: string;
+}
+
+export interface InstancedChunkCullerHandle {
+  group: THREE.Group;
+  readonly chunkCount: number;
+  readonly totalInstances: number;
+  /** Updates per-chunk frustum and distance visibility against `camera`; returns visible chunk count. */
+  update(camera: THREE.Camera): number;
+  dispose(): void;
+}
+
+/**
+ * Partitions massive prop/foliage instance arrays into spatial XZ `THREE.InstancedMesh` chunks
+ * with tight bounding spheres and per-chunk frustum + distance culling for sustained 60 FPS.
+ */
+export function createInstancedChunkCuller(
+  opts: InstancedChunkCullerOptions,
+): InstancedChunkCullerHandle {
+  const chunkSize = Math.max(4, opts.chunkSize ?? 32);
+  const maxDist = Math.max(10, opts.maxDistance ?? 180);
+  const group = new THREE.Group();
+  group.name = opts.name ?? 'stageblock_instanced_chunks';
+
+  interface ChunkBucket {
+    matrices: THREE.Matrix4[];
+    colors: THREE.Color[];
+  }
+  const buckets = new Map<string, ChunkBucket>();
+  const posTmp = new THREE.Vector3();
+
+  for (let i = 0; i < opts.matrices.length; i++) {
+    const m = opts.matrices[i];
+    posTmp.setFromMatrixPosition(m);
+    const cx = Math.floor(posTmp.x / chunkSize);
+    const cz = Math.floor(posTmp.z / chunkSize);
+    const key = `${cx},${cz}`;
+    let b = buckets.get(key);
+    if (!b) {
+      b = { matrices: [], colors: [] };
+      buckets.set(key, b);
+    }
+    b.matrices.push(m);
+    if (opts.colors?.[i]) b.colors.push(opts.colors[i]);
+  }
+
+  const chunks: Array<{ mesh: THREE.InstancedMesh; sphere: THREE.Sphere }> = [];
+  if (!opts.geometry.boundingSphere) opts.geometry.computeBoundingSphere();
+  const baseRadius = opts.geometry.boundingSphere?.radius ?? 1;
+
+  for (const [key, bucket] of buckets) {
+    const inst = new THREE.InstancedMesh(opts.geometry, opts.material, bucket.matrices.length);
+    inst.name = `${group.name}_${key}`;
+    inst.castShadow = Boolean(opts.castShadow);
+    inst.receiveShadow = opts.receiveShadow !== false;
+    inst.frustumCulled = false; // Managed explicitly per chunk
+
+    const box = new THREE.Box3();
+    for (let i = 0; i < bucket.matrices.length; i++) {
+      inst.setMatrixAt(i, bucket.matrices[i]);
+      posTmp.setFromMatrixPosition(bucket.matrices[i]);
+      box.expandByPoint(posTmp);
+      if (bucket.colors[i]) {
+        inst.setColorAt(i, bucket.colors[i]);
+      }
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    box.expandByScalar(baseRadius);
+    const sphere = new THREE.Sphere();
+    box.getBoundingSphere(sphere);
+    inst.boundingSphere = sphere;
+    group.add(inst);
+    chunks.push({ mesh: inst, sphere });
+  }
+
+  const frustum = new THREE.Frustum();
+  const projScreenMatrix = new THREE.Matrix4();
+
+  const update = (camera: THREE.Camera): number => {
+    camera.updateMatrixWorld();
+    projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    frustum.setFromProjectionMatrix(projScreenMatrix);
+    const camPos = camera.position;
+
+    let visibleChunks = 0;
+    for (const chunk of chunks) {
+      const dist = chunk.sphere.center.distanceTo(camPos) - chunk.sphere.radius;
+      const visible = dist <= maxDist && frustum.intersectsSphere(chunk.sphere);
+      chunk.mesh.visible = visible;
+      if (visible) visibleChunks += 1;
+    }
+    return visibleChunks;
+  };
+
+  return {
+    group,
+    get chunkCount() {
+      return chunks.length;
+    },
+    get totalInstances() {
+      return opts.matrices.length;
+    },
+    update,
+    dispose() {
+      for (const c of chunks) {
+        group.remove(c.mesh);
+        c.mesh.dispose();
+      }
+      chunks.length = 0;
+    },
+  };
+}
+

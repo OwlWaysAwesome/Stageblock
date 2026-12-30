@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 import type { StageHandle } from './stage';
 
 export type ProbeVolumeSpec =
@@ -1450,3 +1451,495 @@ export function createIrradianceGrid(
     dispose,
   };
 }
+
+export interface PlanarReflectorOptions {
+  /** Plane dimensions `[width, height]` in meters or circular `{ radius }` (default `[16, 16]`). */
+  size?: [number, number] | { radius: number };
+  /** Optional custom planar geometry in local XY (`+Z` normal). Overrides `size`. */
+  geometry?: THREE.BufferGeometry;
+  /** `'horizontal'` rotates plane onto world XZ (`+Y` normal, e.g. floor/plaza); `'vertical'` keeps `+Z` normal (e.g. wall mirror). Default `'horizontal'`. */
+  orientation?: 'horizontal' | 'vertical';
+  /** World-space position of the reflector center (default `[0, 0, 0]`). */
+  position?: THREE.Vector3 | [number, number, number];
+  /** Underlying surface color blended beneath Fresnel reflections (default `'#1c2026'`). */
+  baseColor?: THREE.ColorRepresentation;
+  /** Reflection color tint multiplier (default `'#ffffff'`). */
+  tint?: THREE.ColorRepresentation;
+  /** Peak reflection strength `[0..1]` (default `0.78`; `1.0` for pure mirror, `0.35..0.6` for polished stone). */
+  reflectivity?: number;
+  /** Fresnel grazing exponent `[0..6]` (`0` = angle-independent mirror, default `2.2`). */
+  fresnelPower?: number;
+  /** Minimum facing-angle reflection floor `[0..1]` (`1.0` = pure mirror, default `0.18`). */
+  fresnelBias?: number;
+  /** Reflection blur softness `[0..1]` simulating satin/semi-gloss floor roughness (default `0.08`). */
+  roughness?: number;
+  /** Surface opacity `[0..1]` (default `1.0`; use `< 1.0` for transparent glossy/wet glaze overlays). */
+  opacity?: number;
+  /** Viewport-relative reflection texture scale clamped `[128, 1024]` (default `0.5`). */
+  reflectionScale?: number;
+  /** Explicit square reflection texture size in pixels (overrides `reflectionScale`). */
+  reflectionTextureSize?: number;
+  /** Layer indices (`1..31`) disabled on the virtual reflection camera to omit heavy distant meshes. */
+  reflectionExcludeLayers?: number[];
+  /** Planar clip bias to avoid reflection acne (default `0.003`). */
+  clipBias?: number;
+  /** Optional mesh name (default `'stageblock_planar_reflector'`). */
+  name?: string;
+}
+
+export interface PlanarReflectorHandle {
+  readonly mesh: THREE.Mesh;
+  setReflectivity(value: number): void;
+  setRoughness(value: number): void;
+  setOpacity(value: number): void;
+  dispose(): void;
+}
+
+/**
+ * General-purpose planar reflection surface (`Reflector`) decoupled from water waves/foam —
+ * ideal for polished marble/terrazzo floors, wall mirrors, rain-slicked plazas, and ice.
+ * Automatically skips reflection rendering during `?lens=sheet`, GTAO, depth/normal G-buffer,
+ * and orthographic camera passes.
+ */
+export function createPlanarReflector(opts: PlanarReflectorOptions = {}): PlanarReflectorHandle {
+  const orientation = opts.orientation ?? 'horizontal';
+  const ownsGeometry = !opts.geometry;
+  let geometry: THREE.BufferGeometry;
+  if (opts.geometry) {
+    geometry = opts.geometry;
+  } else if (opts.size && !Array.isArray(opts.size) && 'radius' in opts.size) {
+    geometry = new THREE.CircleGeometry(Math.max(0.1, opts.size.radius), 48);
+  } else {
+    const [w, h] = Array.isArray(opts.size) ? opts.size : [16, 16];
+    geometry = new THREE.PlaneGeometry(Math.max(0.1, w), Math.max(0.1, h));
+  }
+
+  const hasExplicitSize = opts.reflectionTextureSize !== undefined;
+  const reflectionScale = THREE.MathUtils.clamp(opts.reflectionScale ?? 0.5, 0.15, 1.0);
+  const initialBaseW =
+    typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1024;
+  const initialBaseH =
+    typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 1024;
+  const initialW = hasExplicitSize
+    ? Math.max(128, Math.round(opts.reflectionTextureSize!))
+    : THREE.MathUtils.clamp(Math.round(initialBaseW * reflectionScale), 128, 1024);
+  const initialH = hasExplicitSize
+    ? Math.max(128, Math.round(opts.reflectionTextureSize!))
+    : THREE.MathUtils.clamp(Math.round(initialBaseH * reflectionScale), 128, 1024);
+
+  const excludeLayers = (opts.reflectionExcludeLayers ?? []).filter(
+    (l) => Number.isInteger(l) && l >= 1 && l <= 31,
+  );
+
+  const baseColor = new THREE.Color(opts.baseColor ?? '#1c2026');
+  const tint = new THREE.Color(opts.tint ?? '#ffffff');
+  const reflectivity = THREE.MathUtils.clamp(opts.reflectivity ?? 0.78, 0, 1);
+  const fresnelPower = THREE.MathUtils.clamp(opts.fresnelPower ?? 2.2, 0, 6);
+  const fresnelBias = THREE.MathUtils.clamp(opts.fresnelBias ?? 0.18, 0, 1);
+  const roughness = THREE.MathUtils.clamp(opts.roughness ?? 0.08, 0, 1);
+  const opacity = THREE.MathUtils.clamp(opts.opacity ?? 1.0, 0, 1);
+
+  const planarShader = {
+    name: 'StageblockPlanarReflectorShader',
+    uniforms: {
+      color: { value: tint },
+      tDiffuse: { value: null as THREE.Texture | null },
+      textureMatrix: { value: new THREE.Matrix4() },
+      uBaseColor: { value: baseColor },
+      uReflectivity: { value: reflectivity },
+      uFresnelPower: { value: fresnelPower },
+      uFresnelBias: { value: fresnelBias },
+      uRoughness: { value: roughness },
+      uOpacity: { value: opacity },
+      uTexelSize: { value: new THREE.Vector2(1 / initialW, 1 / initialH) },
+    },
+    vertexShader: /* glsl */ `
+      uniform mat4 textureMatrix;
+      varying vec4 vUv;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vUv = textureMatrix * vec4( position, 1.0 );
+        vec4 wp = modelMatrix * vec4( position, 1.0 );
+        vWorldPos = wp.xyz;
+        vWorldNormal = normalize( mat3( modelMatrix ) * normal );
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 color;
+      uniform sampler2D tDiffuse;
+      uniform vec3 uBaseColor;
+      uniform float uReflectivity;
+      uniform float uFresnelPower;
+      uniform float uFresnelBias;
+      uniform float uRoughness;
+      uniform float uOpacity;
+      uniform vec2 uTexelSize;
+
+      varying vec4 vUv;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      vec3 samplePlanarSafe( vec2 uv ) {
+        return max( texture2D( tDiffuse, clamp( uv, vec2( 0.002 ), vec2( 0.998 ) ) ).rgb, vec3( 0.0 ) );
+      }
+
+      void main() {
+        vec2 projUv = vUv.xy / max( abs( vUv.w ), 0.0001 );
+        vec3 reflCol = samplePlanarSafe( projUv );
+
+        // Optional 5-tap softness kernel for satin/semi-gloss reflective floors
+        if ( uRoughness > 0.015 ) {
+          vec2 blurR = uTexelSize * ( uRoughness * 14.0 );
+          vec3 blurSum = reflCol * 0.36;
+          blurSum += samplePlanarSafe( projUv + vec2( blurR.x, blurR.y ) ) * 0.16;
+          blurSum += samplePlanarSafe( projUv + vec2( -blurR.x, blurR.y ) ) * 0.16;
+          blurSum += samplePlanarSafe( projUv + vec2( blurR.x, -blurR.y ) ) * 0.16;
+          blurSum += samplePlanarSafe( projUv + vec2( -blurR.x, -blurR.y ) ) * 0.16;
+          reflCol = blurSum;
+        }
+
+        reflCol *= color;
+
+        vec3 V = normalize( cameraPosition - vWorldPos );
+        vec3 N = normalize( vWorldNormal );
+        float ndv = clamp( abs( dot( N, V ) ), 0.0, 1.0 );
+        float fresnel = uFresnelPower <= 0.001
+          ? 1.0
+          : clamp( uFresnelBias + ( 1.0 - uFresnelBias ) * pow( 1.0 - ndv, uFresnelPower ), 0.0, 1.0 );
+        float mixW = clamp( fresnel * uReflectivity, 0.0, 1.0 );
+
+        vec3 finalRgb = mix( uBaseColor, reflCol, mixW );
+        gl_FragColor = vec4( finalRgb, uOpacity );
+        #include <colorspace_fragment>
+      }
+    `,
+  };
+
+  const reflector = new Reflector(geometry, {
+    clipBias: opts.clipBias ?? 0.003,
+    textureWidth: initialW,
+    textureHeight: initialH,
+    color: tint,
+    shader: planarShader,
+  });
+
+  const mat = reflector.material as THREE.ShaderMaterial;
+  mat.transparent = opacity < 0.999;
+  mat.depthWrite = opacity >= 0.999;
+
+  const rawOnBeforeRender = reflector.onBeforeRender;
+  const tmpCanvasSize = new THREE.Vector2();
+  let curRtW = initialW;
+  let curRtH = initialH;
+
+  reflector.onBeforeRender = function (
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    geom: THREE.BufferGeometry,
+    material: THREE.Material,
+    group: THREE.Group,
+  ) {
+    if (scene.overrideMaterial) return;
+    if (!(camera as THREE.PerspectiveCamera).isPerspectiveCamera) return;
+    if (scene.userData?.stageblock?.skipPlanarReflections) return;
+
+    if (!hasExplicitSize) {
+      renderer.getSize(tmpCanvasSize);
+      const targetW = THREE.MathUtils.clamp(Math.round(tmpCanvasSize.x * reflectionScale), 128, 1024);
+      const targetH = THREE.MathUtils.clamp(Math.round(tmpCanvasSize.y * reflectionScale), 128, 1024);
+      if (targetW !== curRtW || targetH !== curRtH) {
+        curRtW = targetW;
+        curRtH = targetH;
+        reflector.getRenderTarget().setSize(curRtW, curRtH);
+        (mat.uniforms.uTexelSize.value as THREE.Vector2).set(1 / curRtW, 1 / curRtH);
+      }
+    }
+
+    const reflCompat = reflector as Reflector & {
+      camera?: THREE.PerspectiveCamera;
+    };
+    if (excludeLayers.length > 0 && reflCompat.camera) {
+      for (const layer of excludeLayers) {
+        reflCompat.camera.layers.disable(layer);
+      }
+    }
+
+    rawOnBeforeRender.call(this, renderer, scene, camera, geom, material, group);
+  };
+
+  if (orientation === 'horizontal') {
+    reflector.rotation.x = -Math.PI / 2;
+  }
+  if (opts.position) {
+    reflector.position.copy(toVector3(opts.position));
+  }
+  reflector.name = opts.name ?? 'stageblock_planar_reflector';
+  reflector.frustumCulled = true;
+  reflector.receiveShadow = false;
+  reflector.castShadow = false;
+  reflector.userData.stageblock = {
+    role: 'prop',
+    excludeFromGtao: true,
+    excludeFromProbes: true,
+  };
+
+  let disposed = false;
+
+  return {
+    mesh: reflector,
+    setReflectivity(value: number): void {
+      mat.uniforms.uReflectivity.value = THREE.MathUtils.clamp(value, 0, 1);
+    },
+    setRoughness(value: number): void {
+      mat.uniforms.uRoughness.value = THREE.MathUtils.clamp(value, 0, 1);
+    },
+    setOpacity(value: number): void {
+      const clamped = THREE.MathUtils.clamp(value, 0, 1);
+      mat.uniforms.uOpacity.value = clamped;
+      mat.transparent = clamped < 0.999;
+      mat.depthWrite = clamped >= 0.999;
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      reflector.dispose();
+      if (ownsGeometry) {
+        geometry.dispose();
+      }
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3D Spherical-Harmonics Irradiance Probe Grid (Real Indirect Bounce / GI)
+// ---------------------------------------------------------------------------
+
+export interface IrradianceProbeGridOptions {
+  /** World-space bounding box minimum `[x, y, z]` of the volume to cover. */
+  min: THREE.Vector3 | [number, number, number];
+  /** World-space bounding box maximum `[x, y, z]` of the volume to cover. */
+  max: THREE.Vector3 | [number, number, number];
+  /** Probe lattice dimensions `[nx, ny, nz]` (default `[3, 2, 3]`, clamped `[2..8]` per axis). */
+  resolution?: [number, number, number];
+  /** Active `THREE.LightProbe` intensity multiplier (default `1.0`). */
+  intensity?: number;
+  /** Ambient sky/ceiling bounce color fallback when rays miss geometry (default `'#8fa4bf'`). */
+  skyFallback?: THREE.ColorRepresentation;
+  /** Ground/floor bounce color fallback (default `'#5a4c3e'`). */
+  groundFallback?: THREE.ColorRepresentation;
+  /** Indirect bounce gain multiplier `[0.1..3.0]` (default `0.9`). */
+  bounceGain?: number;
+  /** Automatically attach the interpolated `THREE.LightProbe` to `scene` (default `true`). */
+  attachToScene?: boolean;
+  name?: string;
+}
+
+export interface IrradianceProbeGridHandle {
+  /** Active trilinearly interpolated `THREE.LightProbe` providing bounced SH3 indirect lighting. */
+  lightProbe: THREE.LightProbe;
+  readonly probeCount: number;
+  readonly resolution: [number, number, number];
+  /** Re-bakes SH3 bounce irradiance across all lattice points by sampling surrounding geometry albedo/emissive. */
+  bake(): void;
+  /** Trilinearly interpolates the 8 surrounding lattice probes at `worldPos` and writes into `lightProbe.sh`. */
+  sampleAt(worldPos: THREE.Vector3 | [number, number, number], targetSh?: THREE.SphericalHarmonics3): THREE.SphericalHarmonics3;
+  /** Convenience update for `stage.onTick()` — smoothly tracks `focusPos` (defaults to `camera.position`). */
+  update(focusPos?: THREE.Vector3 | [number, number, number]): void;
+  dispose(): void;
+}
+
+const PROBE_SAMPLE_DIRS: readonly THREE.Vector3[] = [
+  new THREE.Vector3(1, 0, 0),
+  new THREE.Vector3(-1, 0, 0),
+  new THREE.Vector3(0, 1, 0),
+  new THREE.Vector3(0, -1, 0),
+  new THREE.Vector3(0, 0, 1),
+  new THREE.Vector3(0, 0, -1),
+  new THREE.Vector3(1, 1, 1).normalize(),
+  new THREE.Vector3(-1, 1, 1).normalize(),
+  new THREE.Vector3(1, 1, -1).normalize(),
+  new THREE.Vector3(-1, 1, -1).normalize(),
+  new THREE.Vector3(1, -1, 1).normalize(),
+  new THREE.Vector3(-1, -1, 1).normalize(),
+  new THREE.Vector3(1, -1, -1).normalize(),
+  new THREE.Vector3(-1, -1, -1).normalize(),
+];
+
+/**
+ * Creates a lightweight 3D Spherical-Harmonics (SH3) Irradiance Probe Grid for real multi-color
+ * indirect bounce lighting (GI) across enclosed interiors, corridors, and multi-room spaces.
+ * Zero GPU stalls: samples surrounding scene albedo, emissives, and directional/point light
+ * contribution into a 3D SH3 lattice and trilinearly interpolates into a single `THREE.LightProbe`.
+ */
+export function createIrradianceProbeGrid(
+  scene: THREE.Scene,
+  camera: THREE.Camera,
+  opts: IrradianceProbeGridOptions,
+): IrradianceProbeGridHandle {
+  const min = toVector3(opts.min);
+  const max = toVector3(opts.max);
+  const nx = THREE.MathUtils.clamp(Math.round(opts.resolution?.[0] ?? 3), 2, 8);
+  const ny = THREE.MathUtils.clamp(Math.round(opts.resolution?.[1] ?? 2), 2, 8);
+  const nz = THREE.MathUtils.clamp(Math.round(opts.resolution?.[2] ?? 3), 2, 8);
+  const bounceGain = THREE.MathUtils.clamp(opts.bounceGain ?? 0.9, 0.1, 3.0);
+  const skyFallback = new THREE.Color(opts.skyFallback ?? '#8fa4bf');
+  const groundFallback = new THREE.Color(opts.groundFallback ?? '#5a4c3e');
+
+  const count = nx * ny * nz;
+  const probes: THREE.SphericalHarmonics3[] = Array.from(
+    { length: count },
+    () => new THREE.SphericalHarmonics3(),
+  );
+  const lightProbe = new THREE.LightProbe(new THREE.SphericalHarmonics3(), opts.intensity ?? 1.0);
+  lightProbe.name = opts.name ?? 'stageblock_irradiance_probe_grid';
+  if (opts.attachToScene !== false) {
+    scene.add(lightProbe);
+  }
+
+  const raycaster = new THREE.Raycaster();
+  const shBasis = new Array<number>(9).fill(0);
+  const sampleCol = new THREE.Color();
+  const probePos = new THREE.Vector3();
+
+  const indexOf = (ix: number, iy: number, iz: number) => (iz * ny + iy) * nx + ix;
+
+  const bake = (): void => {
+    scene.updateMatrixWorld(true);
+    const meshes: THREE.Mesh[] = [];
+    const lightTint = new THREE.Color(0.35, 0.35, 0.35);
+    scene.traverse((obj) => {
+      const m = obj as THREE.Mesh;
+      if (m.isMesh && m.visible && !m.userData?.__stageblockHelper && !m.userData?.stageblock?.excludeFromProbes) {
+        meshes.push(m);
+      } else if ((obj as THREE.DirectionalLight).isDirectionalLight) {
+        const dl = obj as THREE.DirectionalLight;
+        const w = Math.min(0.65, dl.intensity * 0.22);
+        lightTint.r += dl.color.r * w;
+        lightTint.g += dl.color.g * w;
+        lightTint.b += dl.color.b * w;
+      }
+    });
+    const bounceLightWeight = Math.max(0.45, (lightTint.r + lightTint.g + lightTint.b) / 3);
+    const weightPerDir = (4 * Math.PI) / PROBE_SAMPLE_DIRS.length;
+
+    for (let iz = 0; iz < nz; iz++) {
+      const tz = nz > 1 ? iz / (nz - 1) : 0.5;
+      for (let iy = 0; iy < ny; iy++) {
+        const ty = ny > 1 ? iy / (ny - 1) : 0.5;
+        for (let ix = 0; ix < nx; ix++) {
+          const tx = nx > 1 ? ix / (nx - 1) : 0.5;
+          probePos.set(
+            THREE.MathUtils.lerp(min.x, max.x, tx),
+            THREE.MathUtils.lerp(min.y, max.y, ty),
+            THREE.MathUtils.lerp(min.z, max.z, tz),
+          );
+
+          const sh = probes[indexOf(ix, iy, iz)];
+          sh.zero();
+
+          for (const dir of PROBE_SAMPLE_DIRS) {
+            sampleCol.copy(dir.y >= 0 ? skyFallback : groundFallback).multiplyScalar(0.55);
+            if (meshes.length > 0) {
+              raycaster.set(probePos, dir);
+              raycaster.far = 40;
+              const hits = raycaster.intersectObjects(meshes, false);
+              if (hits.length > 0) {
+                const hitMesh = hits[0].object as THREE.Mesh;
+                const mat = Array.isArray(hitMesh.material) ? hitMesh.material[0] : hitMesh.material;
+                const std = mat as THREE.MeshStandardMaterial | undefined;
+                if (std && std.color) {
+                  const atten = 1 / (1 + hits[0].distance * 0.14);
+                  sampleCol.copy(std.color).multiplyScalar(bounceLightWeight * atten);
+                  if (std.emissive && std.emissiveIntensity > 0) {
+                    sampleCol.r += std.emissive.r * std.emissiveIntensity * atten * 0.45;
+                    sampleCol.g += std.emissive.g * std.emissiveIntensity * atten * 0.45;
+                    sampleCol.b += std.emissive.b * std.emissiveIntensity * atten * 0.45;
+                  }
+                }
+              }
+            }
+
+            THREE.SphericalHarmonics3.getBasisAt(dir, shBasis);
+            const scale = (weightPerDir * bounceGain) / Math.PI;
+            for (let k = 0; k < 9; k++) {
+              const b = shBasis[k] * scale;
+              sh.coefficients[k].x += sampleCol.r * b;
+              sh.coefficients[k].y += sampleCol.g * b;
+              sh.coefficients[k].z += sampleCol.b * b;
+            }
+          }
+        }
+      }
+    }
+  };
+
+  const sampleAt = (
+    worldPos: THREE.Vector3 | [number, number, number],
+    targetSh?: THREE.SphericalHarmonics3,
+  ): THREE.SphericalHarmonics3 => {
+    const p = toVector3(worldPos);
+    const ux = THREE.MathUtils.clamp((p.x - min.x) / Math.max(max.x - min.x, 1e-4), 0, 1) * (nx - 1);
+    const uy = THREE.MathUtils.clamp((p.y - min.y) / Math.max(max.y - min.y, 1e-4), 0, 1) * (ny - 1);
+    const uz = THREE.MathUtils.clamp((p.z - min.z) / Math.max(max.z - min.z, 1e-4), 0, 1) * (nz - 1);
+
+    const x0 = Math.min(nx - 1, Math.floor(ux));
+    const y0 = Math.min(ny - 1, Math.floor(uy));
+    const z0 = Math.min(nz - 1, Math.floor(uz));
+    const x1 = Math.min(nx - 1, x0 + 1);
+    const y1 = Math.min(ny - 1, y0 + 1);
+    const z1 = Math.min(nz - 1, z0 + 1);
+
+    const fx = ux - x0;
+    const fy = uy - y0;
+    const fz = uz - z0;
+
+    const out = targetSh ?? new THREE.SphericalHarmonics3();
+    out.zero();
+
+    const corners: Array<[number, number, number, number]> = [
+      [x0, y0, z0, (1 - fx) * (1 - fy) * (1 - fz)],
+      [x1, y0, z0, fx * (1 - fy) * (1 - fz)],
+      [x0, y1, z0, (1 - fx) * fy * (1 - fz)],
+      [x1, y1, z0, fx * fy * (1 - fz)],
+      [x0, y0, z1, (1 - fx) * (1 - fy) * fz],
+      [x1, y0, z1, fx * (1 - fy) * fz],
+      [x0, y1, z1, (1 - fx) * fy * fz],
+      [x1, y1, z1, fx * fy * fz],
+    ];
+
+    for (const [cx, cy, cz, w] of corners) {
+      if (w <= 0) continue;
+      out.addScaledSH(probes[indexOf(cx, cy, cz)], w);
+    }
+    return out;
+  };
+
+  const update = (focusPos?: THREE.Vector3 | [number, number, number]): void => {
+    sampleAt(focusPos ?? camera.position, lightProbe.sh);
+  };
+
+  bake();
+  update();
+
+  return {
+    lightProbe,
+    get probeCount() {
+      return count;
+    },
+    get resolution(): [number, number, number] {
+      return [nx, ny, nz];
+    },
+    bake,
+    sampleAt,
+    update,
+    dispose() {
+      lightProbe.parent?.remove(lightProbe);
+    },
+  };
+}
+
+

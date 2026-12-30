@@ -3,11 +3,13 @@ import {
   createStage,
   type DofPassOptions,
   type LutPreset,
+  type MotionBlurPassOptions,
   type OpticalPassOptions,
   type StageHandle,
   type StageOptions,
   type StageQualityTier,
   type StageStats,
+  type VolumetricFogPassOptions,
 } from './stage';
 import {
   createPhysicalSky,
@@ -36,7 +38,10 @@ import {
 } from './water';
 import {
   createMaterialRecipe,
+  createProceduralPbrMaps,
   type MaterialRecipeKind,
+  type ProceduralPbrMapsHandle,
+  type ProceduralPbrPattern,
 } from './materials';
 import {
   applySurfaceWeathering,
@@ -95,6 +100,7 @@ export interface SceneStageSpec {
   adaptiveQuality?: boolean;
   gtao?: boolean;
   gtaoScale?: number;
+  volumetricFog?: boolean | VolumetricFogPassOptions;
   bloom?: boolean;
   bloomScale?: number;
   bloomThreshold?: number;
@@ -111,6 +117,7 @@ export interface SceneStageSpec {
         maxBlur?: number;
         samples?: number;
       };
+  motionBlur?: boolean | MotionBlurPassOptions;
   lut?:
     | boolean
     | LutPreset
@@ -134,6 +141,9 @@ export interface SceneStageSpec {
         splitToneStrength?: number;
         shadowTint?: string;
         highlightTint?: string;
+        sharpen?: number;
+        anamorphic?: number;
+        anamorphicTint?: string;
       };
   shadows?: boolean;
   background?: string;
@@ -285,6 +295,23 @@ export interface SceneMaterialSpec {
   recipe?: MaterialRecipeKind;
   /** Optional Stageblock PBR texture manifest URL loaded via `loadPbrMaterial`. */
   manifestUrl?: string;
+  /** Optional zero-dep seamless procedural PBR map set synthesized via `createProceduralPbrMaps`. */
+  proceduralPbr?: {
+    pattern?: ProceduralPbrPattern;
+    size?: number;
+    seed?: number;
+    scale?: number;
+    octaves?: number;
+    colorA?: string;
+    colorB?: string;
+    roughnessRange?: [number, number];
+    normalStrength?: number;
+    aoStrength?: number;
+    repeat?: number | [number, number];
+    /** Optional Steep POM depth scale (`0.002..0.12`) automatically bound to the generated `heightMap`. */
+    parallaxScale?: number;
+    parallaxSteps?: number;
+  };
   /** Quality profile when loading `manifestUrl`. */
   profile?: QualityProfile;
   color?: string;
@@ -446,6 +473,8 @@ export interface ScenePatch {
     lutIntensity?: number;
     optical?: Partial<OpticalPassOptions>;
     dof?: Partial<DofPassOptions>;
+    motionBlur?: Partial<MotionBlurPassOptions>;
+    volumetricFog?: Partial<VolumetricFogPassOptions>;
     gtao?: boolean;
     background?: string | null;
   };
@@ -703,7 +732,9 @@ function createHeadlessStageShim(opts: StageOptions = {}): StageHandle {
     camera,
     composer: { dispose() {} } as unknown as StageHandle['composer'],
     gtaoPass: null,
+    volumetricFogPass: null,
     dofPass: null,
+    motionBlurPass: null,
     lutPass: null,
     bloomPass: bloomPassStub,
     gradePass: gradePassStub,
@@ -712,9 +743,13 @@ function createHeadlessStageShim(opts: StageOptions = {}): StageHandle {
     ktx2Loader: null as unknown as StageHandle['ktx2Loader'],
     stats,
     setGtaoEnabled() {},
+    setVolumetricFogEnabled() {},
+    setVolumetricFogOptions() {},
     setDofEnabled() {},
     setDofFocus() {},
     setDofOptions() {},
+    setMotionBlurEnabled() {},
+    setMotionBlurOptions() {},
     setLut(_lut, intensity) {
       if (intensity !== undefined) {
         currentLutIntensity = THREE.MathUtils.clamp(intensity, 0, 1);
@@ -1136,12 +1171,14 @@ export async function buildSceneFromSpec(
     adaptiveQuality: stageSpec.adaptiveQuality,
     gtao: stageSpec.gtao,
     gtaoScale: stageSpec.gtaoScale,
+    volumetricFog: stageSpec.volumetricFog,
     bloom: stageSpec.bloom,
     bloomScale: stageSpec.bloomScale,
     bloomThreshold: stageSpec.bloomThreshold,
     bloomStrength: stageSpec.bloomStrength,
     bloomRadius: stageSpec.bloomRadius,
     dof: stageSpec.dof,
+    motionBlur: stageSpec.motionBlur,
     lut: stageSpec.lut,
     optical: stageSpec.optical,
     shadows: stageSpec.shadows,
@@ -1169,6 +1206,7 @@ export async function buildSceneFromSpec(
   const isRealGL = hasRealWebGLContext(stage);
   const ownedGeometries: THREE.BufferGeometry[] = [];
   const ownedMaterials: THREE.Material[] = [];
+  const ownedProceduralPbr: ProceduralPbrMapsHandle[] = [];
   const loadedPbrMaterials: LoadedPbrMaterial[] = [];
   const loadedModels: LoadedModel[] = [];
   const splats: GaussianSplatHandle[] = [];
@@ -1323,6 +1361,65 @@ export async function buildSceneFromSpec(
       });
       if (mSpec.weathering) {
         applySurfaceWeathering(mat, mSpec.weathering);
+      }
+      ownedMaterials.push(mat);
+    } else if (mSpec.proceduralPbr) {
+      const pbrCfg = mSpec.proceduralPbr;
+      const pbr = createProceduralPbrMaps({
+        pattern: pbrCfg.pattern,
+        size: pbrCfg.size,
+        seed: pbrCfg.seed,
+        scale: pbrCfg.scale,
+        octaves: pbrCfg.octaves,
+        colorA: pbrCfg.colorA,
+        colorB: pbrCfg.colorB,
+        roughnessRange: pbrCfg.roughnessRange,
+        normalStrength: pbrCfg.normalStrength,
+        aoStrength: pbrCfg.aoStrength,
+        repeat: pbrCfg.repeat ?? mSpec.repeat,
+      });
+      ownedProceduralPbr.push(pbr);
+      const needsPhysical =
+        mSpec.clearcoat !== undefined ||
+        mSpec.transmission !== undefined ||
+        mSpec.ior !== undefined;
+      mat = needsPhysical
+        ? new THREE.MeshPhysicalMaterial({
+            color: mSpec.color ?? '#ffffff',
+            roughness: mSpec.roughness ?? 1.0,
+            metalness: mSpec.metalness ?? 0.0,
+            clearcoat: mSpec.clearcoat ?? 0,
+            clearcoatRoughness: mSpec.clearcoatRoughness ?? 0.1,
+            transmission: mSpec.transmission ?? 0,
+            thickness: mSpec.thickness ?? 0,
+            ior: mSpec.ior ?? 1.5,
+            side: toThreeSide(mSpec.side),
+          })
+        : new THREE.MeshStandardMaterial({
+            color: mSpec.color ?? '#ffffff',
+            roughness: mSpec.roughness ?? 1.0,
+            metalness: mSpec.metalness ?? 0.0,
+            side: toThreeSide(mSpec.side),
+          });
+      pbr.applyTo(mat, {
+        normalScale: mSpec.normalScale,
+        aoMapIntensity: mSpec.aoMapIntensity,
+        roughness: mSpec.roughness ?? 1.0,
+      });
+      const weatheringOpts: SurfaceWeatheringOptions = {
+        ...(mSpec.weathering ?? {}),
+        ...(pbrCfg.parallaxScale !== undefined
+          ? {
+              parallax: {
+                heightMap: pbr.heightMap,
+                scale: pbrCfg.parallaxScale,
+                steps: pbrCfg.parallaxSteps,
+              },
+            }
+          : {}),
+      };
+      if (Object.keys(weatheringOpts).length > 0) {
+        applySurfaceWeathering(mat, weatheringOpts);
       }
       ownedMaterials.push(mat);
     } else {
@@ -1952,6 +2049,11 @@ export async function buildSceneFromSpec(
       }
       loadedPbrMaterials.length = 0;
 
+      for (const proc of ownedProceduralPbr) {
+        proc.dispose();
+      }
+      ownedProceduralPbr.length = 0;
+
       for (const mat of ownedMaterials) {
         mat.dispose();
       }
@@ -2097,6 +2199,48 @@ export function applyScenePatch(
         applied.push('stage.dof');
       } else if (st.dof.enabled === undefined) {
         warnings.push('stage.setDofOptions is not supported on this stage.');
+      }
+    }
+
+    if (st.motionBlur) {
+      let mbApplied = false;
+      if (typeof handle.stage.setMotionBlurOptions === 'function') {
+        handle.stage.setMotionBlurOptions(st.motionBlur);
+        mbApplied = true;
+      }
+      if (st.motionBlur.enabled !== undefined) {
+        if (typeof handle.stage.setMotionBlurEnabled === 'function') {
+          handle.stage.setMotionBlurEnabled(st.motionBlur.enabled);
+          mbApplied = true;
+        } else {
+          warnings.push('stage.setMotionBlurEnabled is not supported on this stage.');
+        }
+      }
+      if (mbApplied) {
+        applied.push('stage.motionBlur');
+      } else if (st.motionBlur.enabled === undefined) {
+        warnings.push('stage.setMotionBlurOptions is not supported on this stage.');
+      }
+    }
+
+    if (st.volumetricFog) {
+      let vfApplied = false;
+      if (typeof handle.stage.setVolumetricFogOptions === 'function') {
+        handle.stage.setVolumetricFogOptions(st.volumetricFog);
+        vfApplied = true;
+      }
+      if (st.volumetricFog.enabled !== undefined) {
+        if (typeof handle.stage.setVolumetricFogEnabled === 'function') {
+          handle.stage.setVolumetricFogEnabled(st.volumetricFog.enabled);
+          vfApplied = true;
+        } else {
+          warnings.push('stage.setVolumetricFogEnabled is not supported on this stage.');
+        }
+      }
+      if (vfApplied) {
+        applied.push('stage.volumetricFog');
+      } else if (st.volumetricFog.enabled === undefined) {
+        warnings.push('stage.setVolumetricFogOptions is not supported on this stage.');
       }
     }
 

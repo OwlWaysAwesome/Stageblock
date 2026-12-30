@@ -1266,4 +1266,305 @@ describe('Stageblock v3.0 registry blocks suite', () => {
       else (globalThis as Record<string, unknown>).customElements = prevCe;
     }
   });
+
+  it('stage.ts MotionBlurPass is opt-in, clamps options, bypasses static/ortho frames, activates on camera motion, and patches cleanly in scene.ts', async () => {
+    const stageMod = await import(pathToFileURL(path.join(tmpDir, 'stage.mjs')).href);
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(40, 16 / 9, 0.1, 200);
+    camera.position.set(0, 2, 10);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld();
+
+    const mb = new stageMod.MotionBlurPass(scene, camera, {
+      strength: 99,
+      samples: 99,
+      maxVelocity: 99,
+    });
+    assert.equal(mb.strength, 1.5, 'strength must clamp to 1.5');
+    assert.equal(mb.samples, 16, 'samples must clamp to 16');
+    assert.equal(mb.maxVelocity, 0.12, 'maxVelocity must clamp to 0.12');
+
+    mb.setOptions({ strength: 0.4, samples: 8, maxVelocity: 0.03 });
+    assert.equal(mb.strength, 0.4);
+    assert.equal(mb.samples, 8);
+    assert.equal(mb.maxVelocity, 0.03);
+    mb.setSize(640, 360);
+
+    const mockRenderer = {
+      autoClear: true,
+      getRenderTarget: () => null,
+      setRenderTarget: () => {},
+      getClearColor: (c: ModNs) => c.set(0x000000),
+      getClearAlpha: () => 1,
+      setClearColor: () => {},
+      clear: () => {},
+      render: () => {},
+    };
+    const rtRead = { width: 640, height: 360, texture: new THREE.Texture() };
+    const rtWrite = { width: 640, height: 360, texture: new THREE.Texture() };
+
+    // Frame 1: no previous view-projection history -> bypass cleanly
+    mb.render(mockRenderer, rtWrite, rtRead, 0.016, false);
+    assert.equal(mb.material.uniforms.uBypass.value, 1.0);
+
+    // Frame 2: stationary camera -> bypass cleanly
+    mb.render(mockRenderer, rtWrite, rtRead, 0.016, false);
+    assert.equal(mb.material.uniforms.uBypass.value, 1.0);
+
+    // Frame 3: camera moves smoothly -> activates motion blur
+    camera.position.set(1.2, 2.0, 10.0);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld();
+    mb.render(mockRenderer, rtWrite, rtRead, 0.016, false);
+    assert.equal(mb.material.uniforms.uBypass.value, 0.0);
+
+    // resetHistory() -> next frame bypasses cleanly
+    mb.resetHistory();
+    camera.position.set(1.8, 2.0, 10.0);
+    camera.updateMatrixWorld();
+    mb.render(mockRenderer, rtWrite, rtRead, 0.016, false);
+    assert.equal(mb.material.uniforms.uBypass.value, 1.0);
+
+    // Orthographic camera -> bypass cleanly
+    mb.camera = new THREE.OrthographicCamera(-5, 5, 5, -5, 0.1, 100);
+    mb.render(mockRenderer, rtWrite, rtRead, 0.016, false);
+    assert.equal(mb.material.uniforms.uBypass.value, 1.0);
+    mb.dispose();
+
+    // scene.ts supports motionBlur in StageblockSceneSpec + live ScenePatch
+    const built = await sceneMod.buildSceneFromSpec({
+      version: 1,
+      stage: { motionBlur: { enabled: true, strength: 0.4, samples: 8 } },
+      entities: [{ name: 'mb_box', kind: 'box', position: [0, 0.5, 0] }],
+    });
+    const patchRes = built.applyPatch({
+      stage: { motionBlur: { enabled: false, strength: 0.2 } },
+    });
+    assert.ok(patchRes.applied.includes('stage.motionBlur'));
+    built.dispose();
+  });
+
+  it('materials.ts createProceduralPbrMaps synthesizes all 8 seamless toroidal PBR patterns deterministically and binds cleanly', () => {
+    const patterns = ['fbm', 'ridged', 'voronoi', 'bricks', 'tiles', 'wood', 'brushed', 'fabric'] as const;
+    for (const pattern of patterns) {
+      const pbrA = materialsMod.createProceduralPbrMaps({
+        pattern,
+        size: 64,
+        seed: 2026,
+        scale: 4,
+        colorA: '#3b3733',
+        colorB: '#c2bab0',
+        roughnessRange: [0.3, 0.85],
+        repeat: [2, 2],
+      });
+      const pbrB = materialsMod.createProceduralPbrMaps({
+        pattern,
+        size: 64,
+        seed: 2026,
+        scale: 4,
+        colorA: '#3b3733',
+        colorB: '#c2bab0',
+        roughnessRange: [0.3, 0.85],
+        repeat: [2, 2],
+      });
+      assert.equal(pbrA.pattern, pattern);
+      assert.equal(pbrA.size, 64);
+      assert.ok(pbrA.map.isDataTexture);
+      assert.ok(pbrA.normalMap.isDataTexture);
+      assert.ok(pbrA.roughnessMap.isDataTexture);
+      assert.ok(pbrA.aoMap.isDataTexture);
+      assert.ok(pbrA.heightMap.isDataTexture);
+      assert.equal(pbrA.map.colorSpace, THREE.SRGBColorSpace);
+      assert.equal(pbrA.normalMap.colorSpace, THREE.NoColorSpace);
+      assert.deepEqual(pbrA.heightMap.image.data, pbrB.heightMap.image.data, `${pattern} must be deterministic`);
+
+      // Verify non-flat height relief
+      const hBytes = pbrA.heightMap.image.data as Uint8Array;
+      let minH = 255;
+      let maxH = 0;
+      for (let i = 0; i < hBytes.length; i += 4) {
+        if (hBytes[i] < minH) minH = hBytes[i];
+        if (hBytes[i] > maxH) maxH = hBytes[i];
+      }
+      assert.ok(maxH - minH >= 20, `${pattern}: expected non-flat height variation, got range ${minH}..${maxH}`);
+
+      const mat = new THREE.MeshStandardMaterial();
+      pbrA.applyTo(mat, { normalScale: 1.25, aoMapIntensity: 0.9 });
+      assert.equal(mat.map, pbrA.map);
+      assert.equal(mat.normalMap, pbrA.normalMap);
+      assert.equal(mat.roughnessMap, pbrA.roughnessMap);
+      assert.equal(mat.aoMap, pbrA.aoMap);
+      assert.equal(mat.aoMapIntensity, 0.9);
+      mat.dispose();
+      pbrA.dispose();
+      pbrB.dispose();
+    }
+  });
+
+  it('weathering.ts supports opt-in POM parallax and rain puddles with clean GLSL hook injection', () => {
+    const pbr = materialsMod.createProceduralPbrMaps({ pattern: 'bricks', size: 32, seed: 7 });
+    const mat = new THREE.MeshStandardMaterial();
+    pbr.applyTo(mat);
+    weatheringMod.applySurfaceWeathering(mat, {
+      parallax: { heightMap: pbr.heightMap, scale: 0.04, steps: 10, fadeDistance: 20 },
+      puddles: { coverage: 0.5, scale: 0.3, roughness: 0.05, darkening: 0.55 },
+    });
+
+    const wMeta = mat.userData.stageblockWeathering as { cacheKey: string; uniforms: Record<string, { value: unknown }> };
+    assert.ok(wMeta.cacheKey.includes('pom'), `Expected pom in cacheKey, got ${wMeta.cacheKey}`);
+    assert.ok(wMeta.cacheKey.includes('pud'), `Expected pud in cacheKey, got ${wMeta.cacheKey}`);
+    assert.equal(wMeta.uniforms.uScPomMap.value, pbr.heightMap);
+    assert.equal(wMeta.uniforms.uScPomSteps.value, 10);
+    assert.equal(wMeta.uniforms.uScPuddleCov.value, 0.5);
+
+    const fakeShader = {
+      uniforms: {} as Record<string, unknown>,
+      vertexShader: '#include <common>\nvoid main() {\n#include <worldpos_vertex>\n}',
+      fragmentShader: [
+        '#include <common>',
+        'void main() {',
+        '#include <map_fragment>',
+        '#include <color_fragment>',
+        '#include <roughnessmap_fragment>',
+        '#include <metalnessmap_fragment>',
+        '#include <normal_fragment_maps>',
+        '#include <aomap_fragment>',
+        '}',
+      ].join('\n'),
+    };
+    mat.onBeforeCompile(fakeShader as ModNs, {} as ModNs);
+    assert.ok(fakeShader.fragmentShader.includes('scComputeParallaxOffset'));
+    assert.ok(fakeShader.fragmentShader.includes('scPomOffset'));
+    assert.ok(fakeShader.fragmentShader.includes('scPuddleMask'));
+    assert.ok(fakeShader.fragmentShader.includes('scPuddleFlatN'));
+
+    mat.dispose();
+    pbr.dispose();
+  });
+
+  it('probes.ts createPlanarReflector supports horizontal/vertical reflectors, Fresnel/roughness/opacity updates, and safe disposal', () => {
+    const floorRefl = probesMod.createPlanarReflector({
+      size: [20, 14],
+      orientation: 'horizontal',
+      position: [0, 0.02, 0],
+      reflectivity: 0.72,
+      roughness: 0.12,
+      opacity: 0.85,
+      name: 'marble_floor_reflector',
+    });
+    assert.equal(floorRefl.mesh.name, 'marble_floor_reflector');
+    assert.ok(Math.abs(floorRefl.mesh.rotation.x + Math.PI / 2) < 1e-6);
+    assert.equal(floorRefl.mesh.userData.stageblock?.excludeFromGtao, true);
+    assert.equal((floorRefl.mesh.material as ModNs).transparent, true);
+    floorRefl.setReflectivity(0.95);
+    floorRefl.setRoughness(0.02);
+    floorRefl.setOpacity(1.0);
+    assert.equal((floorRefl.mesh.material as ModNs).transparent, false);
+    assert.equal((floorRefl.mesh.material as ModNs).uniforms.uReflectivity.value, 0.95);
+    floorRefl.dispose();
+
+    const wallMirror = probesMod.createPlanarReflector({
+      size: { radius: 2.0 },
+      orientation: 'vertical',
+      fresnelPower: 0,
+      reflectivity: 1.0,
+    });
+    assert.equal(wallMirror.mesh.rotation.x, 0);
+    wallMirror.dispose();
+  });
+
+  it('stage.ts VolumetricFogPass, fused sharpen/anamorphic CinemaGradePass, and scene.ts proceduralPbr + volumetricFog work end-to-end', async () => {
+    const stageMod = await import(pathToFileURL(path.join(tmpDir, 'stage.mjs')).href);
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(40, 16 / 9, 0.1, 300);
+    camera.position.set(0, 3, 12);
+    camera.lookAt(0, 1, 0);
+    camera.updateMatrixWorld();
+
+    const vfog = new stageMod.VolumetricFogPass(scene, camera, {
+      density: 0.9,
+      anisotropy: 0.99,
+      noiseStrength: 2.0,
+      color: '#182436',
+      scatterColor: '#ff70c8',
+    });
+    assert.equal(vfog.density, 0.25, 'density must clamp to 0.25');
+    assert.equal(vfog.anisotropy, 0.92, 'anisotropy must clamp to 0.92');
+    assert.equal(vfog.noiseStrength, 1.0, 'noiseStrength must clamp to 1.0');
+
+    vfog.setOptions({ density: 0.02, scatterStrength: 0.7, baseY: -1.0, heightFalloff: 0.15 });
+    vfog.setTime(4.5);
+    assert.equal(vfog.material.uniforms.uTime.value, 4.5);
+    vfog.setSize(640, 360);
+
+    const mockRenderer = {
+      autoClear: true,
+      toneMapping: THREE.AgXToneMapping,
+      toneMappingExposure: 1.0,
+      getRenderTarget: () => null,
+      setRenderTarget: () => {},
+      getClearColor: (c: ModNs) => c.set(0x000000),
+      getClearAlpha: () => 1,
+      setClearColor: () => {},
+      clear: () => {},
+      render: () => {},
+    };
+    const rtRead = { width: 640, height: 360, texture: new THREE.Texture() };
+    const rtWrite = { width: 640, height: 360, texture: new THREE.Texture() };
+
+    vfog.render(mockRenderer, rtWrite, rtRead, 0.016, false);
+    assert.equal(vfog.material.uniforms.uBypass.value, 0.0);
+
+    vfog.setOptions({ density: 0 });
+    vfog.render(mockRenderer, rtWrite, rtRead, 0.016, false);
+    assert.equal(vfog.material.uniforms.uBypass.value, 1.0);
+    vfog.dispose();
+
+    // CinemaGradePass opt-in sharpen + anamorphic uniforms
+    const grade = new stageMod.CinemaGradePass({
+      optical: { sharpen: 0.35, anamorphic: 0.5, anamorphicTint: '#66d9ff' },
+    });
+    assert.ok(Math.abs(grade.uniforms.uSharpen.value - 0.35) < 1e-6);
+    assert.ok(Math.abs(grade.uniforms.uAnamorphic.value - 0.5) < 1e-6);
+    grade.setOpticalOptions({ sharpen: 5.0, anamorphic: -1.0 });
+    assert.equal(grade.uniforms.uSharpen.value, 1.0);
+    assert.equal(grade.uniforms.uAnamorphic.value, 0.0);
+    grade.dispose();
+
+    // scene.ts builds proceduralPbr + POM + volumetricFog and live-patches volumetricFog
+    const built = await sceneMod.buildSceneFromSpec({
+      version: 1,
+      stage: {
+        volumetricFog: { enabled: true, density: 0.018, color: '#1b2638' },
+        optical: { sharpen: 0.25, anamorphic: 0.3 },
+      },
+      materials: {
+        cyber_paving: {
+          proceduralPbr: {
+            pattern: 'tiles',
+            size: 32,
+            scale: 4,
+            colorA: '#1f232b',
+            colorB: '#383f4d',
+            parallaxScale: 0.03,
+          },
+          weathering: {
+            puddles: { coverage: 0.45, roughness: 0.05 },
+          },
+        },
+      },
+      entities: [
+        { name: 'alley_ground', kind: 'box', materialRef: 'cyber_paving', params: { size: [12, 0.4, 12] } },
+      ],
+    });
+    const mat = built.materials.get('cyber_paving') as ModNs;
+    assert.ok(mat && mat.map && mat.normalMap && mat.roughnessMap && mat.aoMap);
+    assert.ok(mat.userData.stageblockWeathering?.cacheKey.includes('pom'));
+    assert.ok(mat.userData.stageblockWeathering?.cacheKey.includes('pud'));
+    const vfPatch = built.applyPatch({
+      stage: { volumetricFog: { enabled: false, density: 0.01 } },
+    });
+    assert.ok(vfPatch.applied.includes('stage.volumetricFog'));
+    built.dispose();
+  });
 });

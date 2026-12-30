@@ -343,3 +343,101 @@ export async function syncBlocks(options: SyncBlocksOptions = {}): Promise<SyncB
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
+
+export interface InstallExternalBlockOptions {
+  /** Target Stageblock project directory. */
+  dir?: string;
+  /** Block name(s) to install (e.g. `['my-rain-fx']`). */
+  blocks: string[];
+  /** Local directory path or `https://` registry base URL hosting `<block>.ts` files. */
+  from: string;
+  force?: boolean;
+}
+
+export interface InstallExternalBlockResult {
+  status: 'OK';
+  projectDir: string;
+  blocksDir: string;
+  source: string;
+  installed: Array<{ name: string; destPath: string; sha256: string }>;
+}
+
+/**
+ * Installs custom or community Stage Kit blocks from a local directory or HTTPS registry URL
+ * (`stageblock add <block> --from <dir|url>`) and records SHA-256 integrity hashes in `stageblock.json`.
+ */
+export async function installExternalBlocks(
+  opts: InstallExternalBlockOptions,
+): Promise<InstallExternalBlockResult> {
+  const projectDir = path.resolve(opts.dir ?? process.cwd());
+  const configPath = path.join(projectDir, 'stageblock.json');
+  let parsedConfig: Record<string, unknown> = {};
+  if (await pathExists(configPath)) {
+    try {
+      parsedConfig = JSON.parse(await fs.readFile(configPath, 'utf8')) as Record<string, unknown>;
+    } catch {
+      parsedConfig = {};
+    }
+  }
+
+  const blocksRel =
+    typeof parsedConfig.blocksDir === 'string' && parsedConfig.blocksDir.trim()
+      ? parsedConfig.blocksDir
+      : 'src/stageblock';
+  const blocksDir = path.resolve(projectDir, blocksRel);
+  await fs.mkdir(blocksDir, { recursive: true });
+
+  const isUrl = /^https?:\/\//i.test(opts.from.trim());
+  const installed: Array<{ name: string; destPath: string; sha256: string }> = [];
+  const customBlocks = (
+    parsedConfig.customBlocks && typeof parsedConfig.customBlocks === 'object'
+      ? { ...(parsedConfig.customBlocks as Record<string, { source: string; sha256: string }>) }
+      : {}
+  );
+
+  for (const rawName of opts.blocks) {
+    const cleanName = rawName.replace(/\.ts$/i, '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!cleanName) continue;
+    const filename = `${cleanName}.ts`;
+    const destPath = path.join(blocksDir, filename);
+
+    if (!opts.force && (await pathExists(destPath))) {
+      throw new Error(`Block "${cleanName}" already exists at "${destPath}". Pass --force to overwrite.`);
+    }
+
+    let content: string;
+    if (isUrl) {
+      const baseUrl = opts.from.replace(/\/+$/, '');
+      const url = `${baseUrl}/${filename}`;
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error(`Failed to fetch community block "${cleanName}" from ${url} (HTTP ${res.status}).`);
+      }
+      content = await res.text();
+    } else {
+      const srcPath = path.resolve(opts.from, filename);
+      content = await fs.readFile(srcPath, 'utf8');
+    }
+
+    const hash = sha256Text(content);
+    await fs.writeFile(destPath, content, 'utf8');
+    customBlocks[cleanName] = { source: opts.from, sha256: hash };
+    installed.push({ name: cleanName, destPath, sha256: hash });
+  }
+
+  const nextConfig = {
+    version: CLI_VERSION,
+    blocksDir: blocksRel,
+    ...parsedConfig,
+    customBlocks,
+  };
+  await fs.writeFile(configPath, JSON.stringify(nextConfig, null, 2) + '\n', 'utf8');
+
+  return {
+    status: 'OK',
+    projectDir,
+    blocksDir,
+    source: opts.from,
+    installed,
+  };
+}

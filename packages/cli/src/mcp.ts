@@ -14,6 +14,7 @@ import {
   searchAssets,
 } from './fetchers/index.js';
 import { fetchGeo } from './fetchGeo.js';
+import { runFixScene } from './fixScene.js';
 import { generateModel } from './generateModel.js';
 import { generatePbr } from './generatePbr.js';
 import { ingestAsset } from './ingest.js';
@@ -27,6 +28,7 @@ import { compressKtx2 } from './ktx2.js';
 import { packCard } from './packCard.js';
 import { packPbr } from './packPbr.js';
 import { composePerceptualCompare } from './perceptualDiff.js';
+import { runPlanWorld } from './planWorld.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
 import {
   addBlocks,
@@ -188,15 +190,26 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'create_project',
     description:
-      'Scaffold a complete standalone Stageblock Vite + TypeScript 3D project with Stage Kit blocks, Basis transcoder, and SKILL.md.',
+      'Scaffold a complete standalone Stageblock Vite + TypeScript 3D project with Stage Kit blocks, Basis transcoder, and SKILL.md. Pass `world` (or `template: "blank"` / `includeStarterMeshes: false`) whenever building a specific kind of world so predefined template meshes are NOT injected.',
     inputSchema: {
       type: 'object',
       properties: {
         dir: { type: 'string', description: 'Target directory path for the new Stageblock project.' },
         template: {
           type: 'string',
-          enum: ['minimal', 'stylized', 'architectural'],
-          description: 'Starter scene template.',
+          enum: ['blank', 'minimal', 'stylized', 'architectural'],
+          description:
+            'Starter scene template. Defaults to "blank" when `world` is specified, or "minimal" when no specific world kind is requested.',
+        },
+        world: {
+          type: 'string',
+          description:
+            'Explicit world kind/theme requested by the user (e.g. "cyberpunk neon alley", "mars outpost"). When set, predefined starter meshes are automatically omitted.',
+        },
+        includeStarterMeshes: {
+          type: 'boolean',
+          description:
+            'Whether to inject predefined template meshes into src/main.ts. Defaults to false when `world` is set or `template` is "blank", and true only when no specific world kind is requested.',
         },
         profile: {
           type: 'string',
@@ -761,6 +774,41 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'auto_fix_scene',
+    description:
+      'Autonomously self-heal a Stageblock scene (live CDP URL or offline scene.stageblock.json): auto-ground floating entities, resolve sibling overlaps, calibrate clipped/dark exposure, and return the applied ScenePatch.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Live HTTP(S) URL of the running Stageblock scene.' },
+        specPath: { type: 'string', description: 'Offline path to declarative scene.stageblock.json.' },
+        dir: { type: 'string', description: 'Project directory to auto-discover scene.stageblock.json.' },
+        write: { type: 'boolean', default: false, description: 'Write offline spec fixes back to disk (default: false).' },
+        patchOut: { type: 'string', description: 'Optional path to write the generated ScenePatch JSON file.' },
+        floatTolerance: { type: 'number', description: 'Minimum floating gap in meters before snapping down (default: 0.02).' },
+        overlapTolerance: { type: 'number', description: 'Minimum overlap depth in meters before separating (default: 0.03).' },
+        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'plan_world',
+    description:
+      'Compile a vibe-agnostic World DNA .stageblock/blueprint.json from any natural-language world prompt (recommended blocks, selective 15-step visual pipeline enable/disable list, procedural PBR recipes, composition zones, and anti-hallucination guardrails).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        world: { type: 'string', description: 'Natural-language description of the 3D world to build.' },
+        dir: { type: 'string', description: 'Optional project directory to write .stageblock/blueprint.json into.' },
+        outPath: { type: 'string', description: 'Optional explicit output path for the blueprint JSON.' },
+        write: { type: 'boolean', description: 'Whether to write the blueprint to disk (defaults to true if dir or outPath is given).' },
+      },
+      required: ['world'],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 const TOOL_MAP = new Map<string, McpToolDefinition>(MCP_TOOLS.map((t) => [t.name, t]));
@@ -1253,10 +1301,13 @@ async function executeToolCall(
   if (name === 'create_project') {
     const dir = getReqString(args, 'dir');
     const template = getOptEnum<CreateTemplate>(args, 'template', [
+      'blank',
       'minimal',
       'stylized',
       'architectural',
     ]);
+    const world = getOptString(args, 'world');
+    const includeStarterMeshes = getOptBool(args, 'includeStarterMeshes');
     const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
     const installSkill = getOptBool(args, 'installSkill');
     const force = getOptBool(args, 'force');
@@ -1264,6 +1315,8 @@ async function executeToolCall(
     const result = await createProject({
       dir,
       template,
+      world,
+      includeStarterMeshes,
       profile,
       installSkill: installSkill ?? true,
       force,
@@ -2186,6 +2239,34 @@ async function executeToolCall(
         return makeToolSuccess(structured);
       },
     );
+  }
+
+  if (name === 'auto_fix_scene') {
+    const result = await runFixScene({
+      url: getOptString(args, 'url'),
+      specPath: getOptString(args, 'specPath'),
+      dir: getOptString(args, 'dir') ?? cwd,
+      write: getOptBool(args, 'write'),
+      patchOut: getOptString(args, 'patchOut'),
+      floatTolerance: getOptNumber(args, 'floatTolerance'),
+      overlapTolerance: getOptNumber(args, 'overlapTolerance'),
+      chromePath: getOptString(args, 'chromePath'),
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  if (name === 'plan_world') {
+    const world = getReqString(args, 'world');
+    const dir = getOptString(args, 'dir');
+    const outPath = getOptString(args, 'outPath');
+    const write = getOptBool(args, 'write');
+    const result = await runPlanWorld({
+      world,
+      dir,
+      outPath,
+      write,
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
   }
 
   throw new Error(`Unknown tool "${name}".`);

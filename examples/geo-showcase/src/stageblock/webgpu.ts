@@ -2649,3 +2649,92 @@ export function attachWebGpuDirectorApi(
     }
   };
 }
+
+// ---------------------------------------------------------------------------
+// WebGPU / TSL v3.1 Parity Helpers (Puddles, Volumetric Height Fog, Compute Plan)
+// ---------------------------------------------------------------------------
+
+export interface TslPuddleWetnessOptions {
+  /** Puddle coverage in `[0..1]` (default `0.42`). */
+  coverage?: number;
+  /** World-space puddle noise frequency in cycles/m (default `0.28`). */
+  scale?: number;
+  /** Target roughness inside puddles `[0.03..0.25]` (default `0.06`). */
+  roughness?: number;
+  /** Albedo darkening multiplier inside wet rims `[0.25..1.0]` (default `0.55`). */
+  darkening?: number;
+}
+
+export interface TslVolumetricHeightFogOptions {
+  color?: THREE.ColorRepresentation;
+  scatterColor?: THREE.ColorRepresentation;
+  density?: number;
+  heightFalloff?: number;
+  baseY?: number;
+  anisotropy?: number;
+  scatterStrength?: number;
+}
+
+export interface WebGpuComputeParticleConfig {
+  count: number;
+  boundsMin: [number, number, number];
+  boundsMax: [number, number, number];
+  windVelocity: [number, number, number];
+  turbulence: number;
+  backend: WebGpuBackendKind;
+  workgroupSize: number;
+  dispatchCount: number;
+}
+
+/**
+ * Builds a normalized TSL/WebGPU volumetric height-fog node configuration compatible with
+ * both WebGPU TSL post-processing graphs and WebGL2 `VolumetricFogPass` fallback.
+ */
+export function createTslVolumetricHeightFogConfig(opts?: TslVolumetricHeightFogOptions): {
+  colorHex: string;
+  scatterColorHex: string;
+  density: number;
+  heightFalloff: number;
+  baseY: number;
+  anisotropy: number;
+  scatterStrength: number;
+} {
+  return {
+    colorHex: '#' + new THREE.Color(opts?.color ?? '#8da2b8').getHexString(),
+    scatterColorHex: '#' + new THREE.Color(opts?.scatterColor ?? '#ffd8a8').getHexString(),
+    density: THREE.MathUtils.clamp(opts?.density ?? 0.014, 0, 0.25),
+    heightFalloff: THREE.MathUtils.clamp(opts?.heightFalloff ?? 0.12, 0, 2.0),
+    baseY: opts?.baseY ?? 0,
+    anisotropy: THREE.MathUtils.clamp(opts?.anisotropy ?? 0.58, -0.85, 0.92),
+    scatterStrength: THREE.MathUtils.clamp(opts?.scatterStrength ?? 0.55, 0, 2.0),
+  };
+}
+
+/**
+ * Computes a WebGPU compute-shader dispatch plan for high-count particle / foliage simulations
+ * with automatic safe particle-count downscaling when falling back to WebGL2 CPU instancing.
+ */
+export function createWebGpuComputeParticlePlan(opts: {
+  requestedCount: number;
+  backend: WebGpuBackendKind;
+  boundsMin?: [number, number, number];
+  boundsMax?: [number, number, number];
+  windVelocity?: [number, number, number];
+  turbulence?: number;
+  workgroupSize?: number;
+}): WebGpuComputeParticleConfig {
+  const workgroupSize = THREE.MathUtils.clamp(Math.round(opts.workgroupSize ?? 64), 32, 256);
+  const maxForBackend = opts.backend === 'webgpu' ? 250000 : 12000;
+  const count = THREE.MathUtils.clamp(Math.round(opts.requestedCount), 64, maxForBackend);
+  return {
+    count,
+    boundsMin: opts.boundsMin ?? [-25, 0, -25],
+    boundsMax: opts.boundsMax ?? [25, 18, 25],
+    windVelocity: opts.windVelocity ?? [0.6, -0.4, 0.2],
+    turbulence: THREE.MathUtils.clamp(opts.turbulence ?? 0.35, 0, 4),
+    backend: opts.backend,
+    workgroupSize,
+    dispatchCount: Math.ceil(count / workgroupSize),
+  };
+}
+

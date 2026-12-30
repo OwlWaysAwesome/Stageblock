@@ -11,12 +11,24 @@ Use Stageblock to turn a single user prompt (e.g., *"Use Stageblock to generate 
 
 ---
 
-## 1. Zero-Friction Bootstrap, Scene IR & Track Selection
+## 1. Zero-Friction Bootstrap, World Intent & Anti-Vibe-Collapse Rule
+
+**CRITICAL — Do NOT inject predefined starter meshes into custom worlds:**
+Pre-built template scenes (`stylized` candy plinths, `architectural` marble monoliths, `minimal` studio cube, or the `starter/` valley sanctuary) lock in a specific aesthetic and cause custom worlds to visually collapse when their vibe doesn't match.
+- **When the user asks for a specific kind of world** (genre, mood, biome, era, architecture, sci-fi, underwater, desert, interior, stylized theme, or real-world replica): **ALWAYS** pass `--world "<kind>"` (or `--blank` / `--no-starter-meshes`, or MCP `create_project({ dir, world: "<kind>" })`). This creates a **clean, zero-predefined-mesh canvas** (`gtao: false`, `bloom: false`, `optical: false`) so you build strictly what the requested world calls for.
+- **Only allow predefined starter meshes** (`--template minimal|stylized|architectural` without `--world` or `--blank`) when the user did **NOT** ask for a specific kind of world (e.g., generic sandbox/demo).
+- **Never force pre-built resources onto a mismatched aesthetic:** Do not drop `eztree` oaks, grassy hills, `glazed-candy`, `polished-marble-sss`, or `kodak-warm` into a world whose style or biome disagrees with them — generate, fetch, or sculpt geometry, materials, and lighting that authentically belong to the requested world.
 
 Start any empty folder in one command:
 ```bash
-npx stageblock create ./my-world --template stylized --profile showcase
-# Templates: minimal | stylized | architectural
+# Custom / specific world kind (RECOMMENDED — zero predefined starter meshes):
+npx stageblock create ./my-world --world "cyberpunk rain alley" --profile showcase
+# Or explicitly blank with no predefined meshes:
+npx stageblock create ./my-world --blank --profile showcase
+
+# Generic demo only (when NO specific world kind was requested — adds predefined starter meshes):
+npx stageblock create ./my-demo --template minimal --profile showcase
+# Templates: blank | minimal | stylized | architectural
 # Profiles (asset budgets): web (4 MB) | showcase (20 MB) | cinema (60 MB)
 cd my-world && npm install
 ```
@@ -25,18 +37,18 @@ cd my-world && npm install
 ### Declarative Scene IR (`scene.stageblock.json`) & `<stageblock-viewer>`
 For rapid iteration, JSON-driven worlds, or 3-line embedding across React/Next.js/Vue/Svelte/Astro/HTML:
 - Define a `version: 1` `StageblockSceneSpec` in `scene.stageblock.json` (`stage`, `sky` or `rig`, `terrain`, `water`, named `materials`, declarative `entities` with `placement`, `camera`, `lens`) and build it via `buildSceneFromSpec(spec)` (`./stageblock/scene`).
-- Mutate lighting, exposure, LUT, sky time, camera, materials, and transforms live in `<100 ms` via `applyScenePatch(handle, patch)` or `window.__stageblock.patch(delta)`, and round-trip with `serializeSceneSpec(handle)`.
+- Mutate lighting, exposure, LUT, sky time, camera, materials, motion blur, and transforms live in `<100 ms` via `applyScenePatch(handle, patch)` or `window.__stageblock.patch(delta)`, and round-trip with `serializeSceneSpec(handle)`.
 - Embed anywhere with `<stageblock-viewer spec="./scene.stageblock.json" quality="balanced" renderer="auto"></stageblock-viewer>` (`defineStageblockViewer()` from `./stageblock/viewer`), or compile to a static deployable bundle / single `.glb` via `stageblock export . --format bundle|glb`.
 
 Before writing scene geometry, pick **Track A** or **Track B** and lock a visual anchor:
 
-### Track A — Imagined / Stylized Worlds (e.g., *"3D candy world"*, *"floating sky city"*, *"cyberpunk alley"*)
+### Track A — Imagined / Stylized Worlds (e.g., *"3D candy world"*, *"floating sky city"*, *"cyberpunk alley"*, *"Mars research base"*)
 1. **Generate a Concept Art Keyframe first** (via image generation) matching the exact desired mood, silhouette hierarchy, hero focal landmark, palette, and lighting drama.
 2. Save it to **`.stageblock/reference.png`**.
-3. Pick calibrated stylized/cinematic foundations:
-   - **Lighting & Sky:** `createCoupledRig(stage, { preset: 'stylized-daylight' })` or `createPhysicalSky(stage, { time: 0.72, clouds: { enabled: true, style: 'volumetric' } })` + `createCascadedShadows(stage, { sourceLight: sky.sunLight, cascades: 3, fade: true })`.
-   - **Materials (`./stageblock/materials`):** Use `createMaterialRecipe(...)` (`'glazed-candy'`, `'gummy'`, `'hard-candy'`, `'frosting'`, `'cotton-candy'`, `'sugar-sparkle'`, `'metallic-foil'`, `'architectural-glass'`, `'frosted-glass'`, `'polished-marble-sss'`) instead of flat `MeshStandardMaterial` plastic.
-   - **Anti-aliasing & color:** Enable `msaaSamples: 4`, optional `dof`, `lut` (`'kodak-warm'`, `'cinema-teal-orange'`, `'fuji-vivid'`, `'noir-matte'`, `'pastel-pixar'`), and tuned `optical` grading (`saturation`, `contrast`, `warmth`, subtle `grain` & `vignette`).
+3. Choose **only** the lighting, material, and grading foundations that fit that specific world:
+   - **Lighting & Sky:** Pick the rig/sky/HDRI that matches the setting (`createPhysicalSky` for open outdoor worlds, `createCoupledRig({ hdriUrl, ... })` for custom HDRI/mood lighting, or custom local lights + `createIrradianceGrid` for windowless interiors/space/underwater). Do not assume daylight or golden hour unless the world calls for it.
+   - **Materials (`./stageblock/materials`, `generate-pbr`, `weathering.ts`):** Generate/pack PBR textures tailored to the world's actual surfaces, or pick a matching `createMaterialRecipe(...)` ONLY when its physical class matches (e.g., `'glazed-candy'`/`'gummy'` for candy, `'weathered-concrete'`/`'wet-asphalt'`/`'rusted-iron'` for urban/industrial, `'polished-marble-sss'` for marble).
+   - **Anti-aliasing & color:** Start with `msaaSamples: 4` and add `bloom`, `dof`, `lut`, `optical`, or `motionBlur` ONLY when justified by the scene's mood and camera motion.
 
 ### Track B — Real-World Replicas (e.g., *"Taj Mahal"*, *"Eiffel Tower"*, *"Tokyo alley"*, *"classic car"*)
 **NEVER model real-world landmarks or objects from fuzzy memory.**
@@ -60,7 +72,40 @@ Before writing scene geometry, pick **Track A** or **Track B** and lock a visual
 
 ---
 
-## 2. Mandatory Autonomous Refinement Loop (Hard ≥ 9/10 Gate)
+## 2. Step-by-Step Need-Driven Visual Pipeline (Add ONLY What Is Needed)
+
+Build worlds in strict layered order from clean fundamentals up. **Every visual effect below is OPT-IN: evaluate whether the requested world actually needs it before adding it. Nothing should be added unnecessarily.**
+
+| Step | Technique | Add ONLY When Needed | Skip (Do NOT Add) When... | Stageblock API |
+|---|---|---|---|---|
+| **1** | **Procedural Noise & Procedural PBR Maps** | Organic landscapes, heightfields, weathered stone/wood/concrete, breaking UV tiling, or offline/custom-vibe tileable PBR sets (`fbm`, `ridged`, `voronoi`, `bricks`, `tiles`, `wood`, `brushed`, `fabric`). | Sterile/clean manufactured panels, smooth glass/mirrors, or crisp flat-graphic minimalism where noise looks dirty. | `createProceduralPbrMaps({ pattern, colorA, colorB, roughnessRange })` (`materials.ts`), `createTerrain(...)`, `applySurfaceWeathering(mat, { macroVariation, triplanar, edgeWear, rainStreaks })` |
+| **2** | **Normal Maps** | Surfaces with visible micro/macro tactile relief (masonry, stone, wood grain, bark, fabric, brushed metal, soil). | Smooth glass, mirrors, untextured emissives, or intentionally flat cel-shaded / low-detail graphic styles. | `stageblock generate-pbr` / `pack-pbr --auto-height --estimate-normals`, `createProceduralPbrMaps().normalMap`, `loadPbrMaterial({ normalScale })`, `weathering` `distanceDetail` + `specularAA` |
+| **3** | **Parallax Occlusion Mapping (POM)** | Close-up deep relief surfaces (cobblestones, brick masonry, carved stone, cracked mud, sci-fi deck grating) where normal maps alone read flat at grazing angles. | Smooth surfaces, distant background meshes (auto-fades beyond `fadeDistance`), or stylized flat-shaded worlds. | `applySurfaceWeathering(mat, { parallax: { heightMap, scale: 0.035, steps: 8, fadeDistance: 24 } })` (or `scene.ts` `proceduralPbr.parallaxScale`) |
+| **4** | **Roughness Maps** | Surfaces with spatially varying specular response (damp stone, worn painted metal, scuffed timber, dusty glass). | Homogeneous materials where a single scalar `roughness` accurately represents the entire surface. | `pack-pbr` ARM / `roughnessMap` via `loadPbrMaterial(...)`, `createProceduralPbrMaps().roughnessMap`, `applySurfaceWeathering(mat, { rainStreaks, edgeWear })` |
+| **5** | **Surface Wetness & Rain Puddles** | Rainy urban streets, damp stone courtyards, wet docks, muddy trails, or post-storm exteriors needing dark porous rims and mirror-smooth flat puddles. | Dry deserts, arid ruins, clean dry interiors, space stations, or sunny dry stylized scenes. | `applySurfaceWeathering(mat, { puddles: { coverage: 0.42, scale: 0.28, roughness: 0.05, darkening: 0.58 } })` |
+| **6** | **Ambient Occlusion** | Grounding contact seams outdoors (`groundContactAo` / `createContactShadowDecal`), baked/procedural `aoMap` cavities, or screen-space `gtao: true` **strictly inside enclosed interiors**. | **NEVER** enable `gtao: true` on open outdoor landscapes, space, or minimal floating scenes (hurts FPS and darkens horizons). | `applySurfaceWeathering(mat, { groundContactAo, cavityAo })`, `ensureAoMapChannel`, `createContactShadowDecal`, or `createStage({ gtao: true })` (interiors only) |
+| **7** | **HDRI Sky / Environment Lighting** | Outdoor worlds, sky-visible courtyards, or scenes requiring photographic IBL reflections matching a specific sky/studio mood. | Fully enclosed windowless interiors, caves, deep ocean, or outer space (use local lights, `createIrradianceGrid`, or a matching backdrop instead of an outdoor sky dome). | `stageblock fetch "<mood>" --type hdri` + `createCoupledRig(stage, { hdriUrl, hdriBackground })`, or `createPhysicalSky(stage, ...)` |
+| **8** | **Soft Shadows** | Directional/key-lit scenes needing grounded depth: tight `fitShadowFrustum` for focused scenes, or `createCascadedShadows` for expansive outdoor worlds (`> 40 m`). | Small tabletop/interior scenes do NOT need CSM; disable `castShadow` on tiny micro-props, sky domes, and transparent volumes. | `createStage({ shadows: true })` (`PCFSoftShadowMap`), `fitShadowFrustum(...)`, `createCascadedShadows(stage, { sourceLight, cascades: 3, shadowRadius, fade: true })` |
+| **9** | **Planar Reflections** | Prominent flat mirror-like surfaces: polished marble/terrazzo floors, wall mirrors, rain-slicked plazas, ice (`createPlanarReflector`), or calm reflecting pools (`createWater({ mode: 'reflective-pool' })`). | Rough terrain, choppy open ocean (`mode: 'open-sea'` reflects sky/HDRI cleanly without a mirror pass), or scenes with no flat reflector (avoids a full extra render pass). | `createPlanarReflector({ size, orientation, reflectivity, roughness })` (`probes.ts`), `createWater({ mode: 'reflective-pool', reflectionScale })`, or `createReflectionProbe` for non-planar reflections |
+| **10** | **Subsurface Scattering (SSS)** | Thin, organic, waxy, or translucent materials (leaves, petals, marble, jade, wax, ice, snow, skin, candy/gummy, wave crests). | Opaque metals, dry concrete, brick, asphalt, dark stone, or matte painted wood. | `applySubsurfaceWrap(mat, ...)`, `createMaterialRecipe('polished-marble-sss' \| 'gummy' \| 'glazed-candy')`, `foliage.ts` backlit translucency |
+| **11** | **Particles** | Physically motivated ambient life or weather (waterfall spray, forge embers, sunbeam dust motes, falling snow/rain, drifting leaves, fireflies). | Clean, calm, sterile, studio, or architectural scenes where floating particles feel gimmicky or distracting. | `createParticleSystem({ preset, count, shape, opacity, speed })` (`fx.ts`) |
+| **12** | **Volumetric Lighting & Height Fog** | Directional light through haze/dust/steam (`createSunShafts` / `rig.addVolumetricShaft`) or scene-wide height-layered mist, neon smog, swamp fog, canyon haze, or underwater turbidity (`volumetricFog`). | Crisp vacuum/space, clean studio showcases, clear dry interiors, or flat-lit scenes where haze washes out contrast. | `createStage({ volumetricFog: { enabled: true, color, density, baseY, heightFalloff, lightDirection, scatterColor, scatterStrength, anisotropy, noiseStrength } })`, `createSunShafts(...)`, `rig.addVolumetricShaft(...)` |
+| **13** | **Depth of Field (DOF)** | Macro/close-up hero storytelling or cinematic shots where shallow optical focus separates hero from background. | Wide architectural/GIS overviews or gameplay exploration where edge-to-edge clarity is required (defaults to `false`). | `createStage({ dof: { enabled: true, focusDistance, focusRange, aperture } })` or `stage.setDofFocus(heroRoot)` |
+| **14** | **Motion Blur** | Fast camera flythroughs (`sequencer.ts`), racing, flight, or high-speed kinetic action where camera velocity should register optically. | Slow architectural orbits, static dioramas, product inspection, or reference-matching close-ups where crisp stillness is required (defaults to `false`). | `createStage({ motionBlur: { enabled: true, strength: 0.35, samples: 8, maxVelocity: 0.035 } })` or `stage.setMotionBlurEnabled(true)` |
+| **15** | **Contrast-Adaptive Sharpening & Anamorphic Glare** | Subtle micro-detail crispness after MSAA/DOF (`sharpen: 0.15..0.35`, zero extra passes) or cinema horizontal streaks on neon/headlights/sun (`anamorphic: 0.25..0.55` when `bloom` is active). | Clean painterly/soft stylized looks (skip `sharpen`), or non-cinematic/daylight scenes without bright point highlights (skip `anamorphic`). | `createStage({ optical: { sharpen: 0.25, anamorphic: 0.35, anamorphicTint: '#88c0ff' } })` |
+
+### High-Leverage World-Building, Playability, Self-Healing & Delivery Blocks (Opt-In)
+- **World DNA Planning (`stageblock plan --world "..."` / MCP `plan_world`)**: Run before coding (also runs automatically during `stageblock create --world "..."`) to compile `.stageblock/blueprint.json` with tailored blocks, selective visual pipeline enable/disable lists, procedural PBR recipes, and anti-hallucination rules.
+- **Parametric Architecture, CSG & Projected Decals (`architecture.ts`, `decals.ts`)**: Never ship raw `BoxGeometry` walls or sterile surfaces — use `createWallWithOpenings`, `createArchway`, `createStaircase`, `createColumn`, `createRoof`, `createPipeOrCable`, `createBeveledBox`, `architectureCsgBoolean`, and `createDecalManager` / `projectDecal` (`grime`, `crack`, `puddle_stain`, `scorch`, `road_stripe`, `moss_patch`, `poster`, `grate`).
+- **Playable Worlds (`controller.ts`, `interact.ts`)**: Add zero-WASM walkable FPS/TPS/Fly navigation (`createWalkController`) with wall sliding, stair step-up, and click-to-walk, plus declarative click/hover/proximity/key triggers (`createInteractionSystem`) for animated doors, lights, and camera teleports.
+- **Human + Agent Co-Editing (`studio.ts`)**: Attach `attachDirectorStudio(stage)` (`Ctrl+Shift+S` or `?studio=1`) for 3D `TransformControls` gizmos, 1-click surface grounding, live atmosphere/optics sliders, camera shot bookmarks, and `POST /__stageblock/patch` sync.
+- **Autonomous Self-Healing (`autofix.ts`, `stageblock fix`, MCP `auto_fix_scene`)**: Deterministically ground floating entities, separate sibling overlaps, calibrate exposure from luminance histograms, and batch identical static meshes via `optimizeStaticInstances`.
+- **Engine-Level GI & Massive Scale (`probes.ts`, `world.ts`, `webgpu.ts`)**: Add 3D SH3 indirect bounce lighting indoors (`createIrradianceProbeGrid`), automatic distance LOD chains (`createAutoLod`), spatial frustum+distance culling for 100k+ props (`createInstancedChunkCuller`), and WebGPU TSL compute-particle/volumetric-fog plans.
+- **Zero-Friction Distribution**: Share scenes via `stageblock export --format html` (single self-contained HTML file), `stageblock export --format react` (`StageblockScene.tsx`), `stageblock preview <file|dir>`, and community registries (`stageblock add <block> --from <dir|url>`).
+
+---
+
+## 3. Mandatory Autonomous Refinement Loop (Hard ≥ 9/10 Gate)
 
 ### Fast `<100 ms` Warm-CDP Live Bridge & `?lens=studio`
 Avoid 10-second cold rebuilds when tuning lighting, exposure, sky time, materials, or entity placement:
@@ -80,21 +125,21 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect \
 
 | Stage | Focus | Exit Check |
 |---|---|---|
-| **1. Greybox & Proportions** | True meter-scale massing, splatmap/carved terrain (`terrain.ts`), OSM roofs (`tiles.ts`), hero silhouette hierarchy, camera framing (`fov: 38..40`), executable `blueprint.json` verified via `validate_blueprint` + `sheet.png` ortho views. | Zero floating/SAT OBB overlaps, `blueprintReport.pass === true`. |
-| **2. Hero Silhouettes & Assets** | Never ship raw `BoxGeometry` on hero structures — use `createBeveledBoxGeometry`, `createStructuralBeamGeometry` (`i-beam`/`h-beam`/`c-channel`/`w-beam`), `geo.ts` arches/moldings/sweeps/CSG, Image-to-3D (`generate-model`), or fetched GLBs. Ground wide props on slopes with `footprint: 'corners'` + `groundContactAo` or `createContactShadowDecal`. | Silhouettes and chamfered rims read unmistakably in `clay` & `normals` panels. |
-| **3. Materials, Lighting & Atmosphere** | **One Lighting Truth**: NEVER stack a second `HemisphereLight` on top of `createPhysicalSky`/`createCoupledRig`. Wire `sky.skyTexture` into `createWater({ skyTexture: sky.skyTexture, caustics, depthAbsorption, depthSampler })`. Use `createIrradianceGrid` for interior bounce or calibrated `gallery-matte` for neutral off-white ceilings. Compose `foliage` + `weathering` + `sky.applyAerialMist` + `csm` in any order safely via `shaderHook.ts`. | Strong warm-key vs cool-shadow contrast (`p95 - p5 >= 0.35`), deep cobalt-to-amber twilight (zero mauve wash), verified `albedo`/`roughness` G-buffers. |
-| **4. Micro-Storytelling & Living World** | Add `createProceduralGrassField()` (3D curved backlit grass/weeds), EZ-Tree forests (`createInstancedTreeFromModel`), `createSunShafts(..., { dustModulation, horizonFade })`, GPU particles (`fx.ts`), spatial procedural soundscapes (`audio.ts`), camera/timelapse rails (`sequencer.ts`), and chunk streaming/exploration (`world.ts`). | `eye-level.png` and `closeup.png` feel genuinely photographic, alive, and grounded. |
+| **1. Greybox & Proportions** | True meter-scale massing matching the requested world (only add `terrain.ts` or `tiles.ts` if the world actually has terrain or real-world GIS context), hero silhouette hierarchy, camera framing (`fov: 38..40`), executable `blueprint.json` verified via `validate_blueprint` + `sheet.png` ortho views. | Zero floating/SAT OBB overlaps, `blueprintReport.pass === true`. |
+| **2. Hero Silhouettes & Assets** | Never ship raw `BoxGeometry` on hero structures — use `createBeveledBoxGeometry`, `createStructuralBeamGeometry` (`i-beam`/`h-beam`/`c-channel`/`w-beam`), `geo.ts` arches/moldings/sweeps/CSG, Image-to-3D (`generate-model`), or fetched GLBs that match the requested world's vibe. Ground wide props on slopes with `footprint: 'corners'` + `groundContactAo` or `createContactShadowDecal`. | Silhouettes and chamfered rims read unmistakably in `clay` & `normals` panels. |
+| **3. Materials, Lighting & Atmosphere** | Follow the Step-by-Step Visual Pipeline above (Steps 1–10): apply procedural noise/PBR maps, normal maps, POM parallax, roughness maps, puddles, AO, HDRI/sky lighting, soft shadows, planar reflections, and SSS **strictly where needed**. **One Lighting Truth**: NEVER stack a second `HemisphereLight` on top of `createPhysicalSky`/`createCoupledRig`. Compose shader hooks safely via `shaderHook.ts`. | Cohesive world-appropriate lighting contrast (`p95 - p5 >= 0.35` where dramatic light is intended), verified `albedo`/`roughness` G-buffers. |
+| **4. Micro-Storytelling & Living World (Need-Driven Only)** | Add ONLY world-appropriate secondary details: foliage/grass/trees ONLY for vegetated worlds, particles (`fx.ts`) & volumetric shafts/fog (`sky.ts`/`rig.ts`/`stage.ts`) ONLY when physically motivated (Steps 11–12), DOF/motion blur/sharpen/anamorphic ONLY when suited to the camera & aesthetic (Steps 13–15), and spatial audio (`audio.ts`), camera rails (`sequencer.ts`), or chunk streaming (`world.ts`) ONLY when the scene benefits from them. | `eye-level.png` and `closeup.png` feel genuinely photographic, coherent to the requested vibe, and free of gimmicky clutter. |
 | **5. Adversarial Perceptual Diff & Retina Perf Polish** | Run `stageblock inspect --dpr 2 --ref .stageblock/reference.png --blueprint .stageblock/blueprint.json`. Inspect `perceptualDiff` (`ssim`, `edgeIoU`, `paletteDeltaE`, `contrastDelta`, `overallScore`), the 3-panel heatmap `compare.png`, and zero `defect-*.png` captures. Verify `passes <= 12`, `avgFps >= 55` at Retina DPR, and `warnings: []`. | `status === "OK"`, 0 warnings/errors, Retina 60 FPS, all 10 rubric scores ≥ 9/10. |
 
 ### The 10-Dimension Elite Critique Rubric (Score Honestly — Be Brutal)
 1. **Silhouette & Massing Hierarchy** — Distinct primary, secondary, and tertiary forms; readable even in flat clay & `normals`.
 2. **Scale, Proportions & Structural Accuracy** — Real-world meter scale; believable thickness, arches, roofs, joints, steps, railings.
-3. **Reference / Real-World Fidelity** — Matches `.stageblock/reference.png` (`compare.png` heatmap + `perceptualDiff`) and `.stageblock/blueprint.json` with **zero hallucinated features**.
-4. **Material Tactility & Specular/SSS Realism** — Distinct roughness contrast (`?lens=roughness`), crisp normal relief, SSS/clearcoat/sheen/sparkle where physically appropriate; zero plastic flat sheen.
+3. **Reference / Real-World Fidelity** — Matches `.stageblock/reference.png` (`compare.png` heatmap + `perceptualDiff`) and `.stageblock/blueprint.json` with **zero hallucinated features** and **zero mismatched template leftovers**.
+4. **Material Tactility & Specular/SSS Realism** — Distinct roughness contrast (`?lens=roughness`), crisp normal relief, SSS/clearcoat/sheen/sparkle only where physically appropriate; zero plastic flat sheen.
 5. **Close-Up Macro Craft (`closeup.png`)** — Zero blurry stretched UVs, exposed primitive seams, jagged low-poly curves, or paper-thin intersections.
-6. **Lighting Contrast, Key/Fill/Rim & Exposure** — Rich dynamic range, clean darks + crisp highlights, zero washed-out haze or muddy flat fill; neutral off-white gallery ceilings.
-7. **Sky, Depth Layering & Aerial Atmosphere** — Strong foreground/midground/background separation; deep twilight cobalt zenith into warm amber horizon, matched fog, volumetric clouds & dust-modulated sun shafts.
-8. **Organic Foliage / Sculpted Hero Detail** — Natural irregular silhouettes, backlit translucency, variation in scale/hue/tilt.
+6. **Lighting Contrast, Key/Fill/Rim & Exposure** — Rich dynamic range fitting the requested world's mood, clean darks + crisp highlights, zero washed-out haze or muddy flat fill.
+7. **Sky, Depth Layering & Atmosphere** — Strong foreground/midground/background separation and lighting/backdrop appropriate to the world (outdoor sky/HDRI, interior bounce, underwater, or space — no unnecessary fog/shafts).
+8. **Organic Foliage / Sculpted Hero Detail** — Natural irregular silhouettes, variation in scale/hue/tilt, and sculpted hero details appropriate to the world's biome/theme.
 9. **Hero Framing & Composition** — Balanced rule-of-thirds/axial framing, clear focal hook, zero cropped hero edges or clipped inspection cameras.
 10. **Grounding, Performance & Runtime Hygiene** — `audit.pass === true`, `floating: []`, `overlaps: []`, `warnings: []`, `consoleErrors: []`, `pageErrors: []`, smooth 60 FPS, chrome-free `/` canvas.
 
@@ -102,7 +147,7 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect \
 
 ---
 
-## 3. Quality Profiles, Multi-Provider PBR, Global Cache & 3-Tier Asset Pipeline
+## 4. Quality Profiles, Multi-Provider PBR, Global Cache & 3-Tier Asset Pipeline
 
 ### Quality Profiles (`QUALITY_PROFILE_BUDGETS_MB`)
 | Profile | Total Asset Budget | Default PBR Size | Default Card Size | Default GLB Max Tris / Tex | Default KTX2 Codec |
@@ -130,7 +175,7 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect \
 
 ### 3-Tier Asset Pipeline
 1. **Tier 1 — Asset Sources (`generate-pbr`, `fetch --source`, `search`):**
-   - **Trees & Bushes (Default First-Choice):** **`eztree`** (`eztree.dev`, MIT, keyless, offline-ready, 15 presets, `--seed <n>` & `--height <m>`). Always instance 2–3 seed variants with `createInstancedTreeFromModel()`.
+   - **Trees & Bushes (ONLY for worlds that actually have trees/vegetation):** **`eztree`** (`eztree.dev`, MIT, keyless, offline-ready, 15 presets, `--seed <n>` & `--height <m>`). Instance 2–3 seed variants with `createInstancedTreeFromModel()`.
    - **HDRIs & 3D Models:** `polyhaven` (`hdri`, `model`, `texture`), `ambientcg` (`texture`), `sketchfab` (`model`, `SKETCHFAB_API_TOKEN`), `smithsonian` (`model`, `SMITHSONIAN_API_KEY` or `DEMO_KEY`).
    ```bash
    stageblock search "oak" --source eztree --type model --json
@@ -152,11 +197,11 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect \
 
 ---
 
-## 4. Complete v3.0 CLI, MCP v2 Server & Stage Kit (`25` Blocks) Cheat Sheet
+## 5. Complete v3.0 CLI, MCP v2 Server & Stage Kit (`25` Blocks) Cheat Sheet
 
 ### MCP v2 Server (`stageblock mcp`) — 20 Tools + 4 Resources
 Start the standard stdio JSON-RPC 2.0 server (`npx stageblock mcp`) with warm-CDP session reuse and clean Chrome shutdown:
-- **Core Pipeline Tools (9):** `create_project`, `search_assets`, `generate_3d_model`, `generate_pbr` (supports `provider`, `httpUrl`, `noCache`), `compile_pbr`, `inspect_views` (supports `reuseSession`, `autoZoomDefects`, `blueprintPath`, and `depth|normals|albedo|roughness` views), `audit_scene`, `compare_reference` (returns `perceptualDiff` + 3-panel heatmap `compare.png`), `record_video`.
+- **Core Pipeline Tools (9):** `create_project` (supports `world`, `includeStarterMeshes`, `template: blank|minimal|stylized|architectural`), `search_assets`, `generate_3d_model`, `generate_pbr` (supports `provider`, `httpUrl`, `noCache`), `compile_pbr`, `inspect_views` (supports `reuseSession`, `autoZoomDefects`, `blueprintPath`, and `depth|normals|albedo|roughness` views), `audit_scene`, `compare_reference` (returns `perceptualDiff` + 3-panel heatmap `compare.png`), `record_video`.
 - **CLI Parity Tools (7):** `fetch_geo`, `ingest_model`, `ingest_splat`, `pack_card`, `compress_ktx2`, `doctor_project` (supports `fix: true`), `add_blocks`.
 - **Live Warm-CDP Bridge Tools (4, `<100 ms`):**
   - `query_scene` — returns live scene graph (`entities`, `lights`, `camera`, `stats`, `materials`).
@@ -171,7 +216,7 @@ Start the standard stdio JSON-RPC 2.0 server (`npx stageblock mcp`) with warm-CD
 
 ### CLI (`stageblock`)
 - `stageblock mcp` — Launch stdio MCP v2 server (20 tools + 4 Resources).
-- `stageblock create <dir> [--template minimal|stylized|architectural] [--profile web|showcase|cinema] [--no-skill] [--force] [--json]`
+- `stageblock create <dir> [--template blank|minimal|stylized|architectural] [--world <kind>] [--blank] [--no-starter-meshes] [--profile web|showcase|cinema] [--no-skill] [--force] [--json]`
 - `stageblock init [--dir <path>] [--profile web|showcase|cinema] [--install-skill] [--json]`
 - `stageblock add <blocks...> [--all] [--dir <path>] [--json]` — Install any of the **25 Stage Kit blocks** (with automatic transitive dependency resolution):
   `stage`, `rig`, `sky`, `csm`, `probes`, `terrain`, `tiles`, `fx`, `portal`, `weathering`, `water`, `foliage`, `assets`, `materials`, `splats`, `lens`, `geo`, `webgpu`, `shaderHook`, `scene`, `audio`, `sequencer`, `world`, `viewer`, `index`.
@@ -194,12 +239,12 @@ Start the standard stdio JSON-RPC 2.0 server (`npx stageblock mcp`) with warm-CD
 
 ### Key Stage Kit APIs (`./stageblock/*` — 25 Zero-Dep Blocks)
 ```ts
-// stage.ts — Fused CinemaGradePass (Sanitize + AgX + 3D LUT + Optical) + 0.5x Bloom + maxDpr 1.5 + adaptive governor
+// stage.ts — Fused CinemaGradePass (Sanitize + AgX + 3D LUT + Optical) + opt-in Bloom/DOF/MotionBlur/GTAO + maxDpr 1.5
 const stage = createStage({
-  container, fov: 40, exposure: 1.05, quality: 'balanced',
-  bloom: true, bloomScale: 0.5, bloomThreshold: 1.15, bloomStrength: 0.22,
-  lut: { preset: 'kodak-warm', intensity: 0.25 },
-  optical: { grain: 0.01, vignette: 0.14, chroma: 0.0005, saturation: 1.04, contrast: 1.04 },
+  container, fov: 40, exposure: 1.0, quality: 'balanced',
+  // Enable bloom, dof, motionBlur, lut, optical, or gtao ONLY when needed by the world:
+  bloom: false,
+  motionBlur: false, // opt-in: { enabled: true, strength: 0.35, samples: 8, maxVelocity: 0.035 } for fast camera sweeps
   ktx2TranscoderPath: './basis/', shadows: true,
 });
 

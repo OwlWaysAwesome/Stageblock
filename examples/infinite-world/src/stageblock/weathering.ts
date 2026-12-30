@@ -125,6 +125,32 @@ export interface RainStreaksOptions {
   tint?: THREE.ColorRepresentation;
 }
 
+export interface ParallaxOptions {
+  /** Linear heightfield texture (`0 = deep crevice`, `1 = raised surface`, e.g. from `createProceduralPbrMaps().heightMap`). */
+  heightMap: THREE.Texture;
+  /** Relief depth scale in UV units `[0.002..0.12]` (default `0.035`). */
+  scale?: number;
+  /** Max steep raymarch steps `[4..16]` (default `8`). */
+  steps?: number;
+  /** Camera distance (meters) where POM fades smoothly to 0 to keep far surfaces alias-free (default `24.0`). */
+  fadeDistance?: number;
+}
+
+export interface PuddleWetnessOptions {
+  /** Upward-facing puddle coverage fraction `[0..1]` (default `0.42`). */
+  coverage?: number;
+  /** World-space puddle patch frequency in cycles per meter (default `0.28`). */
+  scale?: number;
+  /** Target roughness inside pooled puddles `[0.03..0.25]` (default `0.05`). */
+  roughness?: number;
+  /** Porous wet albedo darkening multiplier `[0.25..1.0]` (default `0.58`). */
+  darkening?: number;
+  /** Subtle tint blended inside deeper puddle pools (default `'#1c2329'`). */
+  tint?: THREE.ColorRepresentation;
+  /** Minimum upward world-normal Y to hold standing puddles `[0.5..0.99]` (default `0.84`). */
+  slopeThreshold?: number;
+}
+
 export interface SurfaceWeatheringOptions {
   triplanar?: TriplanarOptions;
   heightBand?: HeightBandOptions;
@@ -144,6 +170,10 @@ export interface SurfaceWeatheringOptions {
   sunBleach?: SunBleachOptions;
   /** Vertical rainwater & rust mineral drip streaks on walls, pedestals, and steel columns. */
   rainStreaks?: RainStreaksOptions;
+  /** Opt-in Steep Parallax Occlusion Mapping (POM) UV relief displacement from a heightMap. */
+  parallax?: ParallaxOptions;
+  /** Opt-in upward-facing rain puddles with porous wet rim darkening, low puddle roughness, and flattened water normals. */
+  puddles?: PuddleWetnessOptions;
   /** Normal-map specular anti-aliasing (defaults to `true` whenever `material.normalMap` or `heightBand` is present). */
   specularAA?: boolean | SpecularAAOptions;
   /** UV channel index for `material.aoMap` (default `0` so procedural geometries without `uv1` sample ARM AO from `uv0`). */
@@ -209,6 +239,63 @@ vec4 scSampleTriplanar( sampler2D tex, vec3 worldPos, vec3 w, float scale ) {
 }
 `;
 
+const WEATHERING_GLSL_PARALLAX = /* glsl */ `
+vec2 scComputeParallaxOffset(
+  sampler2D heightTex,
+  vec2 baseUv,
+  vec3 worldPos,
+  vec3 worldN,
+  float scale,
+  int maxSteps,
+  float fadeDist
+) {
+  vec3 toCam = cameraPosition - worldPos;
+  float camDist = length( toCam );
+  float distWeight = 1.0 - smoothstep( fadeDist * 0.5, fadeDist, camDist );
+  vec2 uvDx = dFdx( baseUv );
+  vec2 uvDy = dFdy( baseUv );
+  if ( distWeight <= 0.005 || scale <= 0.0001 ) {
+    return vec2( 0.0 );
+  }
+  vec3 dp1 = dFdx( worldPos );
+  vec3 dp2 = dFdy( worldPos );
+  vec3 N = normalize( worldN );
+  vec3 dp2perp = cross( dp2, N );
+  vec3 dp1perp = cross( N, dp1 );
+  vec3 T = dp2perp * uvDx.x + dp1perp * uvDy.x;
+  vec3 B = dp2perp * uvDx.y + dp1perp * uvDy.y;
+  float invMax = inversesqrt( max( dot( T, T ), dot( B, B ) ) + 1e-8 );
+  mat3 tbnW = mat3( T * invMax, B * invMax, N );
+  vec3 Vw = toCam / max( camDist, 0.0001 );
+  vec3 Vt = normalize( vec3( dot( Vw, tbnW[0] ), dot( Vw, tbnW[1] ), max( abs( dot( Vw, tbnW[2] ) ), 0.18 ) ) );
+
+  float numLayers = float( maxSteps );
+  float layerDepth = 1.0 / max( numLayers, 1.0 );
+  vec2 pDir = ( Vt.xy / max( Vt.z, 0.25 ) ) * ( scale * distWeight );
+  vec2 deltaUv = pDir / max( numLayers, 1.0 );
+
+  vec2 curUv = baseUv;
+  float curLayerDepth = 0.0;
+  float curMapDepth = 1.0 - textureGrad( heightTex, curUv, uvDx, uvDy ).r;
+
+  const int POM_LIMIT = 16;
+  for ( int i = 0; i < POM_LIMIT; i++ ) {
+    if ( i >= maxSteps || curLayerDepth >= curMapDepth ) break;
+    curUv -= deltaUv;
+    curMapDepth = 1.0 - textureGrad( heightTex, curUv, uvDx, uvDy ).r;
+    curLayerDepth += layerDepth;
+  }
+
+  vec2 prevUv = curUv + deltaUv;
+  float afterDepth = curMapDepth - curLayerDepth;
+  float beforeDepth = ( 1.0 - textureGrad( heightTex, prevUv, uvDx, uvDy ).r ) - ( curLayerDepth - layerDepth );
+  float denom = afterDepth - beforeDepth;
+  float weight = abs( denom ) > 1e-5 ? clamp( afterDepth / denom, 0.0, 1.0 ) : 0.0;
+  vec2 finalUv = mix( curUv, prevUv, weight );
+  return finalUv - baseUv;
+}
+`;
+
 function ensureRepeatWrapping(tex: THREE.Texture | null | undefined): void {
   if (!tex) return;
   if (tex.wrapS !== THREE.RepeatWrapping || tex.wrapT !== THREE.RepeatWrapping) {
@@ -258,7 +345,7 @@ export function ensureAoMapChannel(
  * `MeshStandardMaterial` and `MeshPhysicalMaterial` with a deterministic
  * `customProgramCacheKey`. Supports combinable world-space triplanar sampling,
  * height-band wetness/snow/splash, slope blending, 3D FBM macro breakup,
- * and normal-map specular anti-aliasing.
+ * steep parallax occlusion mapping, rain puddle wetness, and normal-map specular anti-aliasing.
  */
 export function applySurfaceWeathering<
   T extends THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
@@ -281,6 +368,8 @@ export function applySurfaceWeathering<
   const hasDedicatedDetailNormal = Boolean(opts.distanceDetail?.detailNormalMap);
   const hasSunBleach = Boolean(opts.sunBleach);
   const hasRainStreaks = Boolean(opts.rainStreaks);
+  const hasParallax = Boolean(opts.parallax?.heightMap && !hasTriplanar);
+  const hasPuddles = Boolean(opts.puddles);
   const hasSpecularAA =
     opts.specularAA !== undefined
       ? opts.specularAA !== false
@@ -298,6 +387,8 @@ export function applySurfaceWeathering<
     !hasDistanceDetail &&
     !hasSunBleach &&
     !hasRainStreaks &&
+    !hasParallax &&
+    !hasPuddles &&
     !hasSpecularAA
   ) {
     return material;
@@ -310,10 +401,11 @@ export function applySurfaceWeathering<
     ensureRepeatWrapping(material.aoMap);
     ensureRepeatWrapping(material.metalnessMap);
   }
+  if (opts.parallax?.heightMap) ensureRepeatWrapping(opts.parallax.heightMap);
   if (opts.distanceDetail?.detailMap) ensureRepeatWrapping(opts.distanceDetail.detailMap);
   if (opts.distanceDetail?.detailNormalMap) ensureRepeatWrapping(opts.distanceDetail.detailNormalMap);
 
-  const keyParts = ['sb_weather_v5'];
+  const keyParts = ['sb_weather_v6'];
   if (hasTriplanar) keyParts.push('tri');
   if (hasHeightBand) keyParts.push('hband');
   if (hasSlopeBlend) keyParts.push('slope');
@@ -325,6 +417,8 @@ export function applySurfaceWeathering<
   if (hasDistanceDetail) keyParts.push(hasDedicatedDetailMap || hasDedicatedDetailNormal ? 'ddet2' : 'ddet');
   if (hasSunBleach) keyParts.push('sbl');
   if (hasRainStreaks) keyParts.push('rain');
+  if (hasParallax) keyParts.push('pom');
+  if (hasPuddles) keyParts.push('pud');
   if (hasSpecularAA) keyParts.push('saa');
   const cacheKey = keyParts.join('_');
 
@@ -448,6 +542,40 @@ export function applySurfaceWeathering<
     };
     uniforms.uScRainScale = { value: Math.max(0.2, opts.rainStreaks.scale ?? 2.6) };
     uniforms.uScRainTint = { value: new THREE.Color(opts.rainStreaks.tint ?? '#4b3d30') };
+  }
+
+  if (hasParallax && opts.parallax) {
+    uniforms.uScPomMap = { value: opts.parallax.heightMap };
+    uniforms.uScPomScale = {
+      value: THREE.MathUtils.clamp(opts.parallax.scale ?? 0.035, 0.002, 0.12),
+    };
+    uniforms.uScPomSteps = {
+      value: THREE.MathUtils.clamp(Math.round(opts.parallax.steps ?? 8), 4, 16),
+    };
+    uniforms.uScPomFade = {
+      value: Math.max(2.0, opts.parallax.fadeDistance ?? 24.0),
+    };
+  }
+
+  if (opts.puddles) {
+    uniforms.uScPuddleCov = {
+      value: THREE.MathUtils.clamp(opts.puddles.coverage ?? 0.42, 0.0, 1.0),
+    };
+    uniforms.uScPuddleScale = {
+      value: Math.max(0.02, opts.puddles.scale ?? 0.28),
+    };
+    uniforms.uScPuddleRough = {
+      value: THREE.MathUtils.clamp(opts.puddles.roughness ?? 0.05, 0.03, 0.25),
+    };
+    uniforms.uScPuddleDarken = {
+      value: THREE.MathUtils.clamp(opts.puddles.darkening ?? 0.58, 0.25, 1.0),
+    };
+    uniforms.uScPuddleTint = {
+      value: new THREE.Color(opts.puddles.tint ?? '#1c2329'),
+    };
+    uniforms.uScPuddleSlope = {
+      value: THREE.MathUtils.clamp(opts.puddles.slopeThreshold ?? 0.84, 0.5, 0.99),
+    };
   }
 
   if (hasSpecularAA) {
@@ -599,6 +727,24 @@ varying vec3 vScWorldNormal;`,
         'uniform vec3 uScRainTint;',
       );
     }
+    if (hasParallax) {
+      fragDecls.push(
+        'uniform sampler2D uScPomMap;',
+        'uniform float uScPomScale;',
+        'uniform int uScPomSteps;',
+        'uniform float uScPomFade;',
+      );
+    }
+    if (hasPuddles) {
+      fragDecls.push(
+        'uniform float uScPuddleCov;',
+        'uniform float uScPuddleScale;',
+        'uniform float uScPuddleRough;',
+        'uniform float uScPuddleDarken;',
+        'uniform vec3 uScPuddleTint;',
+        'uniform float uScPuddleSlope;',
+      );
+    }
     if (hasSpecularAA) {
       fragDecls.push(
         'uniform float uScSpecAaStrength;',
@@ -615,12 +761,16 @@ varying vec3 vScWorldNormal;`,
       hasEdgeWear ||
       hasDistanceDetail ||
       hasSunBleach ||
-      hasRainStreaks
+      hasRainStreaks ||
+      hasPuddles
     ) {
       fragDecls.push(WEATHERING_GLSL_NOISE);
     }
     if (hasTriplanar) {
       fragDecls.push(WEATHERING_GLSL_TRIPLANAR);
+    }
+    if (hasParallax) {
+      fragDecls.push(WEATHERING_GLSL_PARALLAX);
     }
 
     shader.fragmentShader = shader.fragmentShader.replace(
@@ -652,6 +802,14 @@ varying vec3 vScWorldNormal;`,
   #endif
 }`
         : '');
+
+    const puddleNormalFlatten = hasPuddles
+      ? /* glsl */ `
+{
+  vec3 scPuddleFlatN = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz );
+  normal = normalize( mix( normal, scPuddleFlatN, scPuddleMask * 0.92 ) );
+}`
+      : '';
 
     // --- Fragment Triplanar Texture Sampling ---
     if (hasTriplanar) {
@@ -748,7 +906,7 @@ varying vec3 vScWorldNormal;`,
   }
 #elif defined( USE_BUMPMAP )
   normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );${triBumpSaa}
-#endif`,
+#endif${puddleNormalFlatten}`,
         )
         .replace(
           '#include <aomap_fragment>',
@@ -767,47 +925,88 @@ varying vec3 vScWorldNormal;`,
   #endif
 #endif${cavityAoGlsl}`,
         );
-    } else if (hasSpecularAA) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <normal_fragment_maps>',
-        /* glsl */ `#ifdef USE_NORMALMAP_OBJECTSPACE
-  normal = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;
-  #ifdef FLIP_SIDED
-    normal = - normal;
-  #endif
-  #ifdef DOUBLE_SIDED
-    normal = normal * faceDirection;
-  #endif
-  normal = normalize( normalMatrix * normal );
+    } else if (hasSpecularAA || hasParallax) {
+      const normalUvExpr = hasParallax ? '( vNormalMapUv + scPomOffset )' : 'vNormalMapUv';
+      const objSaaGlsl = hasSpecularAA
+        ? /* glsl */ `
   {
     float scNormalPerturb = length( normal - nonPerturbedNormal );
     float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, uScNormalFloor, 1.0 );
     normal = normalize( mix( nonPerturbedNormal, normal, scNormalAtten ) );
     float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
     roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
-  }
-#elif defined( USE_NORMALMAP_TANGENTSPACE )
-  vec3 mapN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;
-  mapN.xy *= normalScale;
+  }`
+        : '';
+      const tanSaaGlsl = hasSpecularAA
+        ? /* glsl */ `
   {
     float scNormalPerturb = length( mapN.xy );
     float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, uScNormalFloor, 1.0 );
     mapN.xy *= scNormalAtten;
     float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
     roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
-  }
-  normal = normalize( tbn * mapN );
-#elif defined( USE_BUMPMAP )
-  normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );
+  }`
+        : '';
+      const bumpSaaGlsl = hasSpecularAA
+        ? /* glsl */ `
   {
     float scNormalPerturb = length( normal - nonPerturbedNormal );
     float scNormalAtten = clamp( 1.0 - scAaFilter * 0.65, uScNormalFloor, 1.0 );
     normal = normalize( mix( nonPerturbedNormal, normal, scNormalAtten ) );
     float scNormalVar = scNormalPerturb * scNormalPerturb * scAaVarianceDrive * 0.38 * uScSpecAaStrength;
     roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
-  }
-#endif`,
+  }`
+        : '';
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <normal_fragment_maps>',
+        /* glsl */ `#ifdef USE_NORMALMAP_OBJECTSPACE
+  normal = texture2D( normalMap, ${normalUvExpr} ).xyz * 2.0 - 1.0;
+  #ifdef FLIP_SIDED
+    normal = - normal;
+  #endif
+  #ifdef DOUBLE_SIDED
+    normal = normal * faceDirection;
+  #endif
+  normal = normalize( normalMatrix * normal );${objSaaGlsl}
+#elif defined( USE_NORMALMAP_TANGENTSPACE )
+  vec3 mapN = texture2D( normalMap, ${normalUvExpr} ).xyz * 2.0 - 1.0;
+  mapN.xy *= normalScale;${tanSaaGlsl}
+  normal = normalize( tbn * mapN );
+#elif defined( USE_BUMPMAP )
+  normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );${bumpSaaGlsl}
+#endif${puddleNormalFlatten}`,
       );
+    } else if (hasPuddles) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>${puddleNormalFlatten}`,
+      );
+    }
+
+    if (hasParallax) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <map_fragment>',
+          /* glsl */ `vec2 scPomOffset = vec2( 0.0 );
+#if defined( USE_MAP )
+  scPomOffset = scComputeParallaxOffset( uScPomMap, vMapUv, vScWorldPos, vScWorldNormal, uScPomScale, uScPomSteps, uScPomFade );
+  vec4 sampledDiffuseColor = texture2D( map, vMapUv + scPomOffset );
+  #ifdef DECODE_VIDEO_TEXTURE
+    sampledDiffuseColor = sRGBTransferEOTF( sampledDiffuseColor );
+  #endif
+  diffuseColor *= sampledDiffuseColor;
+#elif defined( USE_NORMALMAP )
+  scPomOffset = scComputeParallaxOffset( uScPomMap, vNormalMapUv, vScWorldPos, vScWorldNormal, uScPomScale, uScPomSteps, uScPomFade );
+#endif`,
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          /* glsl */ `float roughnessFactor = roughness;
+#ifdef USE_ROUGHNESSMAP
+  vec4 texelRoughness = texture2D( roughnessMap, vRoughnessMapUv + scPomOffset );
+  roughnessFactor *= texelRoughness.g;
+#endif`,
+        );
     }
 
     if (!hasTriplanar && (hasCavityAo || hasGroundContactAo)) {
@@ -942,6 +1141,20 @@ diffuseColor.rgb = mix( diffuseColor.rgb, scBandAlbedo, scBandMask );`);
 roughnessFactor = mix( roughnessFactor, uScBandRoughness, scBandMask );`);
     }
 
+    if (hasPuddles) {
+      colorInject.push(/* glsl */ `
+float scPuddleUp = smoothstep( uScPuddleSlope, min( uScPuddleSlope + 0.12, 0.995 ), normalize( vScWorldNormal ).y );
+float scPuddleField = scFbm3( vec3( vScWorldPos.x * uScPuddleScale, 0.37, vScWorldPos.z * uScPuddleScale ) );
+float scPuddleThresh = 1.0 - clamp( uScPuddleCov, 0.0, 1.0 );
+float scPuddleDamp = smoothstep( scPuddleThresh - 0.16, scPuddleThresh - 0.02, scPuddleField ) * scPuddleUp;
+float scPuddleMask = smoothstep( scPuddleThresh - 0.05, scPuddleThresh + 0.05, scPuddleField ) * scPuddleUp;
+diffuseColor.rgb *= mix( 1.0, uScPuddleDarken, scPuddleDamp );
+diffuseColor.rgb = mix( diffuseColor.rgb, uScPuddleTint, scPuddleMask * 0.22 );`);
+      roughInject.push(/* glsl */ `
+roughnessFactor = mix( roughnessFactor, max( uScPuddleRough + 0.14, 0.18 ), scPuddleDamp * 0.55 );
+roughnessFactor = mix( roughnessFactor, uScPuddleRough, scPuddleMask );`);
+    }
+
     if (hasSpecularAA) {
       const uvFootprintGlsl = hasTriplanar
         ? /* glsl */ `
@@ -1009,6 +1222,11 @@ roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scBaseSpecVar
         shader.fragmentShader = shader.fragmentShader.replace(
           'float metalnessFactor = metalness;',
           `${roughInject.join('\n')}\nfloat metalnessFactor = metalness;`,
+        );
+      } else if (hasParallax) {
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <metalnessmap_fragment>',
+          `${roughInject.join('\n')}\n#include <metalnessmap_fragment>`,
         );
       } else {
         shader.fragmentShader = shader.fragmentShader.replace(
