@@ -3,6 +3,24 @@ import { Reflector } from 'three/addons/objects/Reflector.js';
 
 export type WaterMode = 'reflective-pool' | 'open-sea' | 'spline-river' | 'waterfall';
 
+export interface WaterCausticsOptions {
+  /** Caustic brightness multiplier (default `1.0`). */
+  strength?: number;
+  /** Spatial frequency scale multiplier for caustic cells (default `1.0`). */
+  scale?: number;
+  /** Temporal animation speed multiplier for caustic ripples (default `1.0`). */
+  speed?: number;
+}
+
+export interface WaterDepthAbsorptionOptions {
+  /** Enable Beer-Lambert exponential depth color absorption when `depthSampler`/`terrain` is supplied (default `true` when options object is passed). */
+  enabled?: boolean;
+  /** Exponential optical extinction coefficient `k` in `exp(-depth * k)` (default `0.45`). */
+  coefficient?: number;
+  /** Shallow transmitted seabed/turquoise tint color (defaults to `shallowColor`). */
+  shallowTint?: THREE.ColorRepresentation;
+}
+
 export interface SplineRiverOptions {
   points: Array<THREE.Vector3 | [number, number, number]>;
   width?: number | ((t: number) => number); // default 4.0 m
@@ -16,7 +34,7 @@ export interface SplineRiverOptions {
   foamColor?: THREE.ColorRepresentation;
   bankFoam?: number; // [0..1], default 0.65
   slopeFoam?: number; // [0..1], default 0.85
-  caustics?: boolean; // default true
+  caustics?: boolean | WaterCausticsOptions; // default true
   opacity?: number; // default 0.94
   sunDirection?: THREE.Vector3;
   sunColor?: THREE.ColorRepresentation;
@@ -89,7 +107,10 @@ export interface WaterOptions {
   roughness?: number;
   waveSpeed?: number;
   waveScale?: number;
-  caustics?: boolean;
+  /** Opt-in animated Voronoi/dual-wave shallow caustics (`boolean` or `{ strength?, scale?, speed? }`). */
+  caustics?: boolean | WaterCausticsOptions;
+  /** Opt-in Beer-Lambert exponential depth absorption when `depthSampler` or `terrain` is supplied. */
+  depthAbsorption?: boolean | WaterDepthAbsorptionOptions;
   shoreFoam?: boolean;
   /** Explicit square reflection texture size in pixels for `reflective-pool` (overrides `reflectionScale`). */
   reflectionTextureSize?: number;
@@ -226,25 +247,55 @@ float scLacyFoam( vec2 p, float t ) {
   return smoothstep( 0.42, 0.76, n1 * 0.65 + n2 * 0.35 );
 }
 
-// Organic domain-warped cellular caustics (no axis-aligned weave in top-down views)
+vec2 scWaterHash22( vec2 p ) {
+  vec3 p3 = fract( vec3( p.xyx ) * vec3( 0.1031, 0.1030, 0.0973 ) );
+  p3 += dot( p3, p3.yzx + 33.33 );
+  return fract( ( p3.xx + p3.yz ) * p3.zy );
+}
+
+// 3x3 Voronoi cellular edge proximity (F2 - F1) for crisp shallow-water caustic filaments
+float scWaterVoronoiRidge( vec2 p, float t ) {
+  vec2 n = floor( p );
+  vec2 f = fract( p );
+  float f1 = 8.0;
+  float f2 = 8.0;
+  for ( int j = -1; j <= 1; j++ ) {
+    for ( int i = -1; i <= 1; i++ ) {
+      vec2 g = vec2( float( i ), float( j ) );
+      vec2 rnd = scWaterHash22( n + g );
+      vec2 o = 0.5 + 0.42 * sin( t * 1.15 + 6.2831853 * rnd );
+      vec2 r = g + o - f;
+      float d = dot( r, r );
+      if ( d < f1 ) {
+        f2 = f1;
+        f1 = d;
+      } else if ( d < f2 ) {
+        f2 = d;
+      }
+    }
+  }
+  float edge = sqrt( f2 ) - sqrt( f1 );
+  return 1.0 - smoothstep( 0.0, 0.34, edge );
+}
+
+// Organic Voronoi + dual-wave interference caustics (no axis-aligned weave in top-down views)
 float scWaterCausticPattern( vec2 p, float t ) {
   mat2 rot1 = mat2( 0.80, -0.60, 0.60, 0.80 );
   mat2 rot2 = mat2( -0.36, -0.93, 0.93, -0.36 );
 
   vec2 warp = vec2(
-    scWaterNoise2( p * 0.65 + vec2( t * 0.14, -t * 0.11 ) ),
-    scWaterNoise2( rot1 * p * 0.72 + vec2( -t * 0.12, t * 0.16 ) + vec2( 7.3, 13.1 ) )
+    scWaterNoise2( p * 0.58 + vec2( t * 0.14, -t * 0.11 ) ),
+    scWaterNoise2( rot1 * p * 0.65 + vec2( -t * 0.12, t * 0.16 ) + vec2( 7.3, 13.1 ) )
   ) - 0.5;
 
-  vec2 q1 = rot1 * ( p * 0.85 + warp * 1.15 ) + vec2( t * 0.19, -t * 0.13 );
-  vec2 q2 = rot2 * ( p * 1.28 - warp * 0.95 ) + vec2( -t * 0.16, t * 0.21 );
+  vec2 q1 = rot1 * ( p * 0.92 + warp * 0.85 ) + vec2( t * 0.16, -t * 0.11 );
+  vec2 q2 = rot2 * ( p * 1.38 - warp * 0.70 ) + vec2( -t * 0.13, t * 0.18 );
 
-  float n1 = scWaterNoise2( q1 );
-  float n2 = scWaterNoise2( q2 + vec2( 19.7, 5.4 ) );
-  float ridge1 = 1.0 - abs( n1 * 2.0 - 1.0 );
-  float ridge2 = 1.0 - abs( n2 * 2.0 - 1.0 );
-  float cell = ridge1 * ridge2;
-  return pow( clamp( cell, 0.0001, 1.0 ), 3.2 );
+  float v1 = scWaterVoronoiRidge( q1, t * 0.85 );
+  float v2 = scWaterVoronoiRidge( q2 + vec2( 5.2, 9.7 ), -t * 0.72 );
+  float dualWave = pow( clamp( v1 * 0.60 + v2 * 0.52, 0.0001, 1.0 ), 2.2 );
+  float hotspots = pow( clamp( v1 * v2, 0.0001, 1.0 ), 1.6 ) * 0.85;
+  return clamp( dualWave + hotspots, 0.0, 1.5 );
 }
 
 // De-correlated multi-directional capillary ripples with irrational frequency/angle ratios
@@ -279,6 +330,58 @@ vec2 scRippleGrad( vec2 p, float t, float scale ) {
 }
 `;
 
+interface ResolvedCausticsConfig {
+  enabled: boolean;
+  strength: number;
+  scale: number;
+  speed: number;
+}
+
+interface ResolvedDepthAbsorptionConfig {
+  enabled: boolean;
+  coefficient: number;
+  shallowTint: THREE.Color;
+}
+
+function resolveCausticsConfig(
+  opt: boolean | WaterCausticsOptions | undefined,
+  defaultEnabled: boolean,
+): ResolvedCausticsConfig {
+  if (opt === undefined) {
+    return { enabled: defaultEnabled, strength: 1.0, scale: 1.0, speed: 1.0 };
+  }
+  if (typeof opt === 'boolean') {
+    return { enabled: opt, strength: 1.0, scale: 1.0, speed: 1.0 };
+  }
+  const strength = Math.max(0, opt.strength ?? 1.0);
+  return {
+    enabled: strength > 0,
+    strength,
+    scale: Math.max(0.05, opt.scale ?? 1.0),
+    speed: Math.max(0, opt.speed ?? 1.0),
+  };
+}
+
+function resolveDepthAbsorptionConfig(
+  opt: boolean | WaterDepthAbsorptionOptions | undefined,
+  defaultShallowColor: THREE.Color,
+): ResolvedDepthAbsorptionConfig {
+  if (!opt) {
+    return { enabled: false, coefficient: 0.45, shallowTint: defaultShallowColor.clone() };
+  }
+  if (opt === true) {
+    return { enabled: true, coefficient: 0.45, shallowTint: defaultShallowColor.clone() };
+  }
+  return {
+    enabled: opt.enabled !== false,
+    coefficient: Math.max(0.01, opt.coefficient ?? 0.45),
+    shallowTint:
+      opt.shallowTint !== undefined
+        ? new THREE.Color(opt.shallowTint)
+        : defaultShallowColor.clone(),
+  };
+}
+
 function createReflectivePool(
   opts: WaterOptions,
   geometry: THREE.BufferGeometry,
@@ -292,8 +395,13 @@ function createReflectivePool(
   const roughness = THREE.MathUtils.clamp(opts.roughness ?? 0.08, 0.02, 0.85);
   const waveSpeed = opts.waveSpeed ?? 0.7;
   const waveScale = opts.waveScale ?? 1.0;
-  const caustics = opts.caustics ?? false;
+  const causticsCfg = resolveCausticsConfig(opts.caustics, false);
+  const absorptionCfg = resolveDepthAbsorptionConfig(opts.depthAbsorption, shallowColor);
   const shoreFoam = opts.shoreFoam ?? false;
+  const foamDepth = Math.max(opts.foamDepth ?? 1.2, 0.05);
+  const hasDepth =
+    Boolean(opts.depthSampler || opts.terrain) &&
+    populateOpenSeaDepthAttribute(geometry, halfSize, waterLevel, foamDepth, opts);
   const hasEdgeDist = Boolean(geometry.getAttribute('aEdgeDist'));
   const edgeWidth = Math.max(opts.edgeWidth ?? 0.85, 0.05);
   const meniscusWidth = Math.max(opts.meniscusWidth ?? 0.14, 0.005);
@@ -341,7 +449,14 @@ function createReflectivePool(
         uWaveSpeed: { value: waveSpeed },
         uWaveScale: { value: waveScale },
         uRoughness: { value: roughness },
-        uCaustics: { value: caustics ? 1.0 : 0.0 },
+        uCaustics: { value: causticsCfg.enabled ? 1.0 : 0.0 },
+        uCausticsStrength: { value: causticsCfg.strength },
+        uCausticsScale: { value: causticsCfg.scale },
+        uCausticsSpeed: { value: causticsCfg.speed },
+        uDepthAbsorption: { value: absorptionCfg.enabled ? 1.0 : 0.0 },
+        uAbsorptionCoeff: { value: absorptionCfg.coefficient },
+        uShallowTint: { value: absorptionCfg.shallowTint },
+        uHasDepth: { value: hasDepth ? 1.0 : 0.0 },
         uShoreFoam: { value: shoreFoam ? 1.0 : 0.0 },
         uHalfSize: { value: new THREE.Vector2(Math.max(halfSize[0], 0.1), Math.max(halfSize[1], 0.1)) },
         uIsCircle: { value: isCircle ? 1.0 : 0.0 },
@@ -353,6 +468,7 @@ function createReflectivePool(
     ]),
     vertexShader: /* glsl */ `
       ${hasEdgeDist ? 'attribute float aEdgeDist; varying float vEdgeDist;' : ''}
+      ${hasDepth ? 'attribute float aDepth; varying float vDepth;' : ''}
       uniform mat4 textureMatrix;
       varying vec4 vReflectUv;
       varying vec3 vWorldPos;
@@ -364,6 +480,7 @@ function createReflectivePool(
 
       void main() {
         ${hasEdgeDist ? 'vEdgeDist = aEdgeDist;' : ''}
+        ${hasDepth ? 'vDepth = aDepth;' : ''}
         vLocalPos = position.xy;
         vReflectUv = textureMatrix * vec4( position, 1.0 );
         vec4 worldPosition = modelMatrix * vec4( position, 1.0 );
@@ -377,6 +494,7 @@ function createReflectivePool(
     `,
     fragmentShader: /* glsl */ `
       ${hasEdgeDist ? 'varying float vEdgeDist;' : ''}
+      ${hasDepth ? 'varying float vDepth;' : ''}
       uniform sampler2D tDiffuse;
       uniform vec3 color;
       uniform float uTime;
@@ -388,6 +506,13 @@ function createReflectivePool(
       uniform float uWaveScale;
       uniform float uRoughness;
       uniform float uCaustics;
+      uniform float uCausticsStrength;
+      uniform float uCausticsScale;
+      uniform float uCausticsSpeed;
+      uniform float uDepthAbsorption;
+      uniform float uAbsorptionCoeff;
+      uniform vec3 uShallowTint;
+      uniform float uHasDepth;
       uniform float uShoreFoam;
       uniform vec2 uHalfSize;
       uniform float uIsCircle;
@@ -450,9 +575,32 @@ function createReflectivePool(
 
         vec3 waterBody = mix( uDeepColor, uShallowColor, shallowFactor * 0.7 + 0.15 );
 
+        ${
+          hasDepth
+            ? `if ( uDepthAbsorption > 0.5 && uHasDepth > 0.5 ) {
+          float safeDepth = max( vDepth, 0.0 );
+          vec3 sigma = vec3( 2.35, 1.05, 0.55 ) * uAbsorptionCoeff;
+          vec3 transmittance = exp( -safeDepth * sigma );
+          vec3 absorbedBody = mix( uDeepColor, uShallowTint, transmittance );
+          waterBody = mix( waterBody, absorbedBody, 0.85 );
+        }`
+            : ''
+        }
+
+        vec3 L = normalize( uSunDir );
+
         if ( uCaustics > 0.5 ) {
-          float cPat = scWaterCausticPattern( vWorldPos.xz * uWaveScale, t );
-          waterBody += uShallowColor * cPat * ( 0.14 + 0.22 * shallowFactor );
+          float cPat = scWaterCausticPattern( vWorldPos.xz * uWaveScale * uCausticsScale, t * uCausticsSpeed );
+          float sunVis = smoothstep( -0.05, 0.15, L.y );
+          ${
+            hasDepth
+              ? `float cDepthAtten = uHasDepth > 0.5
+            ? exp( -max( vDepth, 0.0 ) * max( uAbsorptionCoeff * 1.15, 0.35 ) ) * smoothstep( -0.02, 0.06, vDepth )
+            : ( 0.45 + 0.55 * shallowFactor );`
+              : `float cDepthAtten = 0.45 + 0.55 * shallowFactor;`
+          }
+          vec3 causticTint = mix( uShallowTint, uSunColor, 0.30 );
+          waterBody += causticTint * cPat * cDepthAtten * uCausticsStrength * ( 0.24 + 0.28 * shallowFactor ) * sunVis;
         }
 
         // Physical Schlick Fresnel attenuated by micro-roughness
@@ -466,7 +614,6 @@ function createReflectivePool(
         }
 
         // Coupled crisp sun specular highlight
-        vec3 L = normalize( uSunDir );
         vec3 H = normalize( L + V );
         float ndoth = clamp( dot( N, H ), 0.0001, 1.0 );
         float specExp = mix( 320.0, 24.0, uRoughness );
@@ -733,7 +880,8 @@ function createOpenSea(
   const roughness = THREE.MathUtils.clamp(opts.roughness ?? 0.14, 0.03, 0.85);
   const waveSpeed = opts.waveSpeed ?? 1.0;
   const waveScale = opts.waveScale ?? 1.0;
-  const caustics = opts.caustics ?? false;
+  const causticsCfg = resolveCausticsConfig(opts.caustics, false);
+  const absorptionCfg = resolveDepthAbsorptionConfig(opts.depthAbsorption, shallowColor);
   const shoreFoam = opts.shoreFoam ?? true;
   const foamDepth = Math.max(opts.foamDepth ?? 1.2, 0.05);
   const hasDepth = populateOpenSeaDepthAttribute(geometry, halfSize, waterLevel, foamDepth, opts);
@@ -767,7 +915,13 @@ function createOpenSea(
       uWaveSpeed: { value: waveSpeed },
       uWaveScale: { value: waveScale },
       uRoughness: { value: roughness },
-      uCaustics: { value: caustics ? 1.0 : 0.0 },
+      uCaustics: { value: causticsCfg.enabled ? 1.0 : 0.0 },
+      uCausticsStrength: { value: causticsCfg.strength },
+      uCausticsScale: { value: causticsCfg.scale },
+      uCausticsSpeed: { value: causticsCfg.speed },
+      uDepthAbsorption: { value: absorptionCfg.enabled ? 1.0 : 0.0 },
+      uAbsorptionCoeff: { value: absorptionCfg.coefficient },
+      uShallowTint: { value: absorptionCfg.shallowTint },
       uShoreFoam: { value: shoreFoam ? 1.0 : 0.0 },
       uFoamDepth: { value: foamDepth },
       uHasDepth: { value: hasDepth ? 1.0 : 0.0 },
@@ -877,6 +1031,12 @@ function createOpenSea(
       uniform float uWaveScale;
       uniform float uRoughness;
       uniform float uCaustics;
+      uniform float uCausticsStrength;
+      uniform float uCausticsScale;
+      uniform float uCausticsSpeed;
+      uniform float uDepthAbsorption;
+      uniform float uAbsorptionCoeff;
+      uniform vec3 uShallowTint;
       uniform float uShoreFoam;
       uniform float uFoamDepth;
       uniform float uHasDepth;
@@ -939,9 +1099,23 @@ function createOpenSea(
           : 0.0;
         vec3 waterBody = mix( uDeepColor, uShallowColor, clamp( vCrest * 0.42 + sss * 0.72 + shallowMix, 0.0, 1.0 ) );
 
+        // Opt-in Beer-Lambert spectral depth absorption (red absorbs fastest, blue penetrates deepest)
+        if ( uDepthAbsorption > 0.5 && uHasDepth > 0.5 ) {
+          float safeDepth = max( vDepth, 0.0 );
+          vec3 sigma = vec3( 2.35, 1.05, 0.55 ) * uAbsorptionCoeff;
+          vec3 transmittance = exp( -safeDepth * sigma );
+          vec3 absorbedBody = mix( uDeepColor, uShallowTint, transmittance );
+          waterBody = mix( waterBody, absorbedBody, 0.85 );
+        }
+
         if ( uCaustics > 0.5 ) {
-          float cPat = scWaterCausticPattern( vWorldPos.xz * uWaveScale * 0.65, t );
-          waterBody += uShallowColor * cPat * ( 0.14 + 0.20 * shallowMix );
+          float cPat = scWaterCausticPattern( vWorldPos.xz * uWaveScale * uCausticsScale * 0.68, t * uCausticsSpeed );
+          float cDepthAtten = uHasDepth > 0.5
+            ? exp( -max( vDepth, 0.0 ) * max( uAbsorptionCoeff * 1.15, 0.35 ) ) * smoothstep( -0.02, 0.06, vDepth )
+            : ( 0.30 + 0.55 * shallowMix );
+          float sunVisCaustic = smoothstep( -0.02, 0.12, L.y );
+          vec3 causticTint = mix( uShallowTint, uSunColor, 0.35 );
+          waterBody += causticTint * cPat * cDepthAtten * uCausticsStrength * ( 0.32 + 0.38 * shallowMix ) * sunVisCaustic;
         }
 
         // Physical Schlick Fresnel (F0 = 0.02 for water)
@@ -1066,7 +1240,7 @@ export function createSplineRiver(opts: SplineRiverOptions): SplineRiverHandle {
   const foamColor = new THREE.Color(opts.foamColor ?? '#e6f2f7');
   const bankFoam = THREE.MathUtils.clamp(opts.bankFoam ?? 0.65, 0, 1);
   const slopeFoam = THREE.MathUtils.clamp(opts.slopeFoam ?? 0.85, 0, 1);
-  const caustics = opts.caustics ?? true;
+  const causticsCfg = resolveCausticsConfig(opts.caustics, true);
   const opacity = THREE.MathUtils.clamp(opts.opacity ?? 0.94, 0.05, 1.0);
   const yOffset = opts.yOffset ?? 0.05;
   const sunDir = (opts.sunDirection ?? new THREE.Vector3(0.5, 0.45, 0.7)).clone().normalize();
@@ -1195,7 +1369,10 @@ export function createSplineRiver(opts: SplineRiverOptions): SplineRiverHandle {
       uFoamColor: { value: foamColor },
       uBankFoam: { value: bankFoam },
       uSlopeFoam: { value: slopeFoam },
-      uCaustics: { value: caustics ? 1.0 : 0.0 },
+      uCaustics: { value: causticsCfg.enabled ? 1.0 : 0.0 },
+      uCausticsStrength: { value: causticsCfg.strength },
+      uCausticsScale: { value: causticsCfg.scale },
+      uCausticsSpeed: { value: causticsCfg.speed },
       uOpacity: { value: opacity },
       uSunDir: { value: sunDir },
       uSunColor: { value: sunColor },
@@ -1260,6 +1437,9 @@ export function createSplineRiver(opts: SplineRiverOptions): SplineRiverHandle {
       uniform float uBankFoam;
       uniform float uSlopeFoam;
       uniform float uCaustics;
+      uniform float uCausticsStrength;
+      uniform float uCausticsScale;
+      uniform float uCausticsSpeed;
       uniform float uOpacity;
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
@@ -1308,8 +1488,8 @@ export function createSplineRiver(opts: SplineRiverOptions): SplineRiverHandle {
         vec3 waterBody = mix( uDeepColor, uShallowColor, shallowMix * 0.72 + vSlope * 0.22 );
 
         if ( uCaustics > 0.5 ) {
-          float cPat = scWaterCausticPattern( flowCoord * uWaveScale * 0.7, t * 0.5 );
-          waterBody += uShallowColor * cPat * ( 0.16 + 0.24 * shallowMix );
+          float cPat = scWaterCausticPattern( flowCoord * uWaveScale * uCausticsScale * 0.7, t * 0.5 * uCausticsSpeed );
+          waterBody += mix( uShallowColor, uSunColor, 0.28 ) * cPat * uCausticsStrength * ( 0.20 + 0.28 * shallowMix );
         }
 
         float ndotv = clamp( dot( N, V ), 0.0001, 1.0 );
@@ -1810,18 +1990,24 @@ export function createWater(opts: WaterOptions = {}): WaterHandle {
     const w = Math.max(sizeSpec[0], 0.5);
     const d = Math.max(sizeSpec[1], 0.5);
     halfSize = [w * 0.5, d * 0.5];
+    const hasDepthSource = Boolean(opts.depthSampler || opts.terrain);
     geometry =
       mode === 'open-sea'
         ? new THREE.PlaneGeometry(w, d, 96, 96)
-        : new THREE.PlaneGeometry(w, d, 1, 1);
+        : hasDepthSource
+          ? new THREE.PlaneGeometry(w, d, 32, 32)
+          : new THREE.PlaneGeometry(w, d, 1, 1);
   } else {
     const r = Math.max(sizeSpec.radius, 0.5);
     halfSize = [r, r];
     isCircle = true;
+    const hasDepthSource = Boolean(opts.depthSampler || opts.terrain);
     geometry =
       mode === 'open-sea'
         ? createSubdividedDiscGeometry(r, 36, 64)
-        : new THREE.CircleGeometry(r, 64);
+        : hasDepthSource
+          ? createSubdividedDiscGeometry(r, 16, 48)
+          : new THREE.CircleGeometry(r, 64);
   }
 
   if (mode === 'reflective-pool') {

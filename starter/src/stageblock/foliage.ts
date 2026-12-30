@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { appendShaderHook } from './shaderHook';
 
 export type FoliageCardMode = 'crossed' | 'layered';
 
@@ -161,8 +162,7 @@ function attachWindSwayShader(
   preserveBackfaceHemisphereNormal: boolean,
 ): void {
   const invHeight = 1.0 / Math.max(0.1, height);
-  mat.customProgramCacheKey = () => `sb_foliage_wind_v3_${tag}`;
-  mat.onBeforeCompile = (shader) => {
+  appendShaderHook(mat, `sb_foliage_wind_v3_${tag}`, (shader) => {
     shader.uniforms.uSbWindTime = uniforms.uSbWindTime;
     shader.uniforms.uSbWindStrength = uniforms.uSbWindStrength;
     shader.uniforms.uSbWindSpeed = uniforms.uSbWindSpeed;
@@ -261,7 +261,7 @@ function attachWindSwayShader(
         );
       }
     }
-  };
+  });
 }
 
 /**
@@ -600,8 +600,7 @@ export function createProceduralGrassField(
     side: THREE.DoubleSide,
   });
 
-  material.customProgramCacheKey = () => 'sb_3d_grass_field_v1';
-  material.onBeforeCompile = (shader) => {
+  appendShaderHook(material, 'sb_3d_grass_field_v1', (shader) => {
     Object.assign(shader.uniforms, grassUniforms);
 
     shader.vertexShader = shader.vertexShader
@@ -705,7 +704,7 @@ export function createProceduralGrassField(
           totalEmissiveRadiance += uSbGrassSunColor * (sbSpecSheen * 0.65) * uSbGrassSpecular * sbSunUp;
         }`,
       );
-  };
+  });
 
   const count = Math.max(1, options.instances.length);
   const mesh = new THREE.InstancedMesh(geometry, material, count);
@@ -1035,8 +1034,7 @@ export function createVolumetricFoliage(
   });
 
   const invHeight = 1.0 / Math.max(0.25, height);
-  material.customProgramCacheKey = () => `sb_vol_foliage_v1_${preset}`;
-  material.onBeforeCompile = (shader) => {
+  appendShaderHook(material, `sb_vol_foliage_v1_${preset}`, (shader) => {
     Object.assign(shader.uniforms, volUniforms);
 
     shader.vertexShader = shader.vertexShader
@@ -1172,7 +1170,7 @@ export function createVolumetricFoliage(
           totalEmissiveRadiance += diffuseColor.rgb * uSbVolSunColor * (sbBack * 0.85 + sbRim * 0.25) * uSbVolTranslucency * sbSunUp;
         }`,
       );
-  };
+  });
 
   let mesh: THREE.Mesh | THREE.InstancedMesh;
   if (options.instances && options.instances.length > 0) {
@@ -1580,8 +1578,7 @@ export function createSunlitCanopyTree(options: SunlitCanopyTreeOptions): Sunlit
 
   const invH = 1.0 / Math.max(0.5, height);
   const attachTreeLeafShader = (mat: THREE.Material, isColor: boolean): void => {
-    mat.customProgramCacheKey = () => `sb_branching_tree_leaves_v1_${isColor ? 'std' : 'depth'}`;
-    mat.onBeforeCompile = (shader) => {
+    appendShaderHook(mat, `sb_branching_tree_leaves_v1_${isColor ? 'std' : 'depth'}`, (shader) => {
       Object.assign(shader.uniforms, leafUniforms);
       shader.vertexShader = shader.vertexShader
         .replace(
@@ -1696,7 +1693,7 @@ export function createSunlitCanopyTree(options: SunlitCanopyTreeOptions): Sunlit
             }`,
           );
       }
-    };
+    });
   };
 
   attachTreeLeafShader(leafMaterial, true);
@@ -1879,13 +1876,7 @@ function attachBotanicalLeafShader(
   invHeight: number,
   isColor: boolean,
 ): void {
-  const prevCompile = mat.onBeforeCompile;
-  const prevKey = mat.customProgramCacheKey?.bind(mat);
-  mat.customProgramCacheKey = () =>
-    `${prevKey ? `${prevKey()}|` : ''}stageblock_eztree_leaf_v1_${isColor ? 'c' : 'd'}`;
-
-  mat.onBeforeCompile = (shader, renderer) => {
-    prevCompile?.(shader, renderer);
+  appendShaderHook(mat, `sb_eztree_leaf_v1_${isColor ? 'c' : 'd'}`, (shader) => {
     Object.assign(shader.uniforms, uniforms);
 
     shader.vertexShader = shader.vertexShader
@@ -2004,8 +1995,7 @@ function attachBotanicalLeafShader(
           }`,
         );
     }
-  };
-  mat.needsUpdate = true;
+  });
 }
 
 /**

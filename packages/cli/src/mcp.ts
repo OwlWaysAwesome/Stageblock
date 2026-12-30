@@ -1,29 +1,57 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
-import sharp from 'sharp';
+import { delay, type CdpSessionAdapter } from './cdp.js';
+import {
+  acquireWarmSession,
+  closeAllWarmSessions,
+  type WarmSessionLease,
+} from './cdpPool.js';
 import { runDoctor } from './doctor.js';
 import {
   fetchExternalAsset,
   parseFetchSource,
   searchAssets,
 } from './fetchers/index.js';
+import { fetchGeo } from './fetchGeo.js';
 import { generateModel } from './generateModel.js';
 import { generatePbr } from './generatePbr.js';
-import { composeSideBySideCompare, inspectScene } from './inspect.js';
+import { ingestAsset } from './ingest.js';
+import { ingestSplat } from './ingestSplat.js';
+import {
+  ALL_INSPECT_VIEWS,
+  inspectScene,
+  type CameraPose,
+} from './inspect.js';
+import { compressKtx2 } from './ktx2.js';
+import { packCard } from './packCard.js';
 import { packPbr } from './packPbr.js';
+import { composePerceptualCompare } from './perceptualDiff.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
-import { createProject } from './scaffold.js';
+import {
+  addBlocks,
+  BLOCK_DEPENDENCIES,
+  createProject,
+  discoverBlocks,
+  resolveRegistryDir,
+  resolveSkillPath,
+} from './scaffold.js';
 import {
   ASSET_TYPES,
   FETCH_SOURCES,
+  IMAGE_PROVIDERS,
   MODEL_PROVIDERS,
   MOOD_PRESETS,
   QUALITY_PROFILES,
+  type AssetManifest,
   type AssetTextureFormat,
   type AssetType,
+  type BlueprintValidationReport,
   type CreateTemplate,
+  type DemProviderKind,
   type DoctorResult,
+  type GeoProviderKind,
+  type ImageProviderName,
   type InspectResult,
   type InspectViewName,
   type Ktx2Codec,
@@ -32,6 +60,7 @@ import {
   type PackPbrSeamMode,
   type PbrInferenceMode,
   type QualityProfile,
+  type SplatOutputFormat,
 } from './types.js';
 import { CLI_VERSION } from './version.js';
 
@@ -43,13 +72,17 @@ export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
 
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 const MAX_INLINE_DIFFUSE_BYTES = 2 * 1024 * 1024;
-const VALID_INSPECT_VIEWS: readonly InspectViewName[] = [
-  'hero',
-  'orbit-left',
-  'orbit-right',
-  'eye-level',
-  'closeup',
-  'sheet',
+const VALID_INSPECT_VIEWS: readonly InspectViewName[] = ALL_INSPECT_VIEWS;
+const GEO_PROVIDERS: readonly GeoProviderKind[] = [
+  'auto',
+  'osm',
+  'google-3dtiles',
+  'cesium-ion',
+];
+const DEM_PROVIDERS: readonly DemProviderKind[] = [
+  'terrarium',
+  'open-elevation',
+  'flat',
 ];
 
 export interface McpJsonSchema {
@@ -63,6 +96,19 @@ export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: McpJsonSchema;
+}
+
+export interface McpResourceDefinition {
+  uri: string;
+  name: string;
+  description: string;
+  mimeType: string;
+}
+
+export interface McpResourceContent {
+  uri: string;
+  mimeType: string;
+  text: string;
 }
 
 export type McpContentBlock =
@@ -104,7 +150,39 @@ export interface McpServerOptions {
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
   env?: NodeJS.ProcessEnv;
+  cwd?: string;
 }
+
+export const MCP_RESOURCES: readonly McpResourceDefinition[] = [
+  {
+    uri: 'stageblock://skill',
+    name: 'Stageblock Operating Manual (SKILL.md)',
+    description:
+      'Complete Stageblock v3.0 operating guide covering Stage Kit blocks, MCP workflow, visual craft, and budgets.',
+    mimeType: 'text/markdown',
+  },
+  {
+    uri: 'stageblock://blocks',
+    name: 'Stageblock Stage Kit Block Catalog',
+    description:
+      'JSON catalog of all available Stage Kit blocks in the bundled registry along with dependency graph metadata.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'stageblock://blueprint',
+    name: 'Project Blueprint (.stageblock/blueprint.json)',
+    description:
+      'Executable scene blueprint specification in the current working directory if present.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'stageblock://manifests',
+    name: 'Project Asset Manifests (public/assets)',
+    description:
+      'Indexed list of compiled Stageblock *.manifest.json asset files under public/assets in the current working directory.',
+    mimeType: 'application/json',
+  },
+] as const;
 
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
@@ -212,14 +290,23 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'generate_pbr',
     description:
-      'Generate a seamless weathered PBR material using Nano Banana latest (Gemini image generation) and compile it via pack-pbr (--auto-height --delight --seam-mode toroidal). Returns status="UNAVAILABLE" with fallback="shader" when no image model is available.',
+      'Generate a seamless weathered PBR material using Gemini (Nano Banana 3), OpenAI (gpt-image-1), or custom HTTP image endpoint with calibrated material priors and disk caching, compiled via pack-pbr.',
     inputSchema: {
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'Detailed real-world surface description to synthesize.' },
         outDir: { type: 'string', description: 'Output directory (default: ./assets).' },
         name: { type: 'string', description: 'Output material identifier.' },
-        model: { type: 'string', description: 'Optional Gemini/Nano Banana model ID override (default: gemini-nano-banana-3, with automatic fallback to 2.1 / 3.1-flash-image).' },
+        provider: {
+          type: 'string',
+          enum: [...IMAGE_PROVIDERS],
+          description: 'Image generation provider (auto | gemini | openai | http).',
+        },
+        httpUrl: {
+          type: 'string',
+          description: 'Optional custom HTTP image generation POST endpoint URL (used when provider="http").',
+        },
+        model: { type: 'string', description: 'Optional image model ID override.' },
         size: { type: 'number', description: 'Output square texture resolution in pixels.' },
         profile: { type: 'string', enum: [...QUALITY_PROFILES], description: 'Quality profile.' },
         format: { type: 'string', enum: ['webp', 'ktx2'], description: 'Output texture format.' },
@@ -234,6 +321,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         maxKb: { type: 'number', description: 'Target total output byte budget in KB.' },
         decal: { type: 'boolean', description: 'Compile as non-tiling decal.' },
         chromaKey: { type: 'string', description: 'Optional chroma key hex color for decals.' },
+        noCache: { type: 'boolean', description: 'Bypass the content-addressed global disk cache.' },
+        cacheDir: { type: 'string', description: 'Optional global cache directory override.' },
       },
       required: ['prompt'],
       additionalProperties: false,
@@ -285,19 +374,31 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'inspect_views',
     description:
-      'Capture headless multi-angle PNG screenshots and Director Lens audit telemetry from a running Stageblock scene URL.',
+      'Capture headless multi-angle + diagnostic G-buffer (depth/normals/albedo/roughness) PNG screenshots, auto-zoom defect close-ups, optional blueprint checks, and perceptual diff compare from a running Stageblock scene URL.',
     inputSchema: {
       type: 'object',
       properties: {
         url: { type: 'string', description: 'HTTP(S) URL of the running Stageblock scene.' },
         outDir: { type: 'string', description: 'Directory for captured PNGs and inspection.json (default: .stageblock/inspect).' },
         size: { type: 'string', description: 'Capture dimensions WxH (default: 1280x720).' },
+        perfDpr: { type: 'number', description: 'Device pixel ratio for live Retina rAF performance audit (default: 2).' },
         views: {
           type: 'array',
           items: { type: 'string', enum: [...VALID_INSPECT_VIEWS] },
-          description: 'Views to capture (default: all 6 views).',
+          description: 'Views to capture (hero, orbit-left, orbit-right, eye-level, closeup, sheet, depth, normals, albedo, roughness).',
         },
-        refImagePath: { type: 'string', description: 'Optional reference image path to generate compare.png.' },
+        refImagePath: { type: 'string', description: 'Optional reference image path to generate 3-panel perceptual diff compare.png.' },
+        blueprintPath: { type: 'string', description: 'Optional path to .stageblock/blueprint.json for executable mechanical validation.' },
+        autoZoomDefects: {
+          type: 'boolean',
+          default: true,
+          description: 'Capture close-up PNGs of up to 3 floating/overlap/untextured audit offenders (default: true).',
+        },
+        reuseSession: {
+          type: 'boolean',
+          default: true,
+          description: 'Reuse a persistent warm CDP browser session for sub-second iteration (default: true).',
+        },
         waitMs: { type: 'number', description: 'Settle wait time in ms.' },
         chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
         includeImages: {
@@ -321,6 +422,12 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         projectDir: { type: 'string', description: 'Optional project directory to also validate via stageblock doctor.' },
         outDir: { type: 'string', description: 'Output directory for hero.png and audit artifacts (default: .stageblock/audit).' },
         size: { type: 'string', description: 'Viewport dimensions WxH (default: 1280x720).' },
+        perfDpr: { type: 'number', description: 'Device pixel ratio for live Retina rAF performance audit (default: 2).' },
+        reuseSession: {
+          type: 'boolean',
+          default: true,
+          description: 'Reuse warm CDP browser session (default: true).',
+        },
         waitMs: { type: 'number', description: 'Settle wait time in ms.' },
         chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
         includeImage: {
@@ -336,7 +443,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'compare_reference',
     description:
-      'Compose a side-by-side HERO RENDER vs REFERENCE comparison PNG and compute deterministic pixel/luminance diff metrics.',
+      'Compose a 3-panel HERO RENDER | REFERENCE | PERCEPTUAL DIFF HEATMAP PNG and compute perceptual SSIM, Sobel edge IoU, CIELAB palette ΔE, contrast delta, and overall similarity score.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -347,8 +454,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         size: { type: 'string', description: 'Browser viewport WxH when capturing from url (default: 1280x720).' },
         waitMs: { type: 'number', description: 'Settle wait time in ms when capturing from url.' },
         chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
-        panelWidth: { type: 'number', description: 'Width of each comparison panel in px (default: 800).' },
-        panelHeight: { type: 'number', description: 'Height of comparison sheet in px (default: 600).' },
+        panelWidth: { type: 'number', description: 'Width of each of the 3 comparison panels in px (default: 640).' },
+        panelHeight: { type: 'number', description: 'Height of comparison sheet in px (default: 480).' },
+        reuseSession: { type: 'boolean', default: true, description: 'Reuse warm CDP session when capturing from url (default: true).' },
       },
       required: ['refImagePath'],
       additionalProperties: false,
@@ -373,6 +481,283 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         ffmpegPath: { type: 'string', description: 'Optional explicit FFmpeg binary path.' },
       },
       required: ['url', 'durationSec'],
+      additionalProperties: false,
+    },
+  },
+  // --- 7 CLI-Parity Tools ---
+  {
+    name: 'fetch_geo',
+    description:
+      'Fetch real-world geospatial context (OSM buildings/roads/water + DEM elevation grid or Google 3D Tiles / Cesium Ion descriptor) and write a compiled .geo.json asset + manifest.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lat: { type: 'number', description: 'Center latitude in decimal degrees [-90, 90].' },
+        lon: { type: 'number', description: 'Center longitude in decimal degrees [-180, 180].' },
+        radiusMeters: { type: 'number', description: 'Context radius around (lat, lon) in meters (default: 250).' },
+        outDir: { type: 'string', description: 'Output assets directory (default: ./assets).' },
+        name: { type: 'string', description: 'Output asset identifier.' },
+        provider: {
+          type: 'string',
+          enum: [...GEO_PROVIDERS],
+          description: 'Geospatial data provider (auto | osm | google-3dtiles | cesium-ion).',
+        },
+        demProvider: {
+          type: 'string',
+          enum: [...DEM_PROVIDERS],
+          description: 'DEM elevation source (terrarium | open-elevation | flat).',
+        },
+        zoom: { type: 'number', description: 'Tile zoom level for Terrarium DEM tiles.' },
+        gridSize: { type: 'number', description: 'DEM heightfield vertex grid resolution N x N.' },
+        overpassUrl: { type: 'string', description: 'Optional Overpass API endpoint override.' },
+        demUrl: { type: 'string', description: 'Optional DEM tile/API URL template override.' },
+        googleApiKey: { type: 'string', description: 'Optional Google Maps 3D Tiles API key.' },
+        cesiumToken: { type: 'string', description: 'Optional Cesium Ion access token.' },
+        cesiumAssetId: { type: 'number', description: 'Optional Cesium Ion asset ID.' },
+        timeoutMs: { type: 'number', description: 'Network timeout in ms.' },
+      },
+      required: ['lat', 'lon'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ingest_model',
+    description:
+      'Optimize and normalize a local .glb or .gltf 3D model (grounding min.y=0, decimation, WebP/KTX2 textures, Meshopt compression) and emit a Stageblock .manifest.json.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        inputPath: { type: 'string', description: 'Path to source .glb or .gltf model file.' },
+        outDir: { type: 'string', description: 'Output asset directory (default: ./assets).' },
+        name: { type: 'string', description: 'Output asset identifier.' },
+        height: { type: 'number', description: 'Target normalized height in meters.' },
+        maxTris: { type: 'number', description: 'Target triangle budget.' },
+        maxTex: { type: 'number', description: 'Maximum embedded texture dimension in pixels.' },
+        mood: { type: 'string', enum: [...MOOD_PRESETS], description: 'Target mood preset for luminance/roughness clamping.' },
+        nodeName: { type: 'string', description: 'Optional scene node name to extract.' },
+        largestMesh: { type: 'boolean', description: 'Extract only the largest mesh node.' },
+        unlockBorder: { type: 'boolean', description: 'Relax Meshopt lockBorder simplification constraint.' },
+        profile: { type: 'string', enum: [...QUALITY_PROFILES], description: 'Quality profile budget.' },
+        format: { type: 'string', enum: ['webp', 'ktx2'], description: 'Embedded texture format.' },
+        ktx2: { type: 'boolean', description: 'Compress embedded textures to KTX2.' },
+        codec: { type: 'string', enum: ['etc1s', 'uastc'], description: 'KTX2 Basis codec.' },
+      },
+      required: ['inputPath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ingest_splat',
+    description:
+      'Convert and optimize a 3D Gaussian Splat (.ply, .splat, .spz) into a compact normalized .spz or .splat asset + manifest.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        inputPath: { type: 'string', description: 'Path to input .ply, .splat, or .spz file.' },
+        outDir: { type: 'string', description: 'Output asset directory (default: ./assets).' },
+        name: { type: 'string', description: 'Output asset identifier.' },
+        format: { type: 'string', enum: ['spz', 'splat'], description: 'Output splat container format (default: spz).' },
+        maxSplats: { type: 'number', description: 'Maximum splat count after importance pruning.' },
+        minAlpha: { type: 'number', description: 'Minimum opacity threshold in [0, 1] to prune floater dust.' },
+        height: { type: 'number', description: 'Target real-world height in meters.' },
+        scale: { type: 'number', description: 'Uniform scale multiplier.' },
+        maxKb: { type: 'number', description: 'Maximum compressed payload size in KB.' },
+        preserveOrigin: { type: 'boolean', description: 'Keep original world coordinates instead of centering and grounding.' },
+        flipY: { type: 'boolean', description: 'Rotate 180 degrees around X for OpenCV/COLMAP Y-down scans.' },
+      },
+      required: ['inputPath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'pack_card',
+    description:
+      'Compile an RGBA cutout image (or opaque image with chromaKey) into a halo-free edge-dilated foliage/prop card (.webp or .ktx2) + manifest.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        inputPath: { type: 'string', description: 'Path to source PNG/JPG/WebP cutout image.' },
+        outDir: { type: 'string', description: 'Output directory (default: ./assets).' },
+        name: { type: 'string', description: 'Output card identifier.' },
+        size: { type: 'number', description: 'Maximum output dimension in px.' },
+        bleedPx: { type: 'number', description: 'Edge RGB dilation bleed radius in px.' },
+        alphaTest: { type: 'number', description: 'Alpha cutout threshold in [0, 1].' },
+        chromaKey: { type: 'string', description: 'Optional solid background chroma key hex or name (e.g. #ff00ff).' },
+        chromaTolerance: { type: 'number', description: 'Chroma key inner distance tolerance.' },
+        chromaFeather: { type: 'number', description: 'Chroma key feather transition band.' },
+        profile: { type: 'string', enum: [...QUALITY_PROFILES], description: 'Quality profile.' },
+        format: { type: 'string', enum: ['webp', 'ktx2'], description: 'Output texture format.' },
+        ktx2: { type: 'boolean', description: 'Encode card as KTX2.' },
+        codec: { type: 'string', enum: ['etc1s', 'uastc'], description: 'KTX2 Basis codec.' },
+        maxKb: { type: 'number', description: 'Maximum output payload size in KB.' },
+      },
+      required: ['inputPath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'compress_ktx2',
+    description:
+      'Compress a standalone image or embedded GLB/glTF textures into Basis Universal KTX2 (ETC1S or UASTC) with mipmaps and profile budgets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        inputPath: { type: 'string', description: 'Path to input image or .glb/.gltf file.' },
+        outDir: { type: 'string', description: 'Output directory (defaults to input directory).' },
+        name: { type: 'string', description: 'Output asset stem name.' },
+        profile: { type: 'string', enum: [...QUALITY_PROFILES], description: 'Quality profile.' },
+        codec: { type: 'string', enum: ['etc1s', 'uastc'], description: 'Basis Universal codec.' },
+        size: { type: 'number', description: 'Maximum texture dimension in px.' },
+        normal: { type: 'boolean', description: 'Treat input image as linear tangent-space normal map.' },
+        linear: { type: 'boolean', description: 'Treat input image as linear (non-sRGB) data.' },
+        flipY: { type: 'boolean', description: 'Flip image vertically during encoding.' },
+        mipmaps: { type: 'boolean', description: 'Generate mipmap chain (default: true).' },
+        maxKb: { type: 'number', description: 'Target maximum KTX2 file size in KB.' },
+      },
+      required: ['inputPath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'doctor_project',
+    description:
+      'Validate Stageblock project health (stageblock.json, package deps, Vite three dedupe, block registry drift, KTX2/manifest integrity, asset budget), with optional --fix auto-repair.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dir: { type: 'string', description: 'Project directory path (default: cwd).' },
+        assetsDir: { type: 'string', description: 'Optional relative/absolute assets directory override.' },
+        maxAssetsMb: { type: 'number', description: 'Optional asset budget override in MB.' },
+        profile: { type: 'string', enum: [...QUALITY_PROFILES], description: 'Quality profile budget.' },
+        registryDir: { type: 'string', description: 'Optional Stage Kit registry directory override.' },
+        fix: {
+          type: 'boolean',
+          default: false,
+          description: 'Auto-repair drifted/missing Stage Kit blocks, stageblock.json, Basis transcoder, and Vite resolve.dedupe.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'add_blocks',
+    description:
+      'Install one or more Stage Kit TypeScript blocks (or all blocks) with automatic transitive dependency resolution into a Stageblock project.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        blocks: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'List of Stage Kit block names to install (e.g. ["stage", "sky", "lens"]).',
+        },
+        all: {
+          type: 'boolean',
+          default: false,
+          description: 'Install all available Stage Kit blocks from the registry.',
+        },
+        dir: { type: 'string', description: 'Project directory path (default: cwd).' },
+        registryDir: { type: 'string', description: 'Optional Stage Kit registry directory override.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  // --- 4 Live Warm-Session Bridge Tools ---
+  {
+    name: 'query_scene',
+    description:
+      'Query the live Stageblock scene hierarchy, entity bounds, transforms, materials, lights, camera, and performance stats over a persistent warm CDP session (<50 ms after warmup).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'HTTP(S) URL of the running Stageblock scene.' },
+        size: { type: 'string', description: 'Viewport dimensions WxH (default: 1280x720).' },
+        perfDpr: { type: 'number', description: 'Device pixel ratio for the warm session (default: 2).' },
+        waitMs: { type: 'number', description: 'Initial settle wait in ms when opening a cold session (default: 500).' },
+        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
+        reuseSession: { type: 'boolean', default: true, description: 'Reuse persistent warm CDP session (default: true).' },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'patch_scene',
+    description:
+      'Apply a live JSON hot-patch (stage exposure/bloom/LUT/optical, sky time/clouds, camera pose, entity transforms/visibility, material PBR properties) to a running Stageblock scene over a warm CDP session without rebuilding, optionally returning an updated PNG screenshot.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'HTTP(S) URL of the running Stageblock scene.' },
+        patch: {
+          type: 'object',
+          description: 'StageblockLivePatch JSON delta ({ stage?, sky?, camera?, entities?, materials? }).',
+        },
+        size: { type: 'string', description: 'Viewport dimensions WxH (default: 1280x720).' },
+        perfDpr: { type: 'number', description: 'Device pixel ratio for the warm session (default: 2).' },
+        outDir: { type: 'string', description: 'Optional directory to save the post-patch PNG screenshot.' },
+        includeImage: {
+          type: 'boolean',
+          default: true,
+          description: 'Capture and return an inline updated hero PNG screenshot (default: true).',
+        },
+        waitMs: { type: 'number', description: 'Initial settle wait in ms when opening a cold session (default: 500).' },
+        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
+        reuseSession: { type: 'boolean', default: true, description: 'Reuse persistent warm CDP session (default: true).' },
+      },
+      required: ['url', 'patch'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'inspect_entity',
+    description:
+      'Focus the camera tightly on any named entity in a running Stageblock scene via window.__stageblock.focusEntity(), capturing a close-up PNG and returning its camera pose and scene-graph metadata.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'HTTP(S) URL of the running Stageblock scene.' },
+        entityName: { type: 'string', description: 'Exact or partial entity name to focus on.' },
+        margin: { type: 'number', description: 'Optional bounding-sphere framing margin multiplier (default: 1.35).' },
+        size: { type: 'string', description: 'Viewport dimensions WxH (default: 1280x720).' },
+        perfDpr: { type: 'number', description: 'Device pixel ratio for the warm session (default: 2).' },
+        outDir: { type: 'string', description: 'Optional directory to save the entity close-up PNG.' },
+        includeImage: {
+          type: 'boolean',
+          default: true,
+          description: 'Attach the entity close-up PNG inline as an MCP image block (default: true).',
+        },
+        waitMs: { type: 'number', description: 'Initial settle wait in ms when opening a cold session (default: 500).' },
+        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
+        reuseSession: { type: 'boolean', default: true, description: 'Reuse persistent warm CDP session (default: true).' },
+      },
+      required: ['url', 'entityName'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'validate_blueprint',
+    description:
+      'Execute mechanical blueprint assertions (dimensions, component counts, symmetry, materials) against a live Stageblock scene via window.__stageblock.validateBlueprint().',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'HTTP(S) URL of the running Stageblock scene.' },
+        blueprintPath: {
+          type: 'string',
+          description: 'Path to blueprint JSON file (defaults to .stageblock/blueprint.json when blueprint object is omitted).',
+        },
+        blueprint: {
+          type: 'object',
+          description: 'Inline BlueprintSpec JSON object (alternative to blueprintPath).',
+        },
+        size: { type: 'string', description: 'Viewport dimensions WxH (default: 1280x720).' },
+        perfDpr: { type: 'number', description: 'Device pixel ratio for the warm session (default: 2).' },
+        waitMs: { type: 'number', description: 'Initial settle wait in ms when opening a cold session (default: 500).' },
+        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
+        reuseSession: { type: 'boolean', default: true, description: 'Reuse persistent warm CDP session (default: true).' },
+      },
+      required: ['url'],
       additionalProperties: false,
     },
   },
@@ -482,6 +867,42 @@ function getReqNumber(args: Record<string, unknown>, key: string): number {
   return val;
 }
 
+function getOptStringArray(args: Record<string, unknown>, key: string): string[] | undefined {
+  const raw = args[key];
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error(`Argument "${key}" must be an array of strings.`);
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new Error(`Argument "${key}" must contain non-empty strings.`);
+    }
+    out.push(item.trim());
+  }
+  return out;
+}
+
+function getOptObject(
+  args: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | undefined {
+  const val = args[key];
+  if (val === undefined) return undefined;
+  if (!isPlainObject(val)) {
+    throw new Error(`Argument "${key}" must be a JSON object.`);
+  }
+  return val;
+}
+
+function getReqObject(args: Record<string, unknown>, key: string): Record<string, unknown> {
+  const val = args[key];
+  if (!isPlainObject(val)) {
+    throw new Error(`Missing or invalid required object argument "${key}".`);
+  }
+  return val;
+}
+
 function getOptEnum<T extends string>(
   args: Record<string, unknown>,
   key: string,
@@ -525,57 +946,303 @@ async function readImageBlock(
   };
 }
 
-async function computeImageDiffMetrics(
-  heroPath: string,
-  refPath: string,
-  compareW: number,
-  compareH: number,
-): Promise<{ lumaDiffMean: number; rgbDiffMean: number }> {
-  const w = Math.max(16, Math.min(512, Math.round(compareW)));
-  const h = Math.max(16, Math.min(512, Math.round(compareH)));
-
-  const [heroRaw, refRaw] = await Promise.all([
-    sharp(heroPath).resize(w, h, { fit: 'fill' }).removeAlpha().toColorspace('srgb').raw().toBuffer(),
-    sharp(refPath).resize(w, h, { fit: 'fill' }).removeAlpha().toColorspace('srgb').raw().toBuffer(),
-  ]);
-
-  const pixelCount = w * h;
-  const expectedBytes = pixelCount * 3;
-  if (heroRaw.length !== expectedBytes || refRaw.length !== expectedBytes) {
-    throw new Error(
-      `Unexpected RGB buffer size during image diff (expected ${expectedBytes}, got hero=${heroRaw.length}, ref=${refRaw.length}).`,
-    );
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await fs.access(p);
+    return true;
+  } catch {
+    return false;
   }
-  let rgbDiffSum = 0;
-  let lumaDiffSum = 0;
+}
 
-  for (let i = 0; i < pixelCount; i++) {
-    const idx = i * 3;
-    const hr = heroRaw[idx];
-    const hg = heroRaw[idx + 1];
-    const hb = heroRaw[idx + 2];
+const browserUrlQueues = new Map<string, Promise<void>>();
 
-    const rr = refRaw[idx];
-    const rg = refRaw[idx + 1];
-    const rb = refRaw[idx + 2];
+/**
+ * Serializes MCP browser tool calls targeting the same scene URL so pipelined
+ * sequences (e.g. `patch_scene` followed by `inspect_views`) execute in arrival
+ * order and deterministically reuse the same warm CDP session without spawning
+ * duplicate Chrome instances.
+ */
+async function withSerializedBrowserUrl<T>(url: string, fn: () => Promise<T>): Promise<T> {
+  const prev = browserUrlQueues.get(url) ?? Promise.resolve();
+  let release!: () => void;
+  const tail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => tail);
+  browserUrlQueues.set(url, chained);
 
-    rgbDiffSum += (Math.abs(hr - rr) + Math.abs(hg - rg) + Math.abs(hb - rb)) / (3 * 255);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (browserUrlQueues.get(url) === chained) {
+      browserUrlQueues.delete(url);
+    }
+  }
+}
 
-    const hLum = (0.2126 * hr + 0.7152 * hg + 0.0722 * hb) / 255;
-    const rLum = (0.2126 * rr + 0.7152 * rg + 0.0722 * rb) / 255;
-    lumaDiffSum += Math.abs(hLum - rLum);
+async function withWarmBridgeSession<T>(
+  opts: {
+    url: string;
+    sizeStr?: string;
+    perfDpr?: number;
+    waitMs?: number;
+    chromePath?: string;
+    reuseSession?: boolean;
+  },
+  fn: (ctx: {
+    session: CdpSessionAdapter;
+    lease: WarmSessionLease;
+    width: number;
+    height: number;
+    perfDpr: number;
+    captureScreenshotPng: (outFile?: string) => Promise<{ base64: string; bytes: number; path?: string }>;
+  }) => Promise<T>,
+): Promise<T> {
+  return await withSerializedBrowserUrl(opts.url, async () => {
+    const { width, height } = parseVideoSize(opts.sizeStr ?? '1280x720');
+    const perfDpr = Math.max(1, Math.min(3, opts.perfDpr ?? 2));
+    const waitMs = Math.max(0, opts.waitMs ?? 500);
+    const reuse = opts.reuseSession !== false;
+
+    const lease = await acquireWarmSession({
+      url: opts.url,
+      width,
+      height,
+      perfDpr,
+      chromePath: opts.chromePath,
+      reuse,
+    });
+    const session = lease.session;
+    let dprLowered = false;
+
+    try {
+      const deadline = Date.now() + Math.max(waitMs, 4000);
+      let hasBridge = false;
+      while (Date.now() < deadline) {
+        hasBridge = await session.evaluate<boolean>('Boolean(window.__stageblock)');
+        if (hasBridge) break;
+        await delay(80);
+      }
+      if (!hasBridge) {
+        throw new Error(
+          `window.__stageblock API did not appear on "${opts.url}". Ensure attachDirectorLens() is active on the page.`,
+        );
+      }
+      if (!lease.reused && waitMs > 0) {
+        await delay(waitMs);
+      }
+
+      const captureScreenshotPng = async (
+        outFile?: string,
+      ): Promise<{ base64: string; bytes: number; path?: string }> => {
+        if (perfDpr !== 1 && !dprLowered) {
+          await session.send('Emulation.setDeviceMetricsOverride', {
+            width,
+            height,
+            deviceScaleFactor: 1,
+            mobile: false,
+          });
+          dprLowered = true;
+          await delay(60);
+        }
+        await session.evaluate<void>(
+          '(() => { if (window.__stageblock && typeof window.__stageblock.renderFrame === "function") { window.__stageblock.renderFrame(1.25); } return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))); })()',
+        );
+        const shot = await session.send('Page.captureScreenshot', {
+          format: 'png',
+          fromSurface: true,
+        });
+        const b64 = shot.data as string | undefined;
+        if (!b64) {
+          throw new Error('CDP Page.captureScreenshot returned empty data.');
+        }
+        const pngBuf = Buffer.from(b64, 'base64');
+        let savedPath: string | undefined;
+        if (outFile) {
+          const resolved = path.resolve(outFile);
+          await fs.mkdir(path.dirname(resolved), { recursive: true });
+          await fs.writeFile(resolved, pngBuf);
+          savedPath = resolved;
+        }
+        return {
+          base64: b64,
+          bytes: pngBuf.length,
+          ...(savedPath ? { path: savedPath } : {}),
+        };
+      };
+
+      return await fn({
+        session,
+        lease,
+        width,
+        height,
+        perfDpr,
+        captureScreenshotPng,
+      });
+    } finally {
+      if (dprLowered && perfDpr !== 1 && reuse) {
+        await session
+          .send('Emulation.setDeviceMetricsOverride', {
+            width,
+            height,
+            deviceScaleFactor: perfDpr,
+            mobile: false,
+          })
+          .catch(() => {});
+      }
+      await lease.release();
+    }
+  });
+}
+
+async function readMcpResource(uri: string, cwd: string): Promise<McpResourceContent> {
+  if (uri === 'stageblock://skill') {
+    const registryDir = await resolveRegistryDir();
+    const skillPath = await resolveSkillPath(registryDir);
+    if (!skillPath) {
+      return {
+        uri,
+        mimeType: 'text/markdown',
+        text: '# Stageblock SKILL.md\n\nSKILL.md could not be located in the current installation.\n',
+      };
+    }
+    const text = await fs.readFile(skillPath, 'utf8');
+    return {
+      uri,
+      mimeType: 'text/markdown',
+      text,
+    };
   }
 
-  return {
-    lumaDiffMean: Number((lumaDiffSum / pixelCount).toFixed(6)),
-    rgbDiffMean: Number((rgbDiffSum / pixelCount).toFixed(6)),
-  };
+  if (uri === 'stageblock://blocks') {
+    const registryDir = await resolveRegistryDir();
+    const blocks = await discoverBlocks(registryDir);
+    const catalog = {
+      cliVersion: CLI_VERSION,
+      registryDir,
+      count: blocks.length,
+      blocks: blocks.map((b) => ({
+        name: b.name,
+        file: b.filename,
+        dependencies: [...(BLOCK_DEPENDENCIES[b.name] ?? [])],
+      })),
+    };
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify(catalog, null, 2) + '\n',
+    };
+  }
+
+  if (uri === 'stageblock://blueprint') {
+    const bpPath = path.resolve(cwd, '.stageblock', 'blueprint.json');
+    if (await pathExists(bpPath)) {
+      const raw = await fs.readFile(bpPath, 'utf8');
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: raw,
+      };
+    }
+    return {
+      uri,
+      mimeType: 'application/json',
+      text:
+        JSON.stringify(
+          {
+            exists: false,
+            path: bpPath,
+            note: 'No .stageblock/blueprint.json found in the current working directory.',
+          },
+          null,
+          2,
+        ) + '\n',
+    };
+  }
+
+  if (uri === 'stageblock://manifests') {
+    const assetsDir = path.resolve(cwd, 'public', 'assets');
+    if (!(await pathExists(assetsDir))) {
+      return {
+        uri,
+        mimeType: 'application/json',
+        text:
+          JSON.stringify(
+            {
+              exists: false,
+              assetsDir,
+              count: 0,
+              manifests: [],
+            },
+            null,
+            2,
+          ) + '\n',
+      };
+    }
+
+    const found: Array<{
+      id: string;
+      type: string;
+      manifestPath: string;
+      totalBytes: number;
+      files: AssetManifest['files'];
+    }> = [];
+
+    const walk = async (dir: string): Promise<void> => {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full);
+        } else if (entry.isFile() && entry.name.endsWith('.manifest.json')) {
+          try {
+            const parsed = JSON.parse(await fs.readFile(full, 'utf8')) as Partial<AssetManifest>;
+            found.push({
+              id: parsed.id ?? path.basename(full, '.manifest.json'),
+              type: parsed.type ?? 'model',
+              manifestPath: path.relative(cwd, full).split(path.sep).join('/'),
+              totalBytes: typeof parsed.metrics?.totalBytes === 'number' ? parsed.metrics.totalBytes : 0,
+              files: parsed.files ?? {},
+            });
+          } catch {
+            // skip unreadable manifest
+          }
+        }
+      }
+    };
+
+    await walk(assetsDir);
+    return {
+      uri,
+      mimeType: 'application/json',
+      text:
+        JSON.stringify(
+          {
+            exists: true,
+            assetsDir,
+            count: found.length,
+            manifests: found,
+          },
+          null,
+          2,
+        ) + '\n',
+    };
+  }
+
+  throw new Error(
+    `Unknown resource URI "${uri}". Available resources: ${MCP_RESOURCES.map((r) => r.uri).join(', ')}.`,
+  );
 }
 
 async function executeToolCall(
   name: string,
   args: Record<string, unknown>,
   env: NodeJS.ProcessEnv,
+  cwd: string,
 ): Promise<McpToolCallResult> {
   const def = TOOL_MAP.get(name);
   if (!def) {
@@ -686,6 +1353,8 @@ async function executeToolCall(
     const prompt = getReqString(args, 'prompt');
     const outDir = getOptString(args, 'outDir') ?? './assets';
     const assetName = getOptString(args, 'name');
+    const provider = getOptEnum<ImageProviderName>(args, 'provider', IMAGE_PROVIDERS);
+    const httpUrl = getOptString(args, 'httpUrl');
     const model = getOptString(args, 'model');
     const size = getOptNumber(args, 'size');
     const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
@@ -701,11 +1370,15 @@ async function executeToolCall(
     const maxKb = getOptNumber(args, 'maxKb');
     const decal = getOptBool(args, 'decal');
     const chromaKey = getOptString(args, 'chromaKey');
+    const noCache = getOptBool(args, 'noCache');
+    const cacheDir = getOptString(args, 'cacheDir');
 
     const result = await generatePbr({
       prompt,
       outDir,
       name: assetName,
+      provider,
+      httpUrl,
       model,
       size,
       profile,
@@ -721,6 +1394,8 @@ async function executeToolCall(
       maxKb,
       decal,
       chromaKey,
+      noCache,
+      cacheDir,
       env,
     });
     return makeToolSuccess(result as unknown as Record<string, unknown>);
@@ -825,27 +1500,40 @@ async function executeToolCall(
     const outDir = getOptString(args, 'outDir') ?? '.stageblock/inspect';
     const sizeStr = getOptString(args, 'size') ?? '1280x720';
     const { width, height } = parseVideoSize(sizeStr);
+    const perfDpr = getOptNumber(args, 'perfDpr');
     const views = getOptViews(args);
     const refImagePath = getOptString(args, 'refImagePath');
+    const blueprintPath = getOptString(args, 'blueprintPath');
+    const autoZoomDefects = getOptBool(args, 'autoZoomDefects');
+    const reuseSession = getOptBool(args, 'reuseSession') ?? true;
     const waitMs = getOptNumber(args, 'waitMs');
     const chromePath = getOptString(args, 'chromePath');
     const includeImages = getOptBool(args, 'includeImages') ?? true;
 
-    const result: InspectResult = await inspectScene({
-      url,
-      outDir,
-      width,
-      height,
-      views,
-      refImagePath,
-      waitMs,
-      chromePath,
-    });
+    const result: InspectResult = await withSerializedBrowserUrl(url, () =>
+      inspectScene({
+        url,
+        outDir,
+        width,
+        height,
+        ...(perfDpr !== undefined ? { perfDpr } : {}),
+        views,
+        refImagePath,
+        blueprintPath,
+        autoZoomDefects,
+        reuseSession,
+        waitMs,
+        chromePath,
+      }),
+    );
 
     const imageBlocks: McpContentBlock[] = [];
     if (includeImages) {
       for (const cap of result.captures) {
         imageBlocks.push(await readImageBlock(cap.path, 'image/png'));
+      }
+      for (const defect of result.defectCaptures ?? []) {
+        imageBlocks.push(await readImageBlock(defect.path, 'image/png'));
       }
       if (result.comparePath) {
         imageBlocks.push(await readImageBlock(result.comparePath, 'image/png'));
@@ -861,19 +1549,26 @@ async function executeToolCall(
     const outDir = getOptString(args, 'outDir') ?? '.stageblock/audit';
     const sizeStr = getOptString(args, 'size') ?? '1280x720';
     const { width, height } = parseVideoSize(sizeStr);
+    const perfDpr = getOptNumber(args, 'perfDpr');
+    const reuseSession = getOptBool(args, 'reuseSession') ?? true;
     const waitMs = getOptNumber(args, 'waitMs');
     const chromePath = getOptString(args, 'chromePath');
     const includeImage = getOptBool(args, 'includeImage') ?? true;
 
-    const inspectResult = await inspectScene({
-      url,
-      outDir,
-      width,
-      height,
-      views: ['hero'],
-      waitMs,
-      chromePath,
-    });
+    const inspectResult = await withSerializedBrowserUrl(url, () =>
+      inspectScene({
+        url,
+        outDir,
+        width,
+        height,
+        ...(perfDpr !== undefined ? { perfDpr } : {}),
+        views: ['hero'],
+        reuseSession,
+        autoZoomDefects: false,
+        waitMs,
+        chromePath,
+      }),
+    );
 
     let doctor: DoctorResult | undefined;
     if (projectDir) {
@@ -949,8 +1644,9 @@ async function executeToolCall(
     const { width, height } = parseVideoSize(sizeStr);
     const waitMs = getOptNumber(args, 'waitMs');
     const chromePath = getOptString(args, 'chromePath');
-    const panelWidth = Math.round(getOptNumber(args, 'panelWidth') ?? 800);
-    const panelHeight = Math.round(getOptNumber(args, 'panelHeight') ?? 600);
+    const reuseSession = getOptBool(args, 'reuseSession') ?? true;
+    const panelWidth = Math.round(getOptNumber(args, 'panelWidth') ?? 640);
+    const panelHeight = Math.round(getOptNumber(args, 'panelHeight') ?? 480);
 
     if (!Number.isFinite(panelWidth) || panelWidth < 64) {
       throw new Error(`Invalid panelWidth (${panelWidth}); must be >= 64.`);
@@ -968,15 +1664,19 @@ async function executeToolCall(
       resolvedHeroPath = path.resolve(heroImagePathRaw);
       await fs.stat(resolvedHeroPath);
     } else {
-      inspectResult = await inspectScene({
-        url: url!,
-        outDir,
-        width,
-        height,
-        views: ['hero'],
-        waitMs,
-        chromePath,
-      });
+      inspectResult = await withSerializedBrowserUrl(url!, () =>
+        inspectScene({
+          url: url!,
+          outDir,
+          width,
+          height,
+          views: ['hero'],
+          reuseSession,
+          autoZoomDefects: false,
+          waitMs,
+          chromePath,
+        }),
+      );
       const heroCap =
         inspectResult.captures.find((c) => c.view === 'hero') ?? inspectResult.captures[0];
       if (!heroCap) {
@@ -986,18 +1686,12 @@ async function executeToolCall(
     }
 
     const compareOut = path.join(outDir, 'compare.png');
-    const cmp = await composeSideBySideCompare(
+    const cmp = await composePerceptualCompare(
       resolvedHeroPath,
       resolvedRefPath,
       compareOut,
       panelWidth,
       panelHeight,
-    );
-    const { lumaDiffMean, rgbDiffMean } = await computeImageDiffMetrics(
-      resolvedHeroPath,
-      resolvedRefPath,
-      panelWidth,
-      Math.max(32, panelHeight - 32),
     );
 
     const structured: Record<string, unknown> = {
@@ -1008,8 +1702,9 @@ async function executeToolCall(
       width: cmp.width,
       height: cmp.height,
       bytes: cmp.bytes,
-      lumaDiffMean,
-      rgbDiffMean,
+      lumaDiffMean: cmp.metrics.lumaDiffMean,
+      rgbDiffMean: cmp.metrics.rgbDiffMean,
+      perceptualDiff: cmp.metrics,
       ...(inspectResult ? { inspect: inspectResult } : {}),
     };
 
@@ -1046,12 +1741,459 @@ async function executeToolCall(
     return makeToolSuccess(result as unknown as Record<string, unknown>);
   }
 
+  // --- 7 CLI-Parity Tools ---
+  if (name === 'fetch_geo') {
+    const lat = getReqNumber(args, 'lat');
+    const lon = getReqNumber(args, 'lon');
+    const radiusMeters = getOptNumber(args, 'radiusMeters');
+    const outDir = getOptString(args, 'outDir') ?? './assets';
+    const assetName = getOptString(args, 'name');
+    const provider = getOptEnum<GeoProviderKind>(args, 'provider', GEO_PROVIDERS);
+    const demProvider = getOptEnum<DemProviderKind>(args, 'demProvider', DEM_PROVIDERS);
+    const zoom = getOptNumber(args, 'zoom');
+    const gridSize = getOptNumber(args, 'gridSize');
+    const overpassUrl = getOptString(args, 'overpassUrl');
+    const demUrl = getOptString(args, 'demUrl');
+    const googleApiKey = getOptString(args, 'googleApiKey');
+    const cesiumToken = getOptString(args, 'cesiumToken');
+    const cesiumAssetId = getOptNumber(args, 'cesiumAssetId');
+    const timeoutMs = getOptNumber(args, 'timeoutMs');
+
+    const result = await fetchGeo({
+      lat,
+      lon,
+      radiusMeters,
+      outDir,
+      name: assetName,
+      provider,
+      demProvider,
+      zoom,
+      gridSize,
+      overpassUrl,
+      demUrl,
+      googleApiKey,
+      cesiumToken,
+      cesiumAssetId,
+      timeoutMs,
+      env,
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  if (name === 'ingest_model') {
+    const inputPath = getReqString(args, 'inputPath');
+    const outDir = getOptString(args, 'outDir') ?? './assets';
+    const assetName = getOptString(args, 'name');
+    const height = getOptNumber(args, 'height');
+    const maxTris = getOptNumber(args, 'maxTris');
+    const maxTex = getOptNumber(args, 'maxTex');
+    const mood = getOptEnum<MoodPreset>(args, 'mood', MOOD_PRESETS);
+    const nodeName = getOptString(args, 'nodeName');
+    const largestMesh = getOptBool(args, 'largestMesh');
+    const unlockBorder = getOptBool(args, 'unlockBorder');
+    const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
+    const format = getOptEnum<AssetTextureFormat>(args, 'format', ['webp', 'ktx2']);
+    const ktx2 = getOptBool(args, 'ktx2');
+    const codec = getOptEnum<Ktx2Codec>(args, 'codec', ['etc1s', 'uastc']);
+
+    const result = await ingestAsset({
+      inputPath,
+      outDir,
+      name: assetName,
+      height,
+      maxTris,
+      maxTex,
+      mood,
+      nodeName,
+      largestMesh,
+      unlockBorder,
+      profile,
+      format,
+      ktx2,
+      codec,
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  if (name === 'ingest_splat') {
+    const inputPath = getReqString(args, 'inputPath');
+    const outDir = getOptString(args, 'outDir') ?? './assets';
+    const assetName = getOptString(args, 'name');
+    const format = getOptEnum<SplatOutputFormat>(args, 'format', ['spz', 'splat']);
+    const maxSplats = getOptNumber(args, 'maxSplats');
+    const minAlpha = getOptNumber(args, 'minAlpha');
+    const height = getOptNumber(args, 'height');
+    const scale = getOptNumber(args, 'scale');
+    const maxKb = getOptNumber(args, 'maxKb');
+    const preserveOrigin = getOptBool(args, 'preserveOrigin');
+    const flipY = getOptBool(args, 'flipY');
+
+    const result = await ingestSplat({
+      inputPath,
+      outDir,
+      name: assetName,
+      format,
+      maxSplats,
+      minAlpha,
+      height,
+      scale,
+      maxKb,
+      preserveOrigin,
+      flipY,
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  if (name === 'pack_card') {
+    const inputPath = getReqString(args, 'inputPath');
+    const outDir = getOptString(args, 'outDir') ?? './assets';
+    const assetName = getOptString(args, 'name');
+    const size = getOptNumber(args, 'size');
+    const bleedPx = getOptNumber(args, 'bleedPx');
+    const alphaTest = getOptNumber(args, 'alphaTest');
+    const chromaKey = getOptString(args, 'chromaKey');
+    const chromaTolerance = getOptNumber(args, 'chromaTolerance');
+    const chromaFeather = getOptNumber(args, 'chromaFeather');
+    const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
+    const format = getOptEnum<AssetTextureFormat>(args, 'format', ['webp', 'ktx2']);
+    const ktx2 = getOptBool(args, 'ktx2');
+    const codec = getOptEnum<Ktx2Codec>(args, 'codec', ['etc1s', 'uastc']);
+    const maxKb = getOptNumber(args, 'maxKb');
+
+    const result = await packCard({
+      inputPath,
+      outDir,
+      name: assetName,
+      size,
+      bleedPx,
+      alphaTest,
+      chromaKey,
+      chromaTolerance,
+      chromaFeather,
+      profile,
+      format,
+      ktx2,
+      codec,
+      maxKb,
+    });
+
+    const imageBlocks: McpContentBlock[] = [];
+    const lowerOut = result.outputPath.toLowerCase();
+    if (lowerOut.endsWith('.webp') || lowerOut.endsWith('.png')) {
+      const st = await fs.stat(result.outputPath);
+      if (st.size < MAX_INLINE_DIFFUSE_BYTES) {
+        imageBlocks.push(
+          await readImageBlock(
+            result.outputPath,
+            lowerOut.endsWith('.png') ? 'image/png' : 'image/webp',
+          ),
+        );
+      }
+    }
+    return makeToolSuccess(result as unknown as Record<string, unknown>, imageBlocks);
+  }
+
+  if (name === 'compress_ktx2') {
+    const inputPath = getReqString(args, 'inputPath');
+    const outDir = getOptString(args, 'outDir');
+    const assetName = getOptString(args, 'name');
+    const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
+    const codec = getOptEnum<Ktx2Codec>(args, 'codec', ['etc1s', 'uastc']);
+    const size = getOptNumber(args, 'size');
+    const normal = getOptBool(args, 'normal');
+    const linear = getOptBool(args, 'linear');
+    const flipY = getOptBool(args, 'flipY');
+    const mipmaps = getOptBool(args, 'mipmaps');
+    const maxKb = getOptNumber(args, 'maxKb');
+
+    const result = await compressKtx2({
+      inputPath,
+      outDir,
+      name: assetName,
+      profile,
+      codec,
+      size,
+      normal,
+      linear,
+      flipY,
+      mipmaps,
+      maxKb,
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  if (name === 'doctor_project') {
+    const dir = getOptString(args, 'dir') ?? cwd;
+    const assetsDir = getOptString(args, 'assetsDir');
+    const maxAssetsMb = getOptNumber(args, 'maxAssetsMb');
+    const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
+    const registryDir = getOptString(args, 'registryDir');
+    const fix = getOptBool(args, 'fix');
+
+    const result = await runDoctor({
+      dir,
+      assetsDir,
+      maxAssetsMb,
+      profile,
+      registryDir,
+      fix,
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  if (name === 'add_blocks') {
+    const blocks = getOptStringArray(args, 'blocks') ?? [];
+    const all = getOptBool(args, 'all') ?? false;
+    const dir = getOptString(args, 'dir') ?? cwd;
+    const registryDir = getOptString(args, 'registryDir');
+
+    const result = await addBlocks({
+      blocks,
+      all,
+      dir,
+      registryDir,
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  // --- 4 Live Warm-Session Bridge Tools ---
+  if (name === 'query_scene') {
+    const url = getReqString(args, 'url');
+    const sizeStr = getOptString(args, 'size');
+    const perfDpr = getOptNumber(args, 'perfDpr');
+    const waitMs = getOptNumber(args, 'waitMs');
+    const chromePath = getOptString(args, 'chromePath');
+    const reuseSession = getOptBool(args, 'reuseSession') ?? true;
+
+    return await withWarmBridgeSession(
+      { url, sizeStr, perfDpr, waitMs, chromePath, reuseSession },
+      async ({ session, lease }) => {
+        const hasQuery = await session.evaluate<boolean>(
+          'Boolean(window.__stageblock && typeof window.__stageblock.getSceneGraph === "function")',
+        );
+        if (!hasQuery) {
+          throw new Error(
+            'window.__stageblock.getSceneGraph() is unavailable on the page. Sync Stage Kit lens.ts (v3.0+).',
+          );
+        }
+        const sceneGraph = await session.evaluate<Record<string, unknown>>(
+          'window.__stageblock.getSceneGraph()',
+        );
+        const structured: Record<string, unknown> = {
+          status: 'OK',
+          url,
+          driver: session.driver,
+          reusedSession: lease.reused,
+          sceneGraph,
+          consoleErrors: [...session.consoleErrors],
+          pageErrors: [...session.pageErrors],
+        };
+        return makeToolSuccess(structured);
+      },
+    );
+  }
+
+  if (name === 'patch_scene') {
+    const url = getReqString(args, 'url');
+    const patch = getReqObject(args, 'patch');
+    const sizeStr = getOptString(args, 'size');
+    const perfDpr = getOptNumber(args, 'perfDpr');
+    const outDir = getOptString(args, 'outDir');
+    const includeImage = getOptBool(args, 'includeImage') ?? true;
+    const waitMs = getOptNumber(args, 'waitMs');
+    const chromePath = getOptString(args, 'chromePath');
+    const reuseSession = getOptBool(args, 'reuseSession') ?? true;
+
+    return await withWarmBridgeSession(
+      { url, sizeStr, perfDpr, waitMs, chromePath, reuseSession },
+      async ({ session, lease, captureScreenshotPng }) => {
+        const hasPatch = await session.evaluate<boolean>(
+          'Boolean(window.__stageblock && typeof window.__stageblock.patch === "function")',
+        );
+        if (!hasPatch) {
+          throw new Error(
+            'window.__stageblock.patch() is unavailable on the page. Sync Stage Kit lens.ts (v3.0+).',
+          );
+        }
+        const patchResult = await session.evaluate<{ applied?: string[]; warnings?: string[] }>(
+          `window.__stageblock.patch(${JSON.stringify(patch)})`,
+        );
+
+        const imageBlocks: McpContentBlock[] = [];
+        let imagePath: string | undefined;
+        if (includeImage) {
+          const outFile = outDir ? path.join(path.resolve(outDir), 'patch.png') : undefined;
+          const shot = await captureScreenshotPng(outFile);
+          imagePath = shot.path;
+          imageBlocks.push({
+            type: 'image',
+            data: shot.base64,
+            mimeType: 'image/png',
+          });
+        }
+
+        const structured: Record<string, unknown> = {
+          status: 'OK',
+          url,
+          driver: session.driver,
+          reusedSession: lease.reused,
+          applied: patchResult?.applied ?? [],
+          warnings: patchResult?.warnings ?? [],
+          ...(imagePath ? { imagePath } : {}),
+          consoleErrors: [...session.consoleErrors],
+          pageErrors: [...session.pageErrors],
+        };
+        return makeToolSuccess(structured, imageBlocks);
+      },
+    );
+  }
+
+  if (name === 'inspect_entity') {
+    const url = getReqString(args, 'url');
+    const entityName = getReqString(args, 'entityName');
+    const margin = getOptNumber(args, 'margin');
+    const sizeStr = getOptString(args, 'size');
+    const perfDpr = getOptNumber(args, 'perfDpr');
+    const outDir = getOptString(args, 'outDir');
+    const includeImage = getOptBool(args, 'includeImage') ?? true;
+    const waitMs = getOptNumber(args, 'waitMs');
+    const chromePath = getOptString(args, 'chromePath');
+    const reuseSession = getOptBool(args, 'reuseSession') ?? true;
+
+    return await withWarmBridgeSession(
+      { url, sizeStr, perfDpr, waitMs, chromePath, reuseSession },
+      async ({ session, lease, captureScreenshotPng }) => {
+        const hasFocus = await session.evaluate<boolean>(
+          'Boolean(window.__stageblock && typeof window.__stageblock.focusEntity === "function")',
+        );
+        if (!hasFocus) {
+          throw new Error(
+            'window.__stageblock.focusEntity() is unavailable on the page. Sync Stage Kit lens.ts (v3.0+).',
+          );
+        }
+
+        const focusOpts = margin !== undefined ? { margin } : {};
+        const camera = await session.evaluate<CameraPose | null>(
+          `window.__stageblock.focusEntity(${JSON.stringify(entityName)}, ${JSON.stringify(focusOpts)})`,
+        );
+        if (!camera) {
+          throw new Error(`Entity "${entityName}" was not found in the live scene.`);
+        }
+
+        // Gather matching entity metadata from getSceneGraph when available
+        const entityMeta = await session.evaluate<Record<string, unknown> | null>(
+          `(() => {
+            if (!window.__stageblock || typeof window.__stageblock.getSceneGraph !== 'function') return null;
+            const g = window.__stageblock.getSceneGraph();
+            const entities = Array.isArray(g && g.entities) ? g.entities : [];
+            const needle = ${JSON.stringify(entityName.trim().toLowerCase())};
+            return entities.find((e) => typeof e.name === 'string' && e.name.toLowerCase() === needle)
+              || entities.find((e) => typeof e.name === 'string' && e.name.toLowerCase().includes(needle))
+              || null;
+          })()`,
+        );
+
+        const imageBlocks: McpContentBlock[] = [];
+        let imagePath: string | undefined;
+        if (includeImage) {
+          const slug = entityName
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'entity';
+          const outFile = outDir ? path.join(path.resolve(outDir), `entity-${slug}.png`) : undefined;
+          const shot = await captureScreenshotPng(outFile);
+          imagePath = shot.path;
+          imageBlocks.push({
+            type: 'image',
+            data: shot.base64,
+            mimeType: 'image/png',
+          });
+        }
+
+        const structured: Record<string, unknown> = {
+          status: 'OK',
+          url,
+          driver: session.driver,
+          reusedSession: lease.reused,
+          entityName,
+          camera,
+          ...(entityMeta ? { entity: entityMeta } : {}),
+          ...(imagePath ? { imagePath } : {}),
+          consoleErrors: [...session.consoleErrors],
+          pageErrors: [...session.pageErrors],
+        };
+        return makeToolSuccess(structured, imageBlocks);
+      },
+    );
+  }
+
+  if (name === 'validate_blueprint') {
+    const url = getReqString(args, 'url');
+    const blueprintPathRaw = getOptString(args, 'blueprintPath');
+    const inlineBlueprint = getOptObject(args, 'blueprint');
+    const sizeStr = getOptString(args, 'size');
+    const perfDpr = getOptNumber(args, 'perfDpr');
+    const waitMs = getOptNumber(args, 'waitMs');
+    const chromePath = getOptString(args, 'chromePath');
+    const reuseSession = getOptBool(args, 'reuseSession') ?? true;
+
+    let blueprintSpec: Record<string, unknown>;
+    let resolvedBlueprintPath: string | undefined;
+    if (inlineBlueprint) {
+      blueprintSpec = inlineBlueprint;
+    } else {
+      const targetPath = path.resolve(cwd, blueprintPathRaw ?? path.join('.stageblock', 'blueprint.json'));
+      if (!(await pathExists(targetPath))) {
+        throw new Error(
+          `Blueprint file not found at "${targetPath}". Pass "blueprintPath" or inline "blueprint" object.`,
+        );
+      }
+      const parsed = JSON.parse(await fs.readFile(targetPath, 'utf8')) as unknown;
+      if (!isPlainObject(parsed)) {
+        throw new Error(`Blueprint file "${targetPath}" must contain a JSON object.`);
+      }
+      blueprintSpec = parsed;
+      resolvedBlueprintPath = targetPath;
+    }
+
+    return await withWarmBridgeSession(
+      { url, sizeStr, perfDpr, waitMs, chromePath, reuseSession },
+      async ({ session, lease }) => {
+        const hasValidate = await session.evaluate<boolean>(
+          'Boolean(window.__stageblock && typeof window.__stageblock.validateBlueprint === "function")',
+        );
+        if (!hasValidate) {
+          throw new Error(
+            'window.__stageblock.validateBlueprint() is unavailable on the page. Sync Stage Kit lens.ts (v3.0+).',
+          );
+        }
+        const report = await session.evaluate<BlueprintValidationReport>(
+          `window.__stageblock.validateBlueprint(${JSON.stringify(blueprintSpec)})`,
+        );
+
+        const structured: Record<string, unknown> = {
+          status: report?.pass ? 'OK' : 'FAIL',
+          pass: Boolean(report?.pass),
+          url,
+          driver: session.driver,
+          reusedSession: lease.reused,
+          ...(resolvedBlueprintPath ? { blueprintPath: resolvedBlueprintPath } : {}),
+          report,
+          consoleErrors: [...session.consoleErrors],
+          pageErrors: [...session.pageErrors],
+        };
+        return makeToolSuccess(structured);
+      },
+    );
+  }
+
   throw new Error(`Unknown tool "${name}".`);
 }
 
 export async function handleMcpRequest(
   request: unknown,
-  options: { env?: NodeJS.ProcessEnv } = {},
+  options: { env?: NodeJS.ProcessEnv; cwd?: string } = {},
 ): Promise<JsonRpcResponse | null> {
   if (!isPlainObject(request)) {
     return jsonRpcError(null, -32600, 'Invalid Request: expected JSON object.');
@@ -1068,6 +2210,7 @@ export async function handleMcpRequest(
 
   const method = request.method;
   const params = isPlainObject(request.params) ? request.params : undefined;
+  const cwd = options.cwd ?? process.cwd();
 
   // Notifications have no `id` and MUST NOT emit a response.
   if (!hasId) {
@@ -1090,6 +2233,7 @@ export async function handleMcpRequest(
         protocolVersion,
         capabilities: {
           tools: { listChanged: false },
+          resources: { subscribe: false, listChanged: false },
         },
         serverInfo: {
           name: 'stageblock',
@@ -1117,6 +2261,35 @@ export async function handleMcpRequest(
     };
   }
 
+  if (method === 'resources/list') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        resources: MCP_RESOURCES,
+      },
+    };
+  }
+
+  if (method === 'resources/read') {
+    if (!params || typeof params.uri !== 'string' || !params.uri.trim()) {
+      return jsonRpcError(id, -32602, 'Invalid params: "uri" string is required for resources/read.');
+    }
+    try {
+      const content = await readMcpResource(params.uri.trim(), cwd);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          contents: [content],
+        },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return jsonRpcError(id, -32602, message);
+    }
+  }
+
   if (method === 'tools/call') {
     if (!params || typeof params.name !== 'string' || !params.name.trim()) {
       return jsonRpcError(id, -32602, 'Invalid params: "name" string is required for tools/call.');
@@ -1140,7 +2313,12 @@ export async function handleMcpRequest(
     }
 
     try {
-      const toolResult = await executeToolCall(toolName, toolArgs, options.env ?? process.env);
+      const toolResult = await executeToolCall(
+        toolName,
+        toolArgs,
+        options.env ?? process.env,
+        cwd,
+      );
       return {
         jsonrpc: '2.0',
         id,
@@ -1163,6 +2341,7 @@ export async function runMcpServer(options: McpServerOptions = {}): Promise<void
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
   const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
 
   const isStdout = output === process.stdout;
   const origLog = console.log;
@@ -1194,7 +2373,7 @@ export async function runMcpServer(options: McpServerOptions = {}): Promise<void
       return;
     }
 
-    const response = await handleMcpRequest(parsed, { env });
+    const response = await handleMcpRequest(parsed, { env, cwd });
     if (response !== null) {
       writeResponse(response);
     }
@@ -1224,6 +2403,7 @@ export async function runMcpServer(options: McpServerOptions = {}): Promise<void
 
     await Promise.allSettled(inFlight);
   } finally {
+    await closeAllWarmSessions();
     if (isStdout) {
       console.log = origLog;
       console.info = origInfo;

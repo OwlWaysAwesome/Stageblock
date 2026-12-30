@@ -6,7 +6,9 @@ import {
   getStringFlag,
   parseArgv,
 } from './args.js';
+import { clearCache, getCacheStatus } from './cache.js';
 import { runDoctor } from './doctor.js';
+import { exportProject } from './exportScene.js';
 import {
   fetchExternalAsset,
   parseFetchSource,
@@ -24,15 +26,19 @@ import { packCard } from './packCard.js';
 import { packPbr } from './packPbr.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
 import { addBlocks, createProject, initProject } from './scaffold.js';
+import { syncBlocks } from './sync.js';
 import {
   ASSET_TYPES,
+  IMAGE_PROVIDERS,
   MOOD_PRESETS,
   QUALITY_PROFILES,
   type AssetTextureFormat,
   type AssetType,
   type CreateTemplate,
+  type ExportSceneFormat,
   type FetchSource,
   type FetcherSearchResult,
+  type ImageProviderName,
   type Ktx2Codec,
   type MoodPreset,
   type PackPbrSeamMode,
@@ -44,7 +50,7 @@ import { CLI_VERSION } from './version.js';
 
 const VERSION = CLI_VERSION;
 
-const HELP_TEXT = `stageblock v${VERSION} — CC0 & hybrid 3D asset pipeline + Stage Kit CLI
+const HELP_TEXT = `stageblock v${VERSION} — AI-native live 3D world engine + CC0 asset pipeline & Stage Kit CLI
 
 Usage:
   stageblock create <dir> [--template minimal|stylized|architectural]
@@ -59,7 +65,9 @@ Usage:
                            [--max-download-mb <n>] [--timeout-ms <n>]
                            [--node <name>] [--largest-mesh] [--unlock-border]
                            [--search-only] [--limit <n>] [--json]
-  stageblock generate-pbr <prompt> [--out <dir>] [--name <id>] [--model gemini-nano-banana-3]
+  stageblock generate-pbr <prompt> [--out <dir>] [--name <id>]
+                          [--provider auto|gemini|openai|http] [--http-url <url>]
+                          [--model <id>] [--no-cache] [--cache-dir <dir>]
                           [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc]
                           [--size <px>] [--seam-mode toroidal|masonry|none]
                           [--normal-strength <n>] [--roughness-min <n>] [--roughness-max <n>]
@@ -101,10 +109,14 @@ Usage:
                                    [--flip-y] [--no-mipmaps] [--json]
   stageblock init [--dir <path>] [--profile web|showcase|cinema] [--install-skill] [--registry <dir>] [--json]
   stageblock add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
-  stageblock doctor [--dir <path>] [--profile web|showcase|cinema] [--assets <dir>] [--max-assets-mb <n>] [--registry <dir>] [--json]
+  stageblock sync [--dir <path>] [--dry-run] [--force] [--blocks <csv>] [--add-missing] [--registry <dir>] [--json]
+  stageblock doctor [--dir <path>] [--fix] [--profile web|showcase|cinema] [--assets <dir>] [--max-assets-mb <n>] [--registry <dir>] [--json]
+  stageblock export <dir> [--format bundle|glb] [--out <path>] [--spec <path>] [--no-build] [--compress] [--json]
+  stageblock cache <status|clear> [--cache-dir <dir>] [--namespace <name>] [--json]
   stageblock inspect --url <url> [--out <dir>] [--size 1280x720] [--dpr 2]
-                     [--views hero,orbit-left,orbit-right,eye-level,closeup,sheet]
-                     [--ref <image>] [--wait-ms 1500] [--chrome <path>] [--json]
+                     [--views hero,orbit-left,orbit-right,eye-level,closeup,sheet,depth,normals,albedo,roughness]
+                     [--ref <image>] [--blueprint <path>] [--no-auto-zoom-defects]
+                     [--reuse-session] [--wait-ms 1500] [--chrome <path>] [--json]
   stageblock record --url <url> --duration <sec> [--fps 30] [--size 1920x1080]
                     [--loop-overlap <sec>] [--audio <file>] [--out output.mp4]
                     [--wait-ms <n>] [--chrome <path>] [--ffmpeg <path>] [--json]
@@ -115,7 +127,7 @@ Usage:
                        [--overpass-url <url>] [--dem-url <url>]
                        [--google-api-key <key>] [--cesium-token <token>] [--cesium-asset-id <id>]
                        [--timeout-ms <n>] [--json]
-  stageblock mcp       Start stdio MCP JSON-RPC 2.0 server exposing all Stageblock tools
+  stageblock mcp       Start stdio MCP JSON-RPC 2.0 server exposing 20 Stageblock tools + 4 Resources
 
 Mood presets:
   golden-hour | overcast-mist | nocturnal-neon | gallery-matte | stylized-daylight | studio-showcase
@@ -212,6 +224,24 @@ function parseInferenceMode(raw?: string): PbrInferenceMode | undefined {
   throw new Error(`Invalid --inference-mode "${raw}". Expected one of: auto, remote, local`);
 }
 
+function parseImageProvider(raw?: string): ImageProviderName | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase();
+  if ((IMAGE_PROVIDERS as readonly string[]).includes(norm)) {
+    return norm as ImageProviderName;
+  }
+  throw new Error(`Invalid --provider "${raw}". Expected one of: ${IMAGE_PROVIDERS.join(', ')}`);
+}
+
+function parseExportFormat(raw?: string): ExportSceneFormat {
+  if (!raw) return 'bundle';
+  const norm = raw.toLowerCase();
+  if (norm === 'bundle' || norm === 'glb') {
+    return norm;
+  }
+  throw new Error(`Invalid --format "${raw}". Expected one of: bundle, glb`);
+}
+
 function formatSourceLabel(source?: FetchSource): string {
   switch (source) {
     case 'polyhaven':
@@ -251,12 +281,44 @@ function printSearchResults(result: FetcherSearchResult): void {
   }
 }
 
+const V3_BOOLEAN_FLAGS = new Set([
+  'dry-run',
+  'fix',
+  'no-cache',
+  'no-build',
+  'no-auto-zoom-defects',
+  'reuse-session',
+  'add-missing',
+  'compress',
+]);
+
+function normalizeV3BooleanArgs(rawArgs: string[]): string[] {
+  const out: string[] = [];
+  let afterDoubleDash = false;
+  for (const arg of rawArgs) {
+    if (arg === '--') {
+      afterDoubleDash = true;
+      out.push(arg);
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith('--') && !arg.includes('=')) {
+      const key = arg.slice(2);
+      if (V3_BOOLEAN_FLAGS.has(key)) {
+        out.push(`--${key}=true`);
+        continue;
+      }
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
 async function main(): Promise<void> {
   const rawArgs = process.argv.slice(2);
   const wantJson = rawArgs.includes('--json') || rawArgs.some((a) => a === '--json=true');
 
   try {
-    const parsed = parseArgv(rawArgs);
+    const parsed = parseArgv(normalizeV3BooleanArgs(rawArgs));
     const { positionals, flags } = parsed;
     const json = getBoolFlag(flags, 'json');
 
@@ -424,11 +486,13 @@ async function main(): Promise<void> {
       const prompt = positionals.slice(1).join(' ').trim();
       if (!prompt) {
         throw new Error(
-          'Missing <prompt>. Usage: stageblock generate-pbr "<surface description>" [--name <id>] [--out <dir>] [--profile showcase]',
+          'Missing <prompt>. Usage: stageblock generate-pbr "<surface description>" [--provider auto|gemini|openai|http] [--name <id>] [--out <dir>]',
         );
       }
       const outDir = getStringFlag(flags, 'out') ?? './assets';
       const name = getStringFlag(flags, 'name');
+      const provider = parseImageProvider(getStringFlag(flags, 'provider'));
+      const httpUrl = getStringFlag(flags, 'http-url');
       const model = getStringFlag(flags, 'model');
       const size = getNumberFlag(flags, 'size');
       const profile = parseProfile(getStringFlag(flags, 'profile'));
@@ -446,12 +510,16 @@ async function main(): Promise<void> {
       const chromaKey = getStringFlag(flags, 'chroma-key');
       const inferenceMode = parseInferenceMode(getStringFlag(flags, 'inference-mode'));
       const keepRaw = getBoolFlag(flags, 'keep-raw');
+      const noCache = getBoolFlag(flags, 'no-cache');
+      const cacheDir = getStringFlag(flags, 'cache-dir');
       const timeoutMs = getNumberFlag(flags, 'timeout-ms');
 
       const result = await generatePbr({
         prompt,
         outDir,
         name,
+        provider,
+        httpUrl,
         model,
         size,
         profile,
@@ -469,6 +537,8 @@ async function main(): Promise<void> {
         chromaKey,
         inferenceMode,
         keepRaw,
+        noCache,
+        cacheDir,
         timeoutMs,
       });
 
@@ -478,13 +548,13 @@ async function main(): Promise<void> {
       }
 
       if (result.status === 'UNAVAILABLE') {
-        console.log(`UNAVAILABLE (${result.model}): ${result.reason}`);
+        console.log(`UNAVAILABLE (${result.provider}/${result.model}): ${result.reason}`);
         console.log(`  Fallback: ${result.fallback} — ${result.recommendation}`);
         return;
       }
 
       console.log(
-        `Generated & compiled Nano Banana PBR "${result.manifest.id}" (${result.model}) -> ${result.outputDir}`,
+        `Generated & compiled PBR "${result.manifest.id}" (${result.provider}/${result.model}${result.cached ? ', cached' : ''}) -> ${result.outputDir}`,
       );
       console.log(`  Manifest: ${result.manifestPath}`);
       console.log(`  Size:     ${formatBytes(result.manifest.metrics.totalBytes)} (${result.manifest.metrics.resolution ?? '1k'})`);
@@ -750,6 +820,130 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (command === 'sync') {
+      const dir = getStringFlag(flags, 'dir') ?? positionals[1];
+      const dryRun = getBoolFlag(flags, 'dry-run');
+      const force = getBoolFlag(flags, 'force');
+      const addMissing = getBoolFlag(flags, 'add-missing');
+      const registryDir = getStringFlag(flags, 'registry');
+      const blocksRaw = getStringFlag(flags, 'blocks');
+      const blocks = blocksRaw
+        ? blocksRaw
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+
+      const result = await syncBlocks({
+        dir,
+        blocks,
+        dryRun,
+        force,
+        addMissing,
+        registryDir,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      console.log(
+        `Stageblock Sync (v${result.cliVersion}${result.dryRun ? ', dry-run' : ''}) — ${result.status} [${result.projectDir}]`,
+      );
+      console.log(
+        `  In sync: ${result.inSync.length} | Updated: ${result.updated.length} | Added: ${result.added.length} | Skipped: ${result.skipped.length}`,
+      );
+      for (const entry of result.entries) {
+        if (entry.status !== 'in-sync') {
+          console.log(
+            `  [${entry.status}] ${entry.name}${entry.reason ? ` (${entry.reason})` : ''}`,
+          );
+        }
+      }
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning: ${w}`);
+      }
+      return;
+    }
+
+    if (command === 'export') {
+      const projectDir = positionals[1] ?? getStringFlag(flags, 'dir') ?? process.cwd();
+      const format = parseExportFormat(getStringFlag(flags, 'format'));
+      const outPath = getStringFlag(flags, 'out');
+      const sceneSpecPath = getStringFlag(flags, 'spec');
+      const distDir = getStringFlag(flags, 'dist');
+      const noBuild = getBoolFlag(flags, 'no-build');
+      const compress = getBoolFlag(flags, 'compress');
+      const profile = parseProfile(getStringFlag(flags, 'profile'));
+      const registryDir = getStringFlag(flags, 'registry');
+
+      const result = await exportProject({
+        projectDir,
+        format,
+        outPath,
+        sceneSpecPath,
+        distDir,
+        runBuild: !noBuild,
+        compress,
+        profile,
+        registryDir,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      console.log(
+        `Exported ${result.format} (${result.status}) -> ${result.outPath} (${formatBytes(result.totalBytes)}, ${result.fileCount} file(s))`,
+      );
+      if (result.manifestPath) {
+        console.log(`  Manifest:  ${result.manifestPath}`);
+      }
+      if (result.meshCount !== undefined) {
+        console.log(`  Geometry:  ${result.meshCount} mesh(es), ${result.triangles ?? 0} triangle(s)`);
+      }
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:   ${w}`);
+      }
+      return;
+    }
+
+    if (command === 'cache') {
+      const subcmd = (positionals[1] ?? 'status').toLowerCase();
+      const cacheDir = getStringFlag(flags, 'cache-dir');
+      const namespace = getStringFlag(flags, 'namespace');
+
+      if (subcmd === 'status') {
+        const result = await getCacheStatus({ cacheDir });
+        if (json) {
+          console.log(JSON.stringify(result, null, 2));
+          return;
+        }
+        console.log(`Stageblock Cache [${result.cacheDir}]`);
+        console.log(`  Entries: ${result.entryCount} (${formatBytes(result.totalBytes)})`);
+        for (const [ns, info] of Object.entries(result.namespaces)) {
+          console.log(`  - ${ns}: ${info.count} entry(s), ${formatBytes(info.bytes)}`);
+        }
+        return;
+      }
+
+      if (subcmd === 'clear') {
+        const result = await clearCache({ cacheDir, namespace });
+        if (json) {
+          console.log(JSON.stringify(result, null, 2));
+          return;
+        }
+        console.log(
+          `Cleared ${result.removedEntries} cache entry(s) (${formatBytes(result.freedBytes)}) from ${result.cacheDir}${result.namespace ? ` [namespace=${result.namespace}]` : ''}`,
+        );
+        return;
+      }
+
+      throw new Error(`Invalid cache subcommand "${subcmd}". Expected "status" or "clear".`);
+    }
+
     if (command === 'pack-card') {
       const inputPath = positionals[1];
       if (!inputPath) {
@@ -971,13 +1165,21 @@ async function main(): Promise<void> {
       const assetsDir = getStringFlag(flags, 'assets');
       const maxAssetsMb = getNumberFlag(flags, 'max-assets-mb');
       const registryDir = getStringFlag(flags, 'registry');
+      const fix = getBoolFlag(flags, 'fix');
 
-      const result = await runDoctor({ dir, profile, assetsDir, maxAssetsMb, registryDir });
+      const result = await runDoctor({
+        dir,
+        profile,
+        assetsDir,
+        maxAssetsMb,
+        registryDir,
+        fix,
+      });
       if (json) {
         console.log(JSON.stringify(result, null, 2));
       } else {
         console.log(
-          `Stageblock Doctor (v${result.cliVersion}, profile=${result.profile}) — ${result.status} [${result.projectDir}]`,
+          `Stageblock Doctor (v${result.cliVersion}, profile=${result.profile}${fix ? ', fixed' : ''}) — ${result.status} [${result.projectDir}]`,
         );
         for (const c of result.checks) {
           const badge = c.status === 'pass' ? 'PASS' : c.status === 'warn' ? 'WARN' : 'FAIL';
@@ -994,7 +1196,7 @@ async function main(): Promise<void> {
       const url = getStringFlag(flags, 'url') ?? positionals[1];
       if (!url) {
         throw new Error(
-          'Missing --url. Usage: stageblock inspect --url <url> [--out <dir>] [--views hero,orbit-left,...] [--ref <image>]',
+          'Missing --url. Usage: stageblock inspect --url <url> [--out <dir>] [--views hero,orbit-left,...,depth,normals] [--ref <image>] [--blueprint <path>]',
         );
       }
       const outDir = getStringFlag(flags, 'out');
@@ -1002,6 +1204,9 @@ async function main(): Promise<void> {
       const perfDpr = getNumberFlag(flags, 'dpr');
       const views = parseInspectViews(getStringFlag(flags, 'views'));
       const refImagePath = getStringFlag(flags, 'ref');
+      const blueprintPath = getStringFlag(flags, 'blueprint');
+      const autoZoomDefects = !getBoolFlag(flags, 'no-auto-zoom-defects');
+      const reuseSession = getBoolFlag(flags, 'reuse-session');
       const waitMs = getNonNegativeNumberFlag(flags, 'wait-ms');
       const chromePath = getStringFlag(flags, 'chrome');
 
@@ -1013,6 +1218,9 @@ async function main(): Promise<void> {
         ...(perfDpr !== undefined ? { perfDpr } : {}),
         views,
         refImagePath,
+        blueprintPath,
+        autoZoomDefects,
+        reuseSession,
         waitMs,
         chromePath,
       });
@@ -1026,8 +1234,19 @@ async function main(): Promise<void> {
         for (const cap of result.captures) {
           console.log(`  [${cap.view}] ${cap.path} (${formatBytes(cap.bytes)})`);
         }
+        for (const defect of result.defectCaptures ?? []) {
+          console.log(`  [defect:${defect.reason}] ${defect.entity} -> ${defect.path}`);
+        }
         if (result.comparePath) {
-          console.log(`  [compare] ${result.comparePath}`);
+          const pd = result.perceptualDiff;
+          console.log(
+            `  [compare] ${result.comparePath}${pd ? ` (score=${pd.overallScore}/100, ssim=${pd.ssim}, edgeIoU=${pd.edgeIoU}, dE=${pd.paletteDeltaE})` : ''}`,
+          );
+        }
+        if (result.blueprintReport) {
+          console.log(
+            `  [blueprint] ${result.blueprintReport.pass ? 'PASS' : 'FAIL'} — ${result.blueprintReport.summary}`,
+          );
         }
         if (result.consoleErrors.length > 0) {
           console.log(`  Console errors: ${result.consoleErrors.length}`);

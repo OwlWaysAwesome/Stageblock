@@ -404,7 +404,11 @@ export type InspectViewName =
   | 'orbit-right'
   | 'eye-level'
   | 'closeup'
-  | 'sheet';
+  | 'sheet'
+  | 'depth'
+  | 'normals'
+  | 'albedo'
+  | 'roughness';
 
 export interface InspectViewCapture {
   view: InspectViewName;
@@ -414,6 +418,55 @@ export interface InspectViewCapture {
   bytes: number;
 }
 
+export interface InspectDefectCapture {
+  entity: string;
+  reason: 'floating' | 'overlap' | 'untextured';
+  path: string;
+  width: number;
+  height: number;
+  bytes: number;
+  camera?: {
+    position: [number, number, number];
+    target: [number, number, number];
+  };
+}
+
+export interface PerceptualDiffMetrics {
+  /** Windowed 8x8 structural similarity index in [0, 1] (1 = identical). */
+  ssim: number;
+  /** Sobel edge/silhouette Intersection-over-Union in [0, 1]. */
+  edgeIoU: number;
+  /** Quantized CIELAB color histogram distance (ΔE units; 0 = identical palette). */
+  paletteDeltaE: number;
+  /** Mean absolute luminance difference in [0, 1]. */
+  lumaDiffMean: number;
+  /** Mean absolute RGB channel difference in [0, 1]. */
+  rgbDiffMean: number;
+  /** Signed contrast span delta: hero (p95 - p5) minus reference (p95 - p5). */
+  contrastDelta: number;
+  heroLumaPercentiles?: { p5: number; p50: number; p95: number };
+  refLumaPercentiles?: { p5: number; p50: number; p95: number };
+  /** Composite perceptual similarity score in [0, 100]. */
+  overallScore: number;
+  width: number;
+  height: number;
+}
+
+export interface BlueprintCheckResult {
+  id: string;
+  pass: boolean;
+  expected: string;
+  actual: string;
+  message: string;
+}
+
+export interface BlueprintValidationReport {
+  pass: boolean;
+  subject: string;
+  checks: BlueprintCheckResult[];
+  summary: string;
+}
+
 export interface InspectResult {
   status: 'OK' | 'WARN' | 'FAIL';
   url: string;
@@ -421,8 +474,12 @@ export interface InspectResult {
   size: string;
   driver: 'playwright' | 'chrome-cdp';
   usedDeterministicStep: boolean;
+  reusedSession?: boolean;
   captures: InspectViewCapture[];
   comparePath?: string;
+  perceptualDiff?: PerceptualDiffMetrics;
+  blueprintReport?: BlueprintValidationReport;
+  defectCaptures?: InspectDefectCapture[];
   audit: Record<string, unknown> | null;
   consoleErrors: string[];
   pageErrors: string[];
@@ -574,3 +631,93 @@ export interface FetchGeoResult {
   demProvider: GeoDemGrid['provider'];
   warnings?: string[];
 }
+
+export type ImageProviderName = 'auto' | 'gemini' | 'openai' | 'http';
+
+export const IMAGE_PROVIDERS: readonly ImageProviderName[] = [
+  'auto',
+  'gemini',
+  'openai',
+  'http',
+] as const;
+
+export interface SyncBlockEntry {
+  name: string;
+  file: string;
+  status: 'in-sync' | 'updated' | 'added' | 'skipped';
+  reason?: string;
+  destPath: string;
+}
+
+export interface SyncBlocksResult {
+  status: 'OK' | 'WARN';
+  projectDir: string;
+  blocksDir: string;
+  registryDir: string;
+  cliVersion: string;
+  dryRun: boolean;
+  force: boolean;
+  inSync: string[];
+  updated: string[];
+  added: string[];
+  skipped: string[];
+  entries: SyncBlockEntry[];
+  basisTranscoderSynced: boolean;
+  configUpdated: boolean;
+  warnings?: string[];
+}
+
+export type ExportSceneFormat = 'bundle' | 'glb';
+
+export interface ExportManifestAssetEntry {
+  path: string;
+  bytes: number;
+  gzipBytes?: number;
+  type?: string;
+}
+
+export interface ExportSceneResult {
+  status: 'OK' | 'WARN';
+  format: ExportSceneFormat;
+  projectDir: string;
+  outPath: string;
+  manifestPath?: string;
+  totalBytes: number;
+  fileCount: number;
+  meshCount?: number;
+  triangles?: number;
+  assets?: ExportManifestAssetEntry[];
+  doctor?: DoctorResult;
+  warnings?: string[];
+}
+
+export interface CacheEntrySummary {
+  key: string;
+  namespace: string;
+  bytes: number;
+  fileCount: number;
+  createdAt?: string;
+  lastAccessedAt?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface CacheStatusResult {
+  status: 'OK';
+  cacheDir: string;
+  exists: boolean;
+  entryCount: number;
+  totalBytes: number;
+  totalMB: number;
+  namespaces: Record<string, { count: number; bytes: number }>;
+  entries: CacheEntrySummary[];
+}
+
+export interface CacheClearResult {
+  status: 'OK';
+  cacheDir: string;
+  removedEntries: number;
+  freedBytes: number;
+  freedMB: number;
+  namespace?: string;
+}
+

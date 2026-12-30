@@ -51,6 +51,92 @@ export interface DetectWebGpuOptions {
   powerPreference?: 'high-performance' | 'low-power';
 }
 
+export interface TslTriplanarOptions {
+  /** World-space texture tiling scale in repeats per meter (e.g. `0.5`). */
+  scale: number;
+  /** Blend sharpness exponent across X/Y/Z projections (default `4.0`). */
+  sharpness?: number;
+}
+
+export interface TslHeightBandOptions {
+  /** World-Y baseline in meters (e.g. water level or ground plane). */
+  level: number;
+  /** Height of the weathered/wet band above `level` in meters. */
+  height: number;
+  /** Tint color blended into the band (default `#2a2620`). */
+  tint?: THREE.ColorRepresentation;
+  /** Target roughness inside the band (default `0.16`). */
+  roughness?: number;
+  /** Softness of top transition in meters (default `0.35 * height`). */
+  falloff?: number;
+  /** Albedo darkening multiplier inside the band (default `0.58`). */
+  darken?: number;
+  /** Blend weight of `tint` over darkened albedo (default `0.4`). */
+  tintStrength?: number;
+}
+
+export interface TslMacroVariationOptions {
+  /** World-space FBM frequency in cycles per meter (default `0.14`). */
+  scale?: number;
+  /** Albedo modulation amplitude in `[0, 1]` (default `0.18`). */
+  strength?: number;
+  /** Roughness modulation amplitude (default `strength * 0.45`). */
+  roughnessJitter?: number;
+}
+
+export interface TslGroundContactAoOptions {
+  /** World-Y ground/deck plane elevation in meters. */
+  groundY: number;
+  /** Vertical falloff height in meters (default `0.45`). */
+  height?: number;
+  /** Peak ambient occlusion darkening strength `[0, 0.85]` at `worldY == groundY` (default `0.52`). */
+  strength?: number;
+}
+
+export interface TslEdgeWearOptions {
+  /** Edge highlight/patina strength `[0, 0.5]` (default `0.18`). */
+  strength?: number;
+  /** Roughness reduction on worn edges (default `0.14`). */
+  roughnessReduction?: number;
+  /** Optional worn-edge tint (default `#d9d4c8`). */
+  tint?: THREE.ColorRepresentation;
+}
+
+export interface TslRainStreaksOptions {
+  /** Vertical mineral / rainwater streak intensity `[0, 0.65]` (default `0.22`). */
+  strength?: number;
+  /** Horizontal streak frequency in cycles per meter (default `2.6`). */
+  scale?: number;
+  /** Rainwater/rust streak tint (default `#4b3d30`). */
+  tint?: THREE.ColorRepresentation;
+}
+
+export interface TslSunBleachOptions {
+  /** Upward-facing UV sun-bleach / salt-chalk fade intensity `[0, 0.65]` (default `0.18`). */
+  strength?: number;
+  /** Bleached dusty/sun-faded tint (default `#d8d2c6`). */
+  tint?: THREE.ColorRepresentation;
+  /** Extra matte roughness added on bleached surfaces (default `0.12`). */
+  roughnessBoost?: number;
+}
+
+export interface TslAerialMistOptions {
+  /** Enable distance/height aerial perspective mist (default `true` when object provided). */
+  enabled?: boolean;
+  /** Mist horizon color (default `#c8d8e8`). */
+  color?: THREE.ColorRepresentation;
+  /** Exponential distance density (default `0.008`). */
+  density?: number;
+  /** Distance (meters) where mist begins ramping in (default `18`). */
+  startDistance?: number;
+  /** Height attenuation falloff scale in meters (default `24`). */
+  heightFalloff?: number;
+  /** World-Y base altitude for height fog density (default `0`). */
+  baseHeight?: number;
+  /** Maximum mist blend factor `[0, 1]` (default `0.85`). */
+  maxOpacity?: number;
+}
+
 export interface TslPbrMaterialOptions {
   /** Base albedo color (default `0xc8c2b8`). */
   color?: THREE.ColorRepresentation;
@@ -80,6 +166,22 @@ export interface TslPbrMaterialOptions {
   roughnessMap?: THREE.Texture | null;
   /** Optional ambient occlusion map. */
   aoMap?: THREE.Texture | null;
+  /** Optional world-space 3-axis triplanar texture projection. */
+  triplanar?: TslTriplanarOptions;
+  /** Optional height-band wetness / capillary darkening / splash band. */
+  heightBand?: TslHeightBandOptions;
+  /** Optional 3D procedural value-noise FBM macro breakup. */
+  macroVariation?: TslMacroVariationOptions;
+  /** Optional analytical ground-contact crevice AO darkening near `groundY`. */
+  groundContactAo?: TslGroundContactAoOptions;
+  /** Optional curvature / grazing edge wear patina. */
+  edgeWear?: TslEdgeWearOptions;
+  /** Optional vertical rainwater / mineral drip streaks on vertical faces. */
+  rainStreaks?: TslRainStreaksOptions;
+  /** Optional upward-facing UV sun-bleaching & salt chalking patina. */
+  sunBleach?: TslSunBleachOptions;
+  /** Optional aerial perspective distance & height mist coupling. */
+  aerialMist?: TslAerialMistOptions;
   /** Construct `MeshPhysicalNodeMaterial` instead of `MeshStandardNodeMaterial`. */
   physical?: boolean;
   clearcoat?: number;
@@ -101,9 +203,62 @@ export interface TslMaterialResult {
     slopeTint: { value: THREE.Color };
     weatheringStrength: { value: number };
     baseRoughness: { value: number };
+    aerialMistColor?: { value: THREE.Color };
+    aerialMistDensity?: { value: number };
   };
+  /** Names of active TSL weathering features compiled into this material graph. */
+  features?: string[];
   setSlopeTint(tint: THREE.ColorRepresentation): void;
   setWeatheringStrength(strength: number): void;
+  setAerialMist?(opts: Partial<Pick<TslAerialMistOptions, 'color' | 'density'>>): void;
+  dispose(): void;
+}
+
+export interface TslPostProcessingBloomOptions {
+  enabled?: boolean;
+  /** Bloom intensity multiplier (default `0.35`). */
+  strength?: number;
+  /** Bloom kernel radius (default `0.4`). */
+  radius?: number;
+  /** Luminance threshold for bloom extraction (default `0.85`). */
+  threshold?: number;
+}
+
+export interface TslPostProcessingGradingOptions {
+  /** Contrast multiplier around mid-gray `0.5` (default `1.0`). */
+  contrast?: number;
+  /** Saturation multiplier (`0` = grayscale, `1` = neutral, default `1.0`). */
+  saturation?: number;
+  /** Color lift/tint multiplier (default `#ffffff`). */
+  tint?: THREE.ColorRepresentation;
+  /** Warm/cool temperature shift in `[-1, 1]` (default `0`). */
+  temperature?: number;
+}
+
+export interface TslPostProcessingOptions {
+  /** Linear exposure multiplier applied in post (default `1.0`). */
+  exposure?: number;
+  /** Vignette darkening intensity `[0, 1]` (default `0`). */
+  vignette?: number;
+  /** Vignette falloff smoothness `[0.1, 1]` (default `0.45`). */
+  vignetteSmoothness?: number;
+  /** Optional TSL bloom configuration (`true` uses calibrated defaults). */
+  bloom?: boolean | TslPostProcessingBloomOptions;
+  /** Optional color grading controls. */
+  grading?: TslPostProcessingGradingOptions;
+}
+
+export interface TslPostProcessingHandle {
+  postProcessing: WebGpuPostProcessingLike;
+  /** Active stages wired into the TSL output graph (e.g. `['pass', 'bloom', 'exposure', 'grading', 'vignette']`). */
+  stages: string[];
+  /** Whether a clean fallback to plain `pass(scene, camera)` occurred. */
+  usedFallback: boolean;
+  setExposure(exposure: number): void;
+  setVignette(vignette: number): void;
+  setBloomStrength(strength: number): void;
+  render(): void;
+  renderAsync(): Promise<void>;
   dispose(): void;
 }
 
@@ -179,8 +334,8 @@ export interface WebGpuStageOptions extends StageOptions {
   powerPreference?: 'high-performance' | 'low-power';
   /** Antialias for `WebGPURenderer` (default `true`). */
   antialias?: boolean;
-  /** Enable `PostProcessing` + `pass(scene, camera)` on WebGPU (default `true`). */
-  postProcessing?: boolean;
+  /** Enable `PostProcessing` / `RenderPipeline` + `pass(scene, camera)` on WebGPU (default `true`; pass options object for bloom/exposure/grading/vignette). */
+  postProcessing?: boolean | TslPostProcessingOptions;
   /** Optional navigator override for capability detection (useful in unit tests). */
   navigator?: NavigatorWithGpuLike;
   /** Optional pre-computed capability report. */
@@ -214,27 +369,69 @@ export interface WebGpuDirectorOptions {
 // Structural shapes for dynamic `three/webgpu` & `three/tsl` imports so
 // compilation remains resilient across `three@0.174.0` through `three@latest`.
 interface TslNodeLike {
+  x: TslNodeLike;
   y: TslNodeLike;
+  z: TslNodeLike;
+  a: TslNodeLike;
+  xy: TslNodeLike;
+  xz: TslNodeLike;
+  zy: TslNodeLike;
   rgb: TslNodeLike;
   mul(other: unknown): TslNodeLike;
   add(other: unknown): TslNodeLike;
+  sub(other: unknown): TslNodeLike;
+  div(other: unknown): TslNodeLike;
+  max(other: unknown): TslNodeLike;
+  min(other: unknown): TslNodeLike;
+  pow(other: unknown): TslNodeLike;
+  abs(): TslNodeLike;
   clamp(min: unknown, max: unknown): TslNodeLike;
+  normalize?(): TslNodeLike;
 }
 
 interface TslUniformLike<T> {
   value: T;
 }
 
+interface TslBloomNodeLike extends TslNodeLike {
+  strength?: TslUniformLike<number>;
+}
+
+type TslBloomFnLike = (
+  node: unknown,
+  strength?: number,
+  radius?: number,
+  threshold?: number,
+) => TslBloomNodeLike;
+
 interface TslModuleLike {
   Fn: (cb: () => TslNodeLike) => () => TslNodeLike;
   positionWorld: TslNodeLike;
   normalWorld: TslNodeLike;
+  cameraPosition?: TslNodeLike;
+  screenUV?: TslNodeLike;
   smoothstep: (edge0: unknown, edge1: unknown, x: unknown) => TslNodeLike;
   mix: (x: unknown, y: unknown, a: unknown) => TslNodeLike;
   color: (c: THREE.ColorRepresentation) => TslNodeLike;
   float: (v: number) => TslNodeLike;
+  vec2?: (x: unknown, y: unknown) => TslNodeLike;
+  vec3?: (x: unknown, y: unknown, z: unknown) => TslNodeLike;
+  vec4?: (x: unknown, y?: unknown, z?: unknown, w?: unknown) => TslNodeLike;
   uniform: <T>(value: T) => TslUniformLike<T> & TslNodeLike;
-  texture?: (tex: THREE.Texture) => TslNodeLike;
+  texture?: (tex: THREE.Texture, uv?: unknown) => TslNodeLike;
+  abs?: (x: unknown) => TslNodeLike;
+  pow?: (x: unknown, y: unknown) => TslNodeLike;
+  max?: (x: unknown, y: unknown) => TslNodeLike;
+  min?: (x: unknown, y: unknown) => TslNodeLike;
+  floor?: (x: unknown) => TslNodeLike;
+  fract?: (x: unknown) => TslNodeLike;
+  dot?: (a: unknown, b: unknown) => TslNodeLike;
+  exp?: (x: unknown) => TslNodeLike;
+  length?: (x: unknown) => TslNodeLike;
+  normalize?: (x: unknown) => TslNodeLike;
+  fwidth?: (x: unknown) => TslNodeLike;
+  mx_noise_float?: (p: unknown) => TslNodeLike;
+  bloom?: TslBloomFnLike;
   pass?: (
     scene: THREE.Scene,
     camera: THREE.Camera,
@@ -246,6 +443,8 @@ interface TslModuleLike {
 interface NodeMaterialLike extends THREE.Material {
   colorNode: unknown;
   roughnessNode: unknown;
+  aoNode?: unknown;
+  emissiveNode?: unknown;
   map?: THREE.Texture | null;
   normalMap?: THREE.Texture | null;
   roughnessMap?: THREE.Texture | null;
@@ -287,6 +486,83 @@ const ROLE_COLORS: Record<string, number> = {
   collider: 0xf87171,
   atmosphere: 0xc084fc,
 };
+
+function ensureTslRepeatWrapping(tex: THREE.Texture | null | undefined): void {
+  if (!tex) return;
+  if (tex.wrapS !== THREE.RepeatWrapping || tex.wrapT !== THREE.RepeatWrapping) {
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    if (tex.image) {
+      tex.needsUpdate = true;
+    }
+  }
+}
+
+function tslNormalize(tsl: TslModuleLike, v: TslNodeLike): TslNodeLike {
+  if (typeof tsl.normalize === 'function') return tsl.normalize(v);
+  if (typeof v.normalize === 'function') return v.normalize();
+  return v;
+}
+
+function tslAbs(tsl: TslModuleLike, v: TslNodeLike): TslNodeLike {
+  return typeof tsl.abs === 'function' ? tsl.abs(v) : v.abs();
+}
+
+function buildTslValueNoise3(tsl: TslModuleLike): (p: TslNodeLike) => TslNodeLike {
+  const hasPureOps =
+    typeof tsl.floor === 'function' &&
+    typeof tsl.fract === 'function' &&
+    typeof tsl.dot === 'function' &&
+    typeof tsl.vec3 === 'function';
+
+  if (!hasPureOps) {
+    if (typeof tsl.mx_noise_float === 'function') {
+      return (p) => tsl.mx_noise_float!(p).mul(0.5).add(0.5).clamp(0, 1);
+    }
+    return () => tsl.float(0.5);
+  }
+
+  const hash31 = (p: TslNodeLike): TslNodeLike => {
+    const p1 = tsl.fract!(p.mul(0.1031));
+    const p1Yzx = tsl.vec3!(p1.y, p1.z, p1.x).add(33.33);
+    const p2 = p1.add(tsl.dot!(p1, p1Yzx));
+    return tsl.fract!(p2.x.add(p2.y).mul(p2.z));
+  };
+
+  return (p: TslNodeLike): TslNodeLike => {
+    const i = tsl.floor!(p);
+    const fRaw = tsl.fract!(p);
+    const f = fRaw.mul(fRaw).mul(tsl.vec3!(3.0, 3.0, 3.0).sub(fRaw.mul(2.0)));
+    const n000 = hash31(i);
+    const n100 = hash31(i.add(tsl.vec3!(1, 0, 0)));
+    const n010 = hash31(i.add(tsl.vec3!(0, 1, 0)));
+    const n110 = hash31(i.add(tsl.vec3!(1, 1, 0)));
+    const n001 = hash31(i.add(tsl.vec3!(0, 0, 1)));
+    const n101 = hash31(i.add(tsl.vec3!(1, 0, 1)));
+    const n011 = hash31(i.add(tsl.vec3!(0, 1, 1)));
+    const n111 = hash31(i.add(tsl.vec3!(1, 1, 1)));
+    const nx00 = tsl.mix(n000, n100, f.x);
+    const nx10 = tsl.mix(n010, n110, f.x);
+    const nx01 = tsl.mix(n001, n101, f.x);
+    const nx11 = tsl.mix(n011, n111, f.x);
+    const nxy0 = tsl.mix(nx00, nx10, f.y);
+    const nxy1 = tsl.mix(nx01, nx11, f.y);
+    return tsl.mix(nxy0, nxy1, f.z);
+  };
+}
+
+function buildTslFbm3Fast(
+  tsl: TslModuleLike,
+  noise3: (p: TslNodeLike) => TslNodeLike,
+): (p: TslNodeLike) => TslNodeLike {
+  return (p: TslNodeLike): TslNodeLike => {
+    const v0 = noise3(p);
+    const offset =
+      typeof tsl.vec3 === 'function' ? tsl.vec3(17.1, 31.7, 11.3) : tsl.float(17.1);
+    const v1 = noise3(p.mul(2.03).add(offset));
+    return v0.mul(0.6667).add(v1.mul(0.3333));
+  };
+}
 
 function detectWebGL2Support(): boolean {
   if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
@@ -414,7 +690,9 @@ export async function detectWebGpuCapability(
 
 /**
  * Construct a TSL-driven `MeshStandardNodeMaterial` or `MeshPhysicalNodeMaterial`
- * with world-space slope & elevation weathering and runtime uniform setters.
+ * with full Stageblock weathering parity (`triplanar`, `heightBand`, `macroVariation`,
+ * `groundContactAo`, `edgeWear`, `rainStreaks`, `sunBleach`, `aerialMist`, plus
+ * world-space slope & elevation blending) and runtime uniform setters.
  * Lazily imports `three/webgpu` and `three/tsl` so WebGL2/Node CPU paths pay zero cost.
  */
 export async function createTslPbrMaterial(
@@ -451,14 +729,177 @@ export async function createTslPbrMaterial(
     Number.isFinite(opts.weatheringMaxHeight) ? opts.weatheringMaxHeight! : 18,
   );
 
+  const hasTriplanar = Boolean(opts.triplanar);
+  const hasHeightBand = Boolean(opts.heightBand);
+  const hasMacro = Boolean(opts.macroVariation);
+  const hasGroundContactAo = Boolean(opts.groundContactAo);
+  const hasEdgeWear = Boolean(opts.edgeWear);
+  const hasRainStreaks = Boolean(opts.rainStreaks);
+  const hasSunBleach = Boolean(opts.sunBleach);
+  const hasAerialMist = Boolean(opts.aerialMist && opts.aerialMist.enabled !== false);
+
+  if (hasTriplanar) {
+    ensureTslRepeatWrapping(opts.map);
+    ensureTslRepeatWrapping(opts.normalMap);
+    ensureTslRepeatWrapping(opts.roughnessMap);
+    ensureTslRepeatWrapping(opts.aoMap);
+  }
+
+  const features: string[] = ['slope'];
+  if (hasTriplanar) features.push('triplanar');
+  if (hasHeightBand) features.push('heightBand');
+  if (hasMacro) features.push('macroVariation');
+  if (hasGroundContactAo) features.push('groundContactAo');
+  if (hasEdgeWear) features.push('edgeWear');
+  if (hasRainStreaks) features.push('rainStreaks');
+  if (hasSunBleach) features.push('sunBleach');
+  if (hasAerialMist) features.push('aerialMist');
+
   const uBaseColor = tsl.uniform(baseColor);
   const uSlopeTint = tsl.uniform(slopeTint);
   const uWeatheringStrength = tsl.uniform(weatheringStrength);
   const uBaseRoughness = tsl.uniform(baseRoughness);
   const uWeatheredBoost = tsl.uniform(weatheredBoost);
 
+  const uTriScale = opts.triplanar
+    ? tsl.uniform(Math.max(opts.triplanar.scale, 1e-4))
+    : null;
+  const uTriSharpness = opts.triplanar
+    ? tsl.uniform(Math.max(opts.triplanar.sharpness ?? 4.0, 0.5))
+    : null;
+
+  const bandHeightVal = opts.heightBand ? Math.max(opts.heightBand.height, 0.01) : 1.0;
+  const uBandLevel = opts.heightBand ? tsl.uniform(opts.heightBand.level) : null;
+  const uBandHeight = opts.heightBand ? tsl.uniform(bandHeightVal) : null;
+  const uBandFalloff = opts.heightBand
+    ? tsl.uniform(Math.max(opts.heightBand.falloff ?? bandHeightVal * 0.35, 0.005))
+    : null;
+  const uBandTint = opts.heightBand
+    ? tsl.uniform(new THREE.Color(opts.heightBand.tint ?? '#2a2620'))
+    : null;
+  const uBandRoughness = opts.heightBand
+    ? tsl.uniform(clampFinite(opts.heightBand.roughness, 0.16, 0.04, 1.0))
+    : null;
+  const uBandDarken = opts.heightBand
+    ? tsl.uniform(clampFinite(opts.heightBand.darken, 0.58, 0.05, 2.0))
+    : null;
+  const uBandTintStrength = opts.heightBand
+    ? tsl.uniform(clampFinite(opts.heightBand.tintStrength, 0.4, 0.0, 1.0))
+    : null;
+
+  const macroStrVal = opts.macroVariation
+    ? clampFinite(opts.macroVariation.strength, 0.18, 0, 1)
+    : 0;
+  const uMacroScale = opts.macroVariation
+    ? tsl.uniform(Math.max(opts.macroVariation.scale ?? 0.14, 1e-4))
+    : null;
+  const uMacroStrength = opts.macroVariation ? tsl.uniform(macroStrVal) : null;
+  const uMacroRoughJitter = opts.macroVariation
+    ? tsl.uniform(clampFinite(opts.macroVariation.roughnessJitter, macroStrVal * 0.45, 0, 0.6))
+    : null;
+
+  const uGroundAoY = opts.groundContactAo ? tsl.uniform(opts.groundContactAo.groundY) : null;
+  const uGroundAoHeight = opts.groundContactAo
+    ? tsl.uniform(Math.max(0.05, opts.groundContactAo.height ?? 0.45))
+    : null;
+  const uGroundAoStrength = opts.groundContactAo
+    ? tsl.uniform(clampFinite(opts.groundContactAo.strength, 0.52, 0, 0.85))
+    : null;
+
+  const uEdgeWearStrength = opts.edgeWear
+    ? tsl.uniform(clampFinite(opts.edgeWear.strength, 0.18, 0, 0.5))
+    : null;
+  const uEdgeWearRoughRed = opts.edgeWear
+    ? tsl.uniform(clampFinite(opts.edgeWear.roughnessReduction, 0.14, 0, 0.5))
+    : null;
+  const uEdgeWearTint = opts.edgeWear
+    ? tsl.uniform(new THREE.Color(opts.edgeWear.tint ?? '#d9d4c8'))
+    : null;
+
+  const uRainStrength = opts.rainStreaks
+    ? tsl.uniform(clampFinite(opts.rainStreaks.strength, 0.22, 0, 0.65))
+    : null;
+  const uRainScale = opts.rainStreaks
+    ? tsl.uniform(Math.max(0.2, opts.rainStreaks.scale ?? 2.6))
+    : null;
+  const uRainTint = opts.rainStreaks
+    ? tsl.uniform(new THREE.Color(opts.rainStreaks.tint ?? '#4b3d30'))
+    : null;
+
+  const uBleachStrength = opts.sunBleach
+    ? tsl.uniform(clampFinite(opts.sunBleach.strength, 0.18, 0, 0.65))
+    : null;
+  const uBleachTint = opts.sunBleach
+    ? tsl.uniform(new THREE.Color(opts.sunBleach.tint ?? '#d8d2c6'))
+    : null;
+  const uBleachRough = opts.sunBleach
+    ? tsl.uniform(clampFinite(opts.sunBleach.roughnessBoost, 0.12, 0, 0.45))
+    : null;
+
+  const uMistColor = hasAerialMist
+    ? tsl.uniform(new THREE.Color(opts.aerialMist!.color ?? '#c8d8e8'))
+    : null;
+  const uMistDensity = hasAerialMist
+    ? tsl.uniform(clampFinite(opts.aerialMist!.density, 0.008, 0, 0.5))
+    : null;
+  const uMistStart = hasAerialMist
+    ? tsl.uniform(Math.max(0, opts.aerialMist!.startDistance ?? 18))
+    : null;
+  const uMistHeightFalloff = hasAerialMist
+    ? tsl.uniform(Math.max(0.5, opts.aerialMist!.heightFalloff ?? 24))
+    : null;
+  const uMistBaseHeight = hasAerialMist
+    ? tsl.uniform(opts.aerialMist!.baseHeight ?? 0)
+    : null;
+  const uMistMaxOpacity = hasAerialMist
+    ? tsl.uniform(clampFinite(opts.aerialMist!.maxOpacity, 0.85, 0, 1))
+    : null;
+
+  const noise3 = buildTslValueNoise3(tsl);
+  const fbm3Fast = buildTslFbm3Fast(tsl, noise3);
+
+  const computeTriplanarWeights = (normW: TslNodeLike): TslNodeLike => {
+    const sharp = uTriSharpness ?? tsl.float(4.0);
+    const nAbs = tslAbs(tsl, normW).max(0.0001);
+    const wPow =
+      typeof tsl.pow === 'function' && typeof tsl.vec3 === 'function'
+        ? tsl.pow(nAbs, tsl.vec3(sharp, sharp, sharp))
+        : nAbs.pow(sharp);
+    const wSum = wPow.x.add(wPow.y).add(wPow.z).max(0.0001);
+    return wPow.div(wSum);
+  };
+
+  const sampleTextureSmart = (tex: THREE.Texture): TslNodeLike => {
+    if (typeof tsl.texture !== 'function') {
+      return tsl.color(0xffffff);
+    }
+    if (!hasTriplanar || !uTriScale) {
+      return tsl.texture(tex);
+    }
+    const posW = tsl.positionWorld;
+    const normW = tslNormalize(tsl, tsl.normalWorld);
+    const weights = computeTriplanarWeights(normW);
+    const uvX =
+      typeof tsl.vec2 === 'function'
+        ? tsl.vec2(posW.z, posW.y).mul(uTriScale)
+        : posW.zy.mul(uTriScale);
+    const uvY =
+      typeof tsl.vec2 === 'function'
+        ? tsl.vec2(posW.x, posW.z).mul(uTriScale)
+        : posW.xz.mul(uTriScale);
+    const uvZ =
+      typeof tsl.vec2 === 'function'
+        ? tsl.vec2(posW.x, posW.y).mul(uTriScale)
+        : posW.xy.mul(uTriScale);
+    const sx = tsl.texture(tex, uvX);
+    const sy = tsl.texture(tex, uvY);
+    const sz = tsl.texture(tex, uvZ);
+    return sx.mul(weights.x).add(sy.mul(weights.y)).add(sz.mul(weights.z));
+  };
+
   const computeWeatherMask = tsl.Fn(() => {
-    const slopeFactor = tsl.smoothstep(tsl.float(slopeMin), tsl.float(slopeMax), tsl.normalWorld.y);
+    const normW = tslNormalize(tsl, tsl.normalWorld);
+    const slopeFactor = tsl.smoothstep(tsl.float(slopeMin), tsl.float(slopeMax), normW.y);
     const heightFactor = tsl.smoothstep(
       tsl.float(minHeight),
       tsl.float(maxHeight),
@@ -467,24 +908,201 @@ export async function createTslPbrMaterial(
     return slopeFactor.mul(heightFactor).mul(uWeatheringStrength).clamp(0, 1);
   });
 
+  const computeMacroDelta = (): TslNodeLike => {
+    const val = fbm3Fast(tsl.positionWorld.mul(uMacroScale!));
+    return val.sub(0.5).mul(2.0);
+  };
+
+  const computeEdgeWearMask = (): TslNodeLike => {
+    const normW = tslNormalize(tsl, tsl.normalWorld);
+    let curv: TslNodeLike;
+    if (typeof tsl.fwidth === 'function' && typeof tsl.length === 'function') {
+      curv = tsl.length(tsl.fwidth(normW)).mul(2.4).clamp(0.0, 1.0);
+    } else if (tsl.cameraPosition && typeof tsl.dot === 'function') {
+      const viewW = tslNormalize(tsl, tsl.cameraPosition.sub(tsl.positionWorld));
+      const grazing = tsl.float(1.0).sub(tslAbs(tsl, tsl.dot(normW, viewW))).clamp(0.0, 1.0);
+      curv = grazing.mul(grazing);
+    } else {
+      curv = tsl.float(0.35);
+    }
+    const edgeNoise = noise3(tsl.positionWorld.mul(3.2));
+    return tsl.smoothstep(tsl.float(0.16), tsl.float(0.72), curv.mul(edgeNoise.mul(0.8).add(0.6)));
+  };
+
+  const computeBleachMask = (): TslNodeLike => {
+    const normW = tslNormalize(tsl, tsl.normalWorld);
+    const bleachUp = tsl.smoothstep(tsl.float(0.42), tsl.float(0.92), normW.y);
+    const offset =
+      typeof tsl.vec3 === 'function' ? tsl.vec3(5.2, 1.7, 8.9) : tsl.float(5.2);
+    const bleachN = noise3(tsl.positionWorld.mul(1.15).add(offset)).mul(0.45).add(0.55);
+    return bleachUp.mul(bleachN).mul(uBleachStrength!).clamp(0.0, 1.0);
+  };
+
+  const computeRainMask = (): TslNodeLike => {
+    const normW = tslNormalize(tsl, tsl.normalWorld);
+    const rainVert = tsl
+      .float(1.0)
+      .sub(tsl.smoothstep(tsl.float(0.35), tsl.float(0.75), tslAbs(tsl, normW.y)));
+    const posW = tsl.positionWorld;
+    const rainP =
+      typeof tsl.vec3 === 'function'
+        ? tsl.vec3(
+            posW.x.mul(uRainScale!),
+            posW.y.mul(uRainScale!.mul(0.16)),
+            posW.z.mul(uRainScale!),
+          )
+        : posW.mul(uRainScale!);
+    const rainF = fbm3Fast(rainP);
+    return tsl
+      .smoothstep(tsl.float(0.54), tsl.float(0.84), rainF)
+      .mul(rainVert)
+      .mul(uRainStrength!)
+      .clamp(0.0, 1.0);
+  };
+
+  const computeHeightBandMask = (): TslNodeLike => {
+    const falloffNoiseAmp = uBandFalloff!.mul(0.65).min(0.16);
+    const bandNoise = fbm3Fast(tsl.positionWorld.mul(1.35)).sub(0.5).mul(falloffNoiseAmp);
+    const relY = tsl.positionWorld.y.add(bandNoise).sub(uBandLevel!);
+    return tsl
+      .float(1.0)
+      .sub(
+        tsl.smoothstep(
+          uBandHeight!.sub(uBandFalloff!),
+          uBandHeight!.add(uBandFalloff!.mul(0.25)),
+          relY,
+        ),
+      )
+      .clamp(0.0, 1.0);
+  };
+
+  const computeMistFactor = (): TslNodeLike => {
+    if (
+      !hasAerialMist ||
+      !tsl.cameraPosition ||
+      typeof tsl.length !== 'function' ||
+      typeof tsl.exp !== 'function'
+    ) {
+      return tsl.float(0.0);
+    }
+    const camDist = tsl.length(tsl.cameraPosition.sub(tsl.positionWorld));
+    const effDist = camDist.sub(uMistStart!).max(0.0);
+    const heightRel = tsl.positionWorld.y.sub(uMistBaseHeight!).max(0.0);
+    const heightAtten = tsl.exp(heightRel.mul(-1.0).div(uMistHeightFalloff!));
+    const rawMist = tsl.float(1.0).sub(tsl.exp(effDist.mul(uMistDensity!).mul(heightAtten).mul(-1.0)));
+    return rawMist.mul(uMistMaxOpacity!).clamp(0.0, 1.0);
+  };
+
   const colorNode = tsl.Fn(() => {
     const mask = computeWeatherMask();
     const whiteTint = tsl.color(0xffffff);
-    const tintedBase =
+    let col =
       opts.map && typeof tsl.texture === 'function'
-        ? tsl.texture(opts.map).rgb.mul(uBaseColor).mul(whiteTint)
+        ? sampleTextureSmart(opts.map).rgb.mul(uBaseColor).mul(whiteTint)
         : uBaseColor.mul(whiteTint);
-    return tsl.mix(tintedBase, uSlopeTint, mask);
+
+    if (hasMacro && uMacroStrength) {
+      const macroDelta = computeMacroDelta();
+      col = col.mul(macroDelta.mul(uMacroStrength).add(1.0).clamp(0.25, 1.75));
+    }
+
+    if (hasEdgeWear && uEdgeWearStrength && uEdgeWearTint) {
+      const edgeMask = computeEdgeWearMask();
+      col = tsl.mix(col, uEdgeWearTint, edgeMask.mul(uEdgeWearStrength));
+    }
+
+    if (hasSunBleach && uBleachTint) {
+      const bleachMask = computeBleachMask();
+      col = tsl.mix(col, uBleachTint, bleachMask);
+    }
+
+    if (hasRainStreaks && uRainTint) {
+      const rainMask = computeRainMask();
+      col = tsl.mix(col, col.mul(uRainTint).mul(1.4), rainMask);
+    }
+
+    col = tsl.mix(col, uSlopeTint, mask);
+
+    if (hasHeightBand && uBandDarken && uBandTint && uBandTintStrength) {
+      const bandMask = computeHeightBandMask();
+      const bandAlbedo = tsl.mix(col.mul(uBandDarken), uBandTint, uBandTintStrength);
+      col = tsl.mix(col, bandAlbedo, bandMask);
+    }
+
+    if (hasAerialMist && uMistColor) {
+      const mistFactor = computeMistFactor();
+      col = tsl.mix(col, uMistColor, mistFactor);
+    }
+
+    return col;
   })();
 
   const roughnessNode = tsl.Fn(() => {
     const mask = computeWeatherMask();
-    const baseR =
+    let rough =
       opts.roughnessMap && typeof tsl.texture === 'function'
-        ? tsl.texture(opts.roughnessMap).y.mul(uBaseRoughness)
+        ? sampleTextureSmart(opts.roughnessMap).y.mul(uBaseRoughness)
         : uBaseRoughness;
-    return baseR.add(mask.mul(uWeatheredBoost)).clamp(0.04, 1.0);
+
+    if (hasMacro && uMacroRoughJitter) {
+      const macroDelta = computeMacroDelta();
+      rough = rough.add(macroDelta.mul(uMacroRoughJitter)).clamp(0.04, 1.0);
+    }
+
+    if (hasEdgeWear && uEdgeWearRoughRed) {
+      const edgeMask = computeEdgeWearMask();
+      rough = rough.sub(edgeMask.mul(uEdgeWearRoughRed)).clamp(0.12, 1.0);
+    }
+
+    if (hasSunBleach && uBleachRough) {
+      const bleachMask = computeBleachMask();
+      rough = rough.add(bleachMask.mul(uBleachRough)).clamp(0.08, 1.0);
+    }
+
+    if (hasRainStreaks) {
+      const rainMask = computeRainMask();
+      rough = rough.sub(rainMask.mul(0.12)).clamp(0.15, 1.0);
+    }
+
+    rough = rough.add(mask.mul(uWeatheredBoost)).clamp(0.04, 1.0);
+
+    if (hasHeightBand && uBandRoughness) {
+      const bandMask = computeHeightBandMask();
+      rough = tsl.mix(rough, uBandRoughness, bandMask).clamp(0.04, 1.0);
+    }
+
+    return rough;
   })();
+
+  const needsAoNode = hasGroundContactAo || (hasTriplanar && Boolean(opts.aoMap));
+  const aoNode = needsAoNode
+    ? tsl.Fn(() => {
+        let ao =
+          opts.aoMap && typeof tsl.texture === 'function'
+            ? sampleTextureSmart(opts.aoMap).x
+            : tsl.float(1.0);
+        if (hasGroundContactAo && uGroundAoY && uGroundAoHeight && uGroundAoStrength) {
+          const groundDist = tsl.positionWorld.y.sub(uGroundAoY).max(0.0);
+          const groundMask = tsl
+            .float(1.0)
+            .sub(tsl.smoothstep(tsl.float(0.0), uGroundAoHeight, groundDist));
+          const groundAo = tsl
+            .float(1.0)
+            .sub(groundMask.mul(groundMask).mul(uGroundAoStrength))
+            .clamp(0.15, 1.0);
+          ao = ao.mul(groundAo);
+        }
+        return ao.clamp(0.0, 1.0);
+      })()
+    : null;
+
+  const emissiveNode =
+    hasAerialMist && uMistColor
+      ? tsl.Fn(() => {
+          const mistFactor = computeMistFactor();
+          return uMistColor.mul(mistFactor.mul(0.35));
+        })()
+      : null;
 
   const usePhysical =
     opts.physical === true ||
@@ -520,8 +1138,15 @@ export async function createTslPbrMaterial(
 
   material.colorNode = colorNode;
   material.roughnessNode = roughnessNode;
+  if (aoNode) {
+    material.aoNode = aoNode;
+  } else if (opts.aoMap !== undefined) {
+    material.aoMap = opts.aoMap;
+  }
+  if (emissiveNode) {
+    material.emissiveNode = emissiveNode;
+  }
   if (opts.normalMap !== undefined) material.normalMap = opts.normalMap;
-  if (opts.aoMap !== undefined) material.aoMap = opts.aoMap;
 
   return {
     material,
@@ -531,7 +1156,10 @@ export async function createTslPbrMaterial(
       slopeTint: uSlopeTint,
       weatheringStrength: uWeatheringStrength,
       baseRoughness: uBaseRoughness,
+      ...(uMistColor ? { aerialMistColor: uMistColor } : {}),
+      ...(uMistDensity ? { aerialMistDensity: uMistDensity } : {}),
     },
+    features,
     setSlopeTint(tint: THREE.ColorRepresentation): void {
       uSlopeTint.value.set(tint);
     },
@@ -539,8 +1167,213 @@ export async function createTslPbrMaterial(
       if (!Number.isFinite(strength)) return;
       uWeatheringStrength.value = THREE.MathUtils.clamp(strength, 0, 1);
     },
+    setAerialMist(mistOpts: Partial<Pick<TslAerialMistOptions, 'color' | 'density'>>): void {
+      if (mistOpts.color !== undefined && uMistColor) {
+        uMistColor.value.set(mistOpts.color);
+      }
+      if (mistOpts.density !== undefined && Number.isFinite(mistOpts.density) && uMistDensity) {
+        uMistDensity.value = THREE.MathUtils.clamp(mistOpts.density, 0, 0.5);
+      }
+    },
     dispose(): void {
       material.dispose();
+    },
+  };
+}
+
+/**
+ * Create a TSL `PostProcessing` / `RenderPipeline` graph backed by `pass(scene, camera)`
+ * with optional bloom, exposure, color grading, and vignette nodes.
+ * Gracefully falls back to raw `pass(scene, camera)` on older `three@0.174.0` builds
+ * if optional TSL display nodes are unavailable.
+ */
+export async function createTslPostProcessing(
+  renderer: WebGpuRendererLike,
+  scene: THREE.Scene,
+  camera: THREE.Camera,
+  opts: TslPostProcessingOptions = {},
+): Promise<TslPostProcessingHandle | null> {
+  const [webgpuRaw, tslRaw] = await Promise.all([
+    import('three/webgpu'),
+    import('three/tsl'),
+  ]);
+  const webgpu = webgpuRaw as unknown as WebGpuModuleLike;
+  const tsl = tslRaw as unknown as TslModuleLike;
+
+  if (typeof tsl.pass !== 'function') return null;
+  const PostProcCtor = webgpu.RenderPipeline ?? webgpu.PostProcessing;
+  if (typeof PostProcCtor !== 'function') return null;
+
+  const pp = new PostProcCtor(renderer);
+  const scenePass = tsl.pass(scene, camera);
+  const scenePassColor = (
+    typeof scenePass?.getTextureNode === 'function'
+      ? scenePass.getTextureNode('output')
+      : scenePass
+  ) as TslNodeLike;
+
+  const exposureInit =
+    opts.exposure !== undefined && Number.isFinite(opts.exposure)
+      ? Math.max(0, opts.exposure)
+      : 1.0;
+  const vignetteInit =
+    opts.vignette !== undefined && Number.isFinite(opts.vignette)
+      ? THREE.MathUtils.clamp(opts.vignette, 0, 1)
+      : 0.0;
+  const vignetteSmoothness =
+    opts.vignetteSmoothness !== undefined && Number.isFinite(opts.vignetteSmoothness)
+      ? THREE.MathUtils.clamp(opts.vignetteSmoothness, 0.1, 1.0)
+      : 0.45;
+
+  const uExposure = tsl.uniform(exposureInit);
+  const uVignette = tsl.uniform(vignetteInit);
+
+  let bloomNode: TslBloomNodeLike | null = null;
+  const stages: string[] = ['pass'];
+  let usedFallback = false;
+
+  const bloomCfg =
+    opts.bloom === true
+      ? { enabled: true }
+      : typeof opts.bloom === 'object' && opts.bloom !== null
+        ? opts.bloom
+        : null;
+  const wantBloom = Boolean(bloomCfg && bloomCfg.enabled !== false);
+  const wantExposure = opts.exposure !== undefined;
+  const wantVignette = opts.vignette !== undefined;
+  const wantGrading = Boolean(opts.grading);
+
+  try {
+    let composed: TslNodeLike = scenePassColor;
+
+    if (wantBloom) {
+      let bloomFn: TslBloomFnLike | undefined = tsl.bloom;
+      if (typeof bloomFn !== 'function') {
+        try {
+          const bloomSpecifier = 'three/addons/tsl/display/BloomNode.js';
+          const bloomMod = (await import(/* @vite-ignore */ bloomSpecifier)) as {
+            bloom?: TslBloomFnLike;
+          };
+          bloomFn = bloomMod.bloom;
+        } catch {
+          bloomFn = undefined;
+        }
+      }
+      if (typeof bloomFn === 'function') {
+        const strength = THREE.MathUtils.clamp(bloomCfg?.strength ?? 0.35, 0, 3);
+        const radius = THREE.MathUtils.clamp(bloomCfg?.radius ?? 0.4, 0, 1.5);
+        const threshold = THREE.MathUtils.clamp(bloomCfg?.threshold ?? 0.85, 0, 10);
+        bloomNode = bloomFn(scenePassColor, strength, radius, threshold);
+        composed = composed.add(bloomNode);
+        stages.push('bloom');
+      }
+    }
+
+    const needsColorOps =
+      (wantExposure || wantGrading || wantVignette) &&
+      typeof tsl.vec4 === 'function';
+
+    if (needsColorOps) {
+      let rgb: TslNodeLike = composed.rgb;
+
+      if (wantExposure || exposureInit !== 1.0) {
+        rgb = rgb.mul(uExposure);
+        stages.push('exposure');
+      }
+
+      if (wantGrading && opts.grading) {
+        const g = opts.grading;
+        const sat = THREE.MathUtils.clamp(g.saturation ?? 1.0, 0, 2.5);
+        const contrast = THREE.MathUtils.clamp(g.contrast ?? 1.0, 0.2, 2.5);
+        const temp = THREE.MathUtils.clamp(g.temperature ?? 0.0, -1, 1);
+
+        if (sat !== 1.0 && typeof tsl.dot === 'function' && typeof tsl.vec3 === 'function') {
+          const luma = tsl.dot(rgb, tsl.vec3(0.2126, 0.7152, 0.0722));
+          rgb = tsl.mix(tsl.vec3(luma, luma, luma), rgb, tsl.float(sat));
+        }
+
+        if (contrast !== 1.0 && typeof tsl.vec3 === 'function') {
+          const mid = tsl.vec3(0.5, 0.5, 0.5);
+          rgb = rgb.sub(mid).mul(tsl.float(contrast)).add(mid).max(0.0);
+        }
+
+        if (g.tint !== undefined) {
+          rgb = rgb.mul(tsl.color(g.tint));
+        }
+
+        if (temp !== 0.0 && typeof tsl.vec3 === 'function') {
+          rgb = rgb.mul(tsl.vec3(1.0 + temp * 0.12, 1.0, 1.0 - temp * 0.12));
+        }
+
+        stages.push('grading');
+      }
+
+      if (
+        wantVignette &&
+        tsl.screenUV &&
+        typeof tsl.length === 'function' &&
+        typeof tsl.vec2 === 'function'
+      ) {
+        const dist = tsl.length(tsl.screenUV.sub(tsl.vec2(0.5, 0.5)));
+        const vig = tsl
+          .float(1.0)
+          .sub(
+            tsl
+              .smoothstep(tsl.float(0.35), tsl.float(0.35 + vignetteSmoothness), dist)
+              .mul(uVignette),
+          )
+          .clamp(0.0, 1.0);
+        rgb = rgb.mul(vig);
+        stages.push('vignette');
+      }
+
+      composed = tsl.vec4!(rgb, composed.a);
+    }
+
+    pp.outputNode = composed;
+  } catch {
+    pp.outputNode = scenePassColor;
+    stages.length = 1;
+    usedFallback = true;
+  }
+
+  return {
+    postProcessing: pp,
+    stages,
+    usedFallback,
+    setExposure(exposure: number): void {
+      if (!Number.isFinite(exposure)) return;
+      uExposure.value = Math.max(0, exposure);
+    },
+    setVignette(vignette: number): void {
+      if (!Number.isFinite(vignette)) return;
+      uVignette.value = THREE.MathUtils.clamp(vignette, 0, 1);
+    },
+    setBloomStrength(strength: number): void {
+      if (!Number.isFinite(strength)) return;
+      if (bloomNode?.strength && 'value' in bloomNode.strength) {
+        bloomNode.strength.value = THREE.MathUtils.clamp(strength, 0, 3);
+      }
+    },
+    render(): void {
+      if (typeof pp.render === 'function') {
+        const maybePromise = pp.render();
+        if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+          void (maybePromise as Promise<unknown>).catch(() => {});
+        }
+      } else if (typeof pp.renderAsync === 'function') {
+        void pp.renderAsync().catch(() => {});
+      }
+    },
+    async renderAsync(): Promise<void> {
+      if (typeof pp.renderAsync === 'function') {
+        await pp.renderAsync();
+      } else if (typeof pp.render === 'function') {
+        await pp.render();
+      }
+    },
+    dispose(): void {
+      pp.dispose?.();
     },
   };
 }
@@ -619,12 +1452,8 @@ export async function createWebGpuStage(
     }
   }
 
-  const [webgpuRaw, tslRaw] = await Promise.all([
-    import('three/webgpu'),
-    import('three/tsl'),
-  ]);
+  const webgpuRaw = await import('three/webgpu');
   const webgpu = webgpuRaw as unknown as WebGpuModuleLike;
-  const tsl = tslRaw as unknown as TslModuleLike;
 
   const container =
     opts.container ?? (typeof document !== 'undefined' ? document.body : undefined);
@@ -676,21 +1505,16 @@ export async function createWebGpuStage(
   );
 
   let postProcessing: WebGpuPostProcessingLike | null = null;
-  if (opts.postProcessing !== false && typeof tsl.pass === 'function') {
-    const PostProcCtor = webgpu.PostProcessing ?? webgpu.RenderPipeline;
-    if (typeof PostProcCtor === 'function') {
-      try {
-        const pp = new PostProcCtor(renderer);
-        const scenePass = tsl.pass(scene, camera);
-        const outputNode =
-          typeof scenePass?.getTextureNode === 'function'
-            ? scenePass.getTextureNode('output')
-            : scenePass;
-        pp.outputNode = outputNode;
-        postProcessing = pp;
-      } catch {
-        postProcessing = null;
-      }
+  if (opts.postProcessing !== false) {
+    try {
+      const ppOpts: TslPostProcessingOptions =
+        typeof opts.postProcessing === 'object' && opts.postProcessing !== null
+          ? opts.postProcessing
+          : {};
+      const ppHandle = await createTslPostProcessing(renderer, scene, camera, ppOpts);
+      postProcessing = ppHandle?.postProcessing ?? null;
+    } catch {
+      postProcessing = null;
     }
   }
 
@@ -703,6 +1527,8 @@ export async function createWebGpuStage(
     programs: 0,
     rafFrameMs: 16.67,
     cpuRenderMs: 0,
+    gpuRenderMs: null,
+    pixelRatio: currentDpr,
     avgFps: 60,
     p5Fps: 60,
   };

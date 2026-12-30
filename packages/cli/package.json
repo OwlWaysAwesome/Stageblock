@@ -1,6 +1,6 @@
 {
   "name": "stageblock",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "Stageblock CLI for CC0 3D fetching, glTF/GLB Meshopt ingest, deterministic pack-card/pack-pbr compilers, and Stage Kit scaffolding",
   "license": "MIT",
   "keywords": [
@@ -43,7 +43,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "prepack": "npm run build",
-    "test": "npm run build && node --test dist/test/doctor.test.js dist/test/fetch-geo.test.js dist/test/fetch.test.js dist/test/fetchers.test.js dist/test/generate-model.test.js dist/test/geo.test.js dist/test/ingest.test.js dist/test/inspect.test.js dist/test/ktx2-profiles.test.js dist/test/mcp.test.js dist/test/pack.test.js dist/test/record.test.js dist/test/scaffold.test.js dist/test/splat.test.js dist/test/v09-blocks.test.js dist/test/v10-blocks.test.js dist/test/v20-blocks.test.js",
+    "test": "npm run build && node --test dist/test/cache-sync-export.test.js dist/test/doctor.test.js dist/test/fetch-geo.test.js dist/test/fetch.test.js dist/test/fetchers.test.js dist/test/generate-model.test.js dist/test/geo.test.js dist/test/ingest.test.js dist/test/inspect.test.js dist/test/ktx2-profiles.test.js dist/test/mcp.test.js dist/test/pack.test.js dist/test/perceptual-diff.test.js dist/test/record.test.js dist/test/scaffold.test.js dist/test/splat.test.js dist/test/v09-blocks.test.js dist/test/v10-blocks.test.js dist/test/v20-blocks.test.js dist/test/v30-blocks.test.js",
     "test:live": "npm run build && node --test dist/test/fetch.live.test.js"
   },
   "dependencies": {

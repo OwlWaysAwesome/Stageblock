@@ -1,9 +1,17 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
-import { delay, openCdpSession } from './cdp.js';
-import { parseVideoSize } from './record.js';
-import type { InspectResult, InspectViewCapture, InspectViewName } from './types.js';
+import { delay, openCdpSession, type CdpSessionAdapter } from './cdp.js';
+import { acquireWarmSession, type WarmSessionLease } from './cdpPool.js';
+import { composePerceptualCompare } from './perceptualDiff.js';
+import type {
+  BlueprintValidationReport,
+  InspectDefectCapture,
+  InspectResult,
+  InspectViewCapture,
+  InspectViewName,
+  PerceptualDiffMetrics,
+} from './types.js';
 
 export const DEFAULT_INSPECT_VIEWS: readonly InspectViewName[] = [
   'hero',
@@ -14,7 +22,20 @@ export const DEFAULT_INSPECT_VIEWS: readonly InspectViewName[] = [
   'sheet',
 ] as const;
 
-const VALID_INSPECT_VIEWS = new Set<InspectViewName>(DEFAULT_INSPECT_VIEWS);
+export const DIAGNOSTIC_INSPECT_VIEWS: readonly InspectViewName[] = [
+  'depth',
+  'normals',
+  'albedo',
+  'roughness',
+] as const;
+
+export const ALL_INSPECT_VIEWS: readonly InspectViewName[] = [
+  ...DEFAULT_INSPECT_VIEWS,
+  ...DIAGNOSTIC_INSPECT_VIEWS,
+] as const;
+
+const VALID_INSPECT_VIEWS = new Set<InspectViewName>(ALL_INSPECT_VIEWS);
+const DIAGNOSTIC_VIEW_SET = new Set<InspectViewName>(DIAGNOSTIC_INSPECT_VIEWS);
 
 export const ELITE_CRITIQUE_RUBRIC = [
   { id: 'silhouette', label: 'Silhouette & Massing Hierarchy', targetScore: 9 },
@@ -51,6 +72,11 @@ export interface CameraPose {
   target: [number, number, number];
 }
 
+export interface AuditDefectTarget {
+  entity: string;
+  reason: 'floating' | 'overlap' | 'untextured';
+}
+
 export interface InspectOptions {
   url: string;
   outDir?: string;
@@ -62,6 +88,12 @@ export interface InspectOptions {
   refImagePath?: string;
   waitMs?: number;
   chromePath?: string;
+  /** Reuse a persistent warm CDP session from `cdpPool` instead of cold-launching and closing Chrome. */
+  reuseSession?: boolean;
+  /** Automatically focus and capture close-ups of up to 3 floating/overlap/untextured audit offenders (default: `true`). */
+  autoZoomDefects?: boolean;
+  /** Optional path to `.stageblock/blueprint.json` to validate mechanically via `window.__stageblock.validateBlueprint()`. */
+  blueprintPath?: string;
 }
 
 export function parseInspectViews(raw?: string): InspectViewName[] {
@@ -77,7 +109,7 @@ export function parseInspectViews(raw?: string): InspectViewName[] {
   for (const part of parts) {
     if (!VALID_INSPECT_VIEWS.has(part as InspectViewName)) {
       throw new Error(
-        `Invalid inspect view "${part}". Expected one of: ${DEFAULT_INSPECT_VIEWS.join(', ')}`,
+        `Invalid inspect view "${part}". Expected one of: ${ALL_INSPECT_VIEWS.join(', ')}`,
       );
     }
     const v = part as InspectViewName;
@@ -94,6 +126,74 @@ export function parseInspectViews(raw?: string): InspectViewName[] {
 
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
+}
+
+function slugifyEntity(name: string): string {
+  const clean = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return clean || 'entity';
+}
+
+/**
+ * Extracts up to `maxCount` unique offending entity names from a Director Lens `audit()` report
+ * across floating gaps, solid overlaps, and untextured-plastic craft warnings.
+ */
+export function extractAuditDefectEntities(
+  audit: Record<string, unknown> | null,
+  maxCount = 3,
+): AuditDefectTarget[] {
+  if (!audit || maxCount <= 0) return [];
+  const targets: AuditDefectTarget[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (entity: unknown, reason: AuditDefectTarget['reason']): void => {
+    if (targets.length >= maxCount) return;
+    if (typeof entity !== 'string') return;
+    const trimmed = entity.trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    targets.push({ entity: trimmed, reason });
+  };
+
+  if (Array.isArray(audit.floating)) {
+    const sorted = [...(audit.floating as Array<{ name?: unknown; gapMeters?: unknown }>)].sort(
+      (a, b) => Number(b?.gapMeters ?? 0) - Number(a?.gapMeters ?? 0),
+    );
+    for (const item of sorted) {
+      pushUnique(item?.name, 'floating');
+    }
+  }
+
+  if (Array.isArray(audit.overlaps)) {
+    const sorted = [
+      ...(audit.overlaps as Array<{ a?: unknown; b?: unknown; depthMeters?: unknown }>),
+    ].sort((x, y) => Number(y?.depthMeters ?? 0) - Number(x?.depthMeters ?? 0));
+    for (const item of sorted) {
+      pushUnique(item?.a, 'overlap');
+      pushUnique(item?.b, 'overlap');
+    }
+  }
+
+  if (Array.isArray(audit.warnings)) {
+    for (const rawWarn of audit.warnings) {
+      if (typeof rawWarn !== 'string') continue;
+      const m =
+        /untextured[^:]*detected\s*\(([^)]+)\)/i.exec(rawWarn) ??
+        /untextured[^:]*?\((?!es\))([^)]+)\)/i.exec(rawWarn);
+      if (!m || !m[1]) continue;
+      for (const token of m[1].split(',')) {
+        pushUnique(token, 'untextured');
+      }
+    }
+  }
+
+  return targets;
 }
 
 export function computeInspectionCameras(
@@ -223,28 +323,57 @@ export async function composeSideBySideCompare(
 }
 
 export async function inspectScene(options: InspectOptions): Promise<InspectResult> {
-  const size = options.width && options.height
-    ? { width: options.width, height: options.height }
-    : parseVideoSize(undefined);
   const width = options.width ?? 1280;
   const height = options.height ?? 720;
   const perfDpr = Math.max(1, Math.min(3, options.perfDpr ?? 2));
   const outDir = path.resolve(options.outDir ?? '.stageblock/inspect');
   const views = options.views && options.views.length > 0 ? options.views : [...DEFAULT_INSPECT_VIEWS];
   const waitMs = Math.max(0, options.waitMs ?? 1500);
+  const autoZoomDefects = options.autoZoomDefects !== false;
+  const reuseSession = Boolean(options.reuseSession);
 
   if (options.refImagePath) {
     await fs.stat(path.resolve(options.refImagePath));
   }
+
+  let blueprintSpec: unknown;
+  if (options.blueprintPath) {
+    const resolvedBlueprint = path.resolve(options.blueprintPath);
+    const rawBlueprint = await fs.readFile(resolvedBlueprint, 'utf8');
+    blueprintSpec = JSON.parse(rawBlueprint);
+  }
+
   await fs.mkdir(outDir, { recursive: true });
 
-  // Open session at Retina perfDpr so live rAF audit measures realistic desktop Retina GPU load
-  const session = await openCdpSession(options.url, width, height, options.chromePath, perfDpr);
+  // Open or acquire warm CDP session at Retina perfDpr so live rAF audit measures realistic desktop Retina GPU load
+  let lease: WarmSessionLease | null = null;
+  let session: CdpSessionAdapter;
+  let reusedSessionFlag = false;
+
+  if (reuseSession) {
+    lease = await acquireWarmSession({
+      url: options.url,
+      width,
+      height,
+      perfDpr,
+      chromePath: options.chromePath,
+      reuse: true,
+    });
+    session = lease.session;
+    reusedSessionFlag = lease.reused;
+  } else {
+    session = await openCdpSession(options.url, width, height, options.chromePath, perfDpr);
+  }
+
   const warnings: string[] = [];
   const captures: InspectViewCapture[] = [];
+  const defectCaptures: InspectDefectCapture[] = [];
   let auditReport: Record<string, unknown> | null = null;
+  let blueprintReport: BlueprintValidationReport | undefined;
   let comparePath: string | undefined;
+  let perceptualDiff: PerceptualDiffMetrics | undefined;
   let usedDeterministicStep = false;
+  let dprLowered = false;
 
   try {
     // Wait for window.__stageblock API and settle frames
@@ -258,7 +387,7 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
       await delay(100);
     }
 
-    if (waitMs > 0) {
+    if (waitMs > 0 && !reusedSessionFlag) {
       await delay(waitMs);
     }
 
@@ -268,12 +397,18 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
       hasResetView: boolean;
       hasBounds: boolean;
       hasSetLens: boolean;
+      hasFindSafeCamera: boolean;
+      hasFocusEntity: boolean;
+      hasValidateBlueprint: boolean;
     }>(`(() => ({
       hasRenderFrame: Boolean(window.__stageblock && typeof window.__stageblock.renderFrame === 'function'),
       hasSetView: Boolean(window.__stageblock && typeof window.__stageblock.setView === 'function'),
       hasResetView: Boolean(window.__stageblock && typeof window.__stageblock.resetView === 'function'),
       hasBounds: Boolean(window.__stageblock && typeof window.__stageblock.getSceneBounds === 'function'),
       hasSetLens: Boolean(window.__stageblock && typeof window.__stageblock.setLens === 'function'),
+      hasFindSafeCamera: Boolean(window.__stageblock && typeof window.__stageblock.findSafeCamera === 'function'),
+      hasFocusEntity: Boolean(window.__stageblock && typeof window.__stageblock.focusEntity === 'function'),
+      hasValidateBlueprint: Boolean(window.__stageblock && typeof window.__stageblock.validateBlueprint === 'function'),
     }))()`);
 
     usedDeterministicStep = Boolean(capabilities?.hasRenderFrame);
@@ -290,24 +425,32 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
       }
     };
 
-    const capturePng = async (view: InspectViewName): Promise<string> => {
+    const captureRawScreenshot = async (
+      filePath: string,
+      label: string,
+    ): Promise<number> => {
       const shot = await session.send('Page.captureScreenshot', {
         format: 'png',
         fromSurface: true,
       });
       const b64 = shot.data as string | undefined;
       if (!b64) {
-        throw new Error(`CDP Page.captureScreenshot returned empty data for view "${view}"`);
+        throw new Error(`CDP Page.captureScreenshot returned empty data for "${label}"`);
       }
       const pngBuf = Buffer.from(b64, 'base64');
-      const filePath = path.join(outDir, `${view}.png`);
       await fs.writeFile(filePath, pngBuf);
+      return pngBuf.length;
+    };
+
+    const capturePng = async (view: InspectViewName): Promise<string> => {
+      const filePath = path.join(outDir, `${view}.png`);
+      const bytes = await captureRawScreenshot(filePath, `view "${view}"`);
       captures.push({
         view,
         path: filePath,
         width,
         height,
-        bytes: pngBuf.length,
+        bytes,
       });
       return filePath;
     };
@@ -320,8 +463,28 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
       );
       if (bounds && bounds.hero && bounds.camera) {
         cameraRig = computeInspectionCameras(bounds);
+        // Make orbit / eye-level / closeup vantages collider-safe via lens.ts v3 findSafeCamera()
+        if (capabilities.hasFindSafeCamera) {
+          for (const key of ['orbit-left', 'orbit-right', 'eye-level', 'closeup'] as const) {
+            const pose = cameraRig[key];
+            try {
+              const safePos = await session.evaluate<[number, number, number] | null>(
+                `window.__stageblock.findSafeCamera(${JSON.stringify(pose.position)}, ${JSON.stringify(pose.target)})`,
+              );
+              if (
+                Array.isArray(safePos) &&
+                safePos.length === 3 &&
+                safePos.every((v) => typeof v === 'number' && Number.isFinite(v))
+              ) {
+                pose.position = [round3(safePos[0]), round3(safePos[1]), round3(safePos[2])];
+              }
+            } catch {
+              // Keep computed pose if findSafeCamera throws
+            }
+          }
+        }
       }
-    } else if (views.some((v) => v !== 'hero' && v !== 'sheet')) {
+    } else if (views.some((v) => v !== 'hero' && v !== 'sheet' && !DIAGNOSTIC_VIEW_SET.has(v))) {
       warnings.push(
         'window.__stageblock.getSceneBounds() missing; re-sync Stage Kit lens.ts (v0.7.0+) for multi-angle orbit/eye-level/closeup captures.',
       );
@@ -336,6 +499,19 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
       warnings.push('window.__stageblock.audit() was not found on the page.');
     }
 
+    // Run executable blueprint assertions when --blueprint <path> is supplied
+    if (options.blueprintPath) {
+      if (capabilities?.hasValidateBlueprint) {
+        blueprintReport = await session.evaluate<BlueprintValidationReport>(
+          `window.__stageblock.validateBlueprint(${JSON.stringify(blueprintSpec)})`,
+        );
+      } else {
+        warnings.push(
+          'window.__stageblock.validateBlueprint() missing; re-sync Stage Kit lens.ts (v3.0+) to validate blueprint specs.',
+        );
+      }
+    }
+
     // Switch back to 1x DPR for deterministic exact-size PNG screenshots
     if (perfDpr !== 1) {
       await session.send('Emulation.setDeviceMetricsOverride', {
@@ -344,6 +520,7 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
         deviceScaleFactor: 1,
         mobile: false,
       });
+      dprLowered = true;
       await delay(120);
     }
     await stepAndFlush(1.25);
@@ -374,8 +551,22 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
         if (capabilities?.hasSetLens) {
           await session.evaluate<void>('window.__stageblock.setLens(null)');
         }
+      } else if (DIAGNOSTIC_VIEW_SET.has(view)) {
+        if (capabilities?.hasResetView) {
+          await session.evaluate<void>('window.__stageblock.resetView()');
+        }
+        if (capabilities?.hasSetLens) {
+          await session.evaluate<void>(`window.__stageblock.setLens(${JSON.stringify(view)})`);
+          await stepAndFlush(1.25);
+          await capturePng(view);
+          await session.evaluate<void>('window.__stageblock.setLens(null)');
+        } else {
+          warnings.push(
+            `Skipped diagnostic view "${view}" because window.__stageblock.setLens() is unavailable.`,
+          );
+        }
       } else if (cameraRig && capabilities?.hasSetView) {
-        const pose = cameraRig[view];
+        const pose = cameraRig[view as 'orbit-left' | 'orbit-right' | 'eye-level' | 'closeup'];
         if (capabilities?.hasSetLens) {
           await session.evaluate<void>('window.__stageblock.setLens(null)');
         }
@@ -386,6 +577,40 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
         await capturePng(view);
       } else {
         warnings.push(`Skipped view "${view}" because setView/getSceneBounds is unavailable.`);
+      }
+    }
+
+    // Auto-zoom close-up captures on up to 3 unique audit defect offenders
+    if (autoZoomDefects && auditReport && capabilities?.hasFocusEntity) {
+      const offenders = extractAuditDefectEntities(auditReport, 3);
+      if (offenders.length > 0) {
+        if (capabilities.hasSetLens) {
+          await session.evaluate<void>('window.__stageblock.setLens(null)');
+        }
+        for (let i = 0; i < offenders.length; i++) {
+          const offender = offenders[i];
+          try {
+            const pose = await session.evaluate<CameraPose | null>(
+              `window.__stageblock.focusEntity(${JSON.stringify(offender.entity)}, { margin: 1.35 })`,
+            );
+            if (!pose) continue;
+            await stepAndFlush(1.25);
+            const slug = slugifyEntity(offender.entity);
+            const defectPath = path.join(outDir, `defect-${i + 1}-${slug}.png`);
+            const bytes = await captureRawScreenshot(defectPath, `defect "${offender.entity}"`);
+            defectCaptures.push({
+              entity: offender.entity,
+              reason: offender.reason,
+              path: defectPath,
+              width,
+              height,
+              bytes,
+              camera: pose,
+            });
+          } catch {
+            // Skip defect capture cleanly if focusEntity throws on a removed/unfocusable object
+          }
+        }
       }
     }
 
@@ -406,12 +631,32 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
       }
       if (canCompare) {
         const cmpOut = path.join(outDir, 'compare.png');
-        await composeSideBySideCompare(heroSrc, path.resolve(options.refImagePath), cmpOut);
-        comparePath = cmpOut;
+        const cmp = await composePerceptualCompare(
+          heroSrc,
+          path.resolve(options.refImagePath),
+          cmpOut,
+        );
+        comparePath = cmp.path;
+        perceptualDiff = cmp.metrics;
       }
     }
   } finally {
-    await session.close();
+    if (lease) {
+      // Restore Retina DPR before returning the warm session to the pool
+      if (dprLowered && perfDpr !== 1) {
+        await session
+          .send('Emulation.setDeviceMetricsOverride', {
+            width,
+            height,
+            deviceScaleFactor: perfDpr,
+            mobile: false,
+          })
+          .catch(() => {});
+      }
+      await lease.release();
+    } else {
+      await session.close();
+    }
   }
 
   const auditPass = auditReport ? Boolean(auditReport.pass) : false;
@@ -419,9 +664,10 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
     auditReport && Array.isArray(auditReport.warnings)
       ? (auditReport.warnings as string[])
       : [];
+  const blueprintFailed = blueprintReport !== undefined && blueprintReport.pass === false;
   const hasErrors = session.consoleErrors.length > 0 || session.pageErrors.length > 0;
   const status: InspectResult['status'] =
-    hasErrors || (auditReport !== null && !auditPass)
+    hasErrors || (auditReport !== null && !auditPass) || blueprintFailed
       ? 'FAIL'
       : warnings.length > 0 || auditWarnings.length > 0 || auditReport === null
         ? 'WARN'
@@ -434,11 +680,15 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
     size: `${width}x${height}`,
     driver: session.driver,
     usedDeterministicStep,
+    ...(reuseSession ? { reusedSession: reusedSessionFlag } : {}),
     captures,
     ...(comparePath ? { comparePath } : {}),
+    ...(perceptualDiff ? { perceptualDiff } : {}),
+    ...(blueprintReport ? { blueprintReport } : {}),
+    ...(defectCaptures.length > 0 ? { defectCaptures } : {}),
     audit: auditReport,
-    consoleErrors: session.consoleErrors,
-    pageErrors: session.pageErrors,
+    consoleErrors: [...session.consoleErrors],
+    pageErrors: [...session.pageErrors],
     rubric: ELITE_CRITIQUE_RUBRIC,
     ...(warnings.length > 0 ? { warnings } : {}),
   };

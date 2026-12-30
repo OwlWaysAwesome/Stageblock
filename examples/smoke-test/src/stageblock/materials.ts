@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { appendShaderHook } from './shaderHook';
 
 export type MaterialRecipeKind =
   | 'glazed-candy'
@@ -10,7 +11,13 @@ export type MaterialRecipeKind =
   | 'metallic-foil'
   | 'architectural-glass'
   | 'frosted-glass'
-  | 'polished-marble-sss';
+  | 'polished-marble-sss'
+  | 'weathered-concrete'
+  | 'painted-steel'
+  | 'galvanized-metal'
+  | 'aged-timber'
+  | 'wet-asphalt'
+  | 'rusted-iron';
 
 export interface SubsurfaceWrapOptions {
   /** Subsurface scatter tint color (defaults to a warm shifted variant of the material color). */
@@ -60,30 +67,6 @@ export interface MaterialRecipeOptions {
   subsurface?: boolean | SubsurfaceWrapOptions;
   /** Optional sugar glitter micro-flake override (`false` disables recipe default sparkle). */
   sparkle?: boolean | SugarSparkleOptions;
-}
-
-function appendCompileHook(
-  material: THREE.Material,
-  cacheTag: string,
-  applyShader: (shader: THREE.WebGLProgramParametersWithUniforms) => void,
-): void {
-  const prevCompile = material.onBeforeCompile;
-  const hasPrevKey =
-    material.customProgramCacheKey !== THREE.Material.prototype.customProgramCacheKey;
-  const prevKey = hasPrevKey ? material.customProgramCacheKey.bind(material) : null;
-
-  material.customProgramCacheKey = () => {
-    const base = prevKey ? prevKey() : '';
-    return base ? `${base}|${cacheTag}` : cacheTag;
-  };
-
-  material.onBeforeCompile = (shader, renderer) => {
-    if (prevCompile) {
-      prevCompile.call(material, shader, renderer);
-    }
-    applyShader(shader);
-  };
-  material.needsUpdate = true;
 }
 
 function injectSharedWorldVaryings(shader: THREE.WebGLProgramParametersWithUniforms): void {
@@ -154,7 +137,7 @@ export function applySubsurfaceWrap<
     uSbSssLightDir: { value: lightDir },
   };
 
-  appendCompileHook(material, 'sb_mat_sss_v1', (shader) => {
+  appendShaderHook(material, 'sb_mat_sss_v1', (shader) => {
     injectSharedWorldVaryings(shader);
     Object.assign(shader.uniforms, uniforms);
 
@@ -209,7 +192,7 @@ export function applySugarSparkle<
     uSbSparkleSharpness: { value: sharpness },
   };
 
-  appendCompileHook(material, 'sb_mat_sparkle_v1', (shader) => {
+  appendShaderHook(material, 'sb_mat_sparkle_v1', (shader) => {
     injectSharedWorldVaryings(shader);
     Object.assign(shader.uniforms, uniforms);
 
@@ -397,6 +380,61 @@ export function createMaterialRecipe(
         envMapIntensity: 1.0,
       },
       sss: { strength: 0.2, power: 2.8, color: '#ffe6cb' },
+    },
+    'weathered-concrete': {
+      params: {
+        color: '#aba59a',
+        roughness: 0.88,
+        metalness: 0.0,
+        envMapIntensity: 0.85,
+      },
+    },
+    'painted-steel': {
+      params: {
+        color: '#737d87',
+        roughness: 0.48,
+        metalness: 0.42,
+        clearcoat: 0.16,
+        clearcoatRoughness: 0.42,
+        envMapIntensity: 1.05,
+      },
+    },
+    'galvanized-metal': {
+      params: {
+        color: '#b9b8b2',
+        roughness: 0.46,
+        metalness: 0.68,
+        envMapIntensity: 1.15,
+      },
+    },
+    'aged-timber': {
+      params: {
+        color: '#8f7d69',
+        roughness: 0.84,
+        metalness: 0.0,
+        sheen: 0.18,
+        sheenRoughness: 0.85,
+        sheenColor: new THREE.Color('#c8bca8'),
+        envMapIntensity: 0.85,
+      },
+    },
+    'wet-asphalt': {
+      params: {
+        color: '#2c2e33',
+        roughness: 0.32,
+        metalness: 0.0,
+        clearcoat: 0.65,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 1.2,
+      },
+    },
+    'rusted-iron': {
+      params: {
+        color: '#6e4532',
+        roughness: 0.82,
+        metalness: 0.35,
+        envMapIntensity: 0.9,
+      },
     },
   };
 

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createSurfaceIndex, type SurfaceIndex } from './spatialIndex.js';
 import {
   setStageblockMeta,
   type PlacementRelation,
@@ -6,6 +7,8 @@ import {
 } from './types.js';
 
 export type PlacementAnchor = 'center' | 'origin';
+
+export type PlacementFootprint = 'center' | 'corners';
 
 export interface PlaceOnOptions {
   x?: number;
@@ -15,6 +18,10 @@ export interface PlaceOnOptions {
   alignNormal?: number;
   /** Horizontal reference aligned to `(x, z)`: `'center'` (AABB center, default) or `'origin'` (authored object pivot). */
   anchor?: PlacementAnchor;
+  /** Grounding footprint sampling mode: `'center'` (default) or `'corners'` (5-point center + 4 bottom XZ corners so no corner floats on slopes). */
+  footprint?: PlacementFootprint;
+  /** Optional pre-built spatial index accelerating downward surface sampling. */
+  surfaceIndex?: SurfaceIndex;
   role?: StageblockMeta['role'];
   boundsShape?: StageblockMeta['boundsShape'];
 }
@@ -41,8 +48,57 @@ export interface EmbedIntoOptions {
   alignNormal?: number;
   /** Horizontal reference aligned to `(x, z)`: `'center'` (AABB center, default) or `'origin'` (authored object pivot). */
   anchor?: PlacementAnchor;
+  /** Grounding footprint sampling mode: `'center'` (default) or `'corners'` (5-point center + 4 bottom XZ corners). */
+  footprint?: PlacementFootprint;
+  /** Optional pre-built spatial index accelerating downward surface sampling. */
+  surfaceIndex?: SurfaceIndex;
   role?: StageblockMeta['role'];
   boundsShape?: StageblockMeta['boundsShape'];
+}
+
+export type FaceTowardTarget =
+  | THREE.Object3D
+  | THREE.Vector3Like
+  | readonly [number, number, number];
+
+export interface FaceTowardOptions {
+  /** When `true` (default), rotates only around world `+Y` so the object stays upright without pitching up/down. */
+  lockPitch?: boolean;
+  /** Additional yaw rotation in radians applied after facing the target (e.g. `Math.PI` for `-Z`-forward assets). */
+  yawOffset?: number;
+}
+
+export interface DistributeAlongOptions {
+  /** Target spacing in meters between successive instances along the curve arc length. */
+  spacing?: number;
+  /** Explicit instance count (or maximum count when paired with `spacing`). */
+  count?: number;
+  /** Arc-length inset in meters from the curve start (default `0`). */
+  startOffset?: number;
+  /** Arc-length inset in meters from the curve end (default `0`). */
+  endOffset?: number;
+  /** Perpendicular horizontal offset in meters to the right of the curve tangent (default `0`). */
+  lateralOffset?: number;
+  /** When `true`, alternates `+lateralOffset` and `-lateralOffset` on successive items (default `false`). */
+  alternateSides?: boolean;
+  /** Align each item's local `+Z` along the curve's horizontal tangent (default `true`). */
+  alignTangent?: boolean;
+  /** Additional yaw offset in radians applied after tangent alignment (default `0`). */
+  yawOffset?: number;
+  /** Optional terrain or ground object to snap each distributed instance onto. */
+  surface?: THREE.Object3D;
+  /** Optional pre-built spatial index accelerating surface sampling during distribution. */
+  surfaceIndex?: SurfaceIndex;
+  /** Vertical sink into the curve or surface in meters (default `0`). */
+  sink?: number;
+  /** Blend factor `[0..1]` aligning each item's up vector toward the sampled surface normal (default `0`). */
+  alignNormal?: number;
+  /** Optional uniform `[min, max]` random scale range driven by `seed`. */
+  scaleRange?: [number, number];
+  /** Deterministic PRNG seed for `scaleRange` (default `1337`). */
+  seed?: number | string;
+  role?: StageblockMeta['role'];
+  name?: string;
 }
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
@@ -112,6 +168,9 @@ export interface SurfaceSample {
  * Raycasts straight down onto `surface` at `(x, z)` and returns the highest hit
  * point's Y coordinate and upward-facing world normal. Falls back to `surfaceBox.max.y`
  * and `(0, 1, 0)` when no mesh triangle is intersected.
+ *
+ * When `surfaceIndex` is provided, delegates directly to `surfaceIndex.sampleDown(x, z)`
+ * for O(1) spatially accelerated queries.
  */
 export function sampleSurfaceDown(
   surface: THREE.Object3D,
@@ -119,7 +178,12 @@ export function sampleSurfaceDown(
   z: number,
   surfaceBox?: THREE.Box3,
   raycaster?: THREE.Raycaster,
+  surfaceIndex?: SurfaceIndex,
 ): SurfaceSample {
+  if (surfaceIndex) {
+    return surfaceIndex.sampleDown(x, z);
+  }
+
   const box = surfaceBox ?? new THREE.Box3().setFromObject(surface);
   const rc = raycaster ?? new THREE.Raycaster();
   const originY = (box.isEmpty() ? 0 : box.max.y) + 100;
@@ -225,12 +289,18 @@ function groundObjectOnSurface<T extends THREE.Object3D>(
     sink: number;
     alignNormal?: number;
     anchor?: PlacementAnchor;
+    footprint?: PlacementFootprint;
+    surfaceIndex?: SurfaceIndex;
   },
 ): SurfaceSample {
   obj.updateWorldMatrix(true, true);
-  surface.updateWorldMatrix(true, true);
+  if (!opts.surfaceIndex) {
+    surface.updateWorldMatrix(true, true);
+  }
 
-  const surfaceBox = new THREE.Box3().setFromObject(surface);
+  const surfaceBox = opts.surfaceIndex
+    ? opts.surfaceIndex.bounds
+    : new THREE.Box3().setFromObject(surface);
   const initialObjBox = new THREE.Box3().setFromObject(obj);
   const initialCenter = getWorldCenter(obj, initialObjBox);
   const anchor: PlacementAnchor = opts.anchor ?? 'center';
@@ -267,7 +337,119 @@ function groundObjectOnSurface<T extends THREE.Object3D>(
     new THREE.Vector3(targetX - initialRef.x, 0, targetZ - initialRef.z),
   );
 
-  const sample = sampleSurfaceDown(surface, targetX, targetZ, surfaceBox);
+  const raycaster = opts.surfaceIndex ? undefined : new THREE.Raycaster();
+  const sampleAt = (sx: number, sz: number): SurfaceSample =>
+    sampleSurfaceDown(surface, sx, sz, surfaceBox, raycaster, opts.surfaceIndex);
+
+  const footprint: PlacementFootprint = opts.footprint ?? 'center';
+  const postMoveBox = footprint === 'corners' ? new THREE.Box3().setFromObject(obj) : null;
+
+  if (footprint === 'corners' && postMoveBox && !postMoveBox.isEmpty()) {
+    const minX = postMoveBox.min.x;
+    const maxX = postMoveBox.max.x;
+    const minZ = postMoveBox.min.z;
+    const maxZ = postMoveBox.max.z;
+    const cx = (minX + maxX) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const sizeX = maxX - minX;
+    const sizeZ = maxZ - minZ;
+
+    const sCenter = sampleAt(cx, cz);
+    const s00 = sampleAt(minX, minZ);
+    const s10 = sampleAt(maxX, minZ);
+    const s01 = sampleAt(minX, maxZ);
+    const s11 = sampleAt(maxX, maxZ);
+    const allSamples = [sCenter, s00, s10, s01, s11];
+    const hitSamples = allSamples.filter((s) => s.hit);
+
+    let effectiveNormal: THREE.Vector3;
+    if (s00.hit && s10.hit && s01.hit && s11.hit && sizeX > 1e-5 && sizeZ > 1e-5) {
+      // Plane fit across the 4 bottom corners gives the exact macro-slope normal across the footprint.
+      const dydx = (s11.y + s10.y - (s01.y + s00.y)) / (2 * sizeX);
+      const dydz = (s11.y + s01.y - (s10.y + s00.y)) / (2 * sizeZ);
+      effectiveNormal = new THREE.Vector3(-dydx, 1, -dydz).normalize();
+    } else if (hitSamples.length > 0) {
+      effectiveNormal = new THREE.Vector3();
+      for (let i = 0; i < hitSamples.length; i++) {
+        effectiveNormal.add(hitSamples[i].normal);
+      }
+      if (effectiveNormal.lengthSq() > 1e-10) {
+        effectiveNormal.normalize();
+        if (effectiveNormal.y < 0) effectiveNormal.negate();
+      } else {
+        effectiveNormal.copy(WORLD_UP);
+      }
+    } else {
+      effectiveNormal = WORLD_UP.clone();
+    }
+
+    if (opts.alignNormal !== undefined && opts.alignNormal > 0) {
+      // Track the 5 bottom footprint points in local space across the slope alignment rotation
+      // so every corner seats flush (zero floating corners, zero unnecessary over-sinking).
+      const invWorld = obj.matrixWorld.clone().invert();
+      const localBottomPts = [
+        new THREE.Vector3(cx, postMoveBox.min.y, cz),
+        new THREE.Vector3(minX, postMoveBox.min.y, minZ),
+        new THREE.Vector3(maxX, postMoveBox.min.y, minZ),
+        new THREE.Vector3(minX, postMoveBox.min.y, maxZ),
+        new THREE.Vector3(maxX, postMoveBox.min.y, maxZ),
+      ].map((p) => p.applyMatrix4(invWorld));
+
+      alignUpTowardNormal(obj, effectiveNormal, opts.alignNormal);
+
+      let minDelta = Infinity;
+      let minSampleY = Infinity;
+      let anyHit = false;
+      const worldPt = new THREE.Vector3();
+      for (let i = 0; i < localBottomPts.length; i++) {
+        worldPt.copy(localBottomPts[i]).applyMatrix4(obj.matrixWorld);
+        const s = sampleAt(worldPt.x, worldPt.z);
+        if (s.hit) {
+          anyHit = true;
+          const delta = s.y - worldPt.y;
+          if (delta < minDelta) {
+            minDelta = delta;
+          }
+          if (s.y < minSampleY) {
+            minSampleY = s.y;
+          }
+        }
+      }
+
+      if (anyHit) {
+        translateWorld(obj, new THREE.Vector3(0, minDelta - opts.sink, 0));
+        obj.updateWorldMatrix(true, true);
+        return { y: minSampleY, normal: effectiveNormal, hit: true };
+      }
+
+      const fallbackBox = new THREE.Box3().setFromObject(obj);
+      const desiredMinY = sCenter.y - opts.sink;
+      if (!fallbackBox.isEmpty()) {
+        translateWorld(obj, new THREE.Vector3(0, desiredMinY - fallbackBox.min.y, 0));
+      } else {
+        const worldPos = obj.getWorldPosition(new THREE.Vector3());
+        translateWorld(obj, new THREE.Vector3(0, desiredMinY - worldPos.y, 0));
+      }
+      obj.updateWorldMatrix(true, true);
+      return { y: sCenter.y, normal: effectiveNormal, hit: false };
+    }
+
+    let groundedY = sCenter.y;
+    if (hitSamples.length > 0) {
+      groundedY = Infinity;
+      for (let i = 0; i < hitSamples.length; i++) {
+        if (hitSamples[i].y < groundedY) {
+          groundedY = hitSamples[i].y;
+        }
+      }
+    }
+    const desiredMinY = groundedY - opts.sink;
+    translateWorld(obj, new THREE.Vector3(0, desiredMinY - postMoveBox.min.y, 0));
+    obj.updateWorldMatrix(true, true);
+    return { y: groundedY, normal: effectiveNormal, hit: hitSamples.length > 0 };
+  }
+
+  const sample = sampleAt(targetX, targetZ);
 
   if (opts.alignNormal !== undefined && opts.alignNormal > 0) {
     alignUpTowardNormal(obj, sample.normal, opts.alignNormal);
@@ -305,6 +487,8 @@ export function place<T extends THREE.Object3D>(obj: T) {
         sink,
         alignNormal: opts.alignNormal,
         anchor: opts.anchor,
+        footprint: opts.footprint,
+        surfaceIndex: opts.surfaceIndex,
       });
 
       const relation: PlacementRelation =
@@ -464,6 +648,8 @@ export function embed<T extends THREE.Object3D>(obj: T) {
         sink: opts.depth,
         alignNormal: opts.alignNormal,
         anchor: opts.anchor,
+        footprint: opts.footprint,
+        surfaceIndex: opts.surfaceIndex,
       });
 
       setStageblockMeta(obj, {
@@ -480,3 +666,272 @@ export function embed<T extends THREE.Object3D>(obj: T) {
     },
   };
 }
+
+function resolveTargetWorldPosition(target: FaceTowardTarget): THREE.Vector3 {
+  if (Array.isArray(target)) {
+    return new THREE.Vector3(target[0], target[1], target[2]);
+  }
+  if ((target as THREE.Object3D).isObject3D === true) {
+    const targetObj = target as THREE.Object3D;
+    targetObj.updateWorldMatrix(true, true);
+    return getWorldCenter(targetObj);
+  }
+  const v = target as THREE.Vector3Like;
+  return new THREE.Vector3(v.x, v.y, v.z);
+}
+
+/**
+ * Orients `obj`'s local `+Z` axis toward `target` (an `Object3D`, `{ x, y, z }`,
+ * or `[x, y, z]` world coordinate). By default `lockPitch` is `true`, keeping
+ * the object upright with yaw-only rotation around world `+Y`.
+ */
+export function faceToward<T extends THREE.Object3D>(
+  obj: T,
+  target: FaceTowardTarget,
+  opts: FaceTowardOptions = {},
+): T {
+  obj.updateWorldMatrix(true, true);
+  const objPos = obj.getWorldPosition(new THREE.Vector3());
+  const targetPos = resolveTargetWorldPosition(target);
+  const dir = targetPos.sub(objPos);
+
+  const lockPitch = opts.lockPitch ?? true;
+  const yawOffset = opts.yawOffset ?? 0;
+
+  if (lockPitch) {
+    dir.y = 0;
+    if (dir.lengthSq() < 1e-12) {
+      return obj;
+    }
+    const yaw = Math.atan2(dir.x, dir.z) + yawOffset;
+    const worldQuat = new THREE.Quaternion().setFromAxisAngle(WORLD_UP, yaw);
+    setWorldQuaternion(obj, worldQuat);
+    return obj;
+  }
+
+  if (dir.lengthSq() < 1e-12) {
+    return obj;
+  }
+
+  const worldQuat = makeBasisQuaternionForAxis('z', dir);
+  if (yawOffset !== 0) {
+    const qYawOffset = new THREE.Quaternion().setFromAxisAngle(WORLD_UP, yawOffset);
+    worldQuat.multiply(qYawOffset).normalize();
+  }
+  setWorldQuaternion(obj, worldQuat);
+  return obj;
+}
+
+function hashSeed(seed: number | string): number {
+  if (typeof seed === 'number' && Number.isFinite(seed)) {
+    return (seed | 0) >>> 0;
+  }
+  const str = String(seed);
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function createMulberry32(seed: number | string): () => number {
+  let state = hashSeed(seed);
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Distributes cloned instances of `template` along an arc-length-parameterized
+ * `THREE.Curve<THREE.Vector3>` (e.g., lampposts, bollards, fence posts, or street
+ * trees along roads and footpaths), supporting spacing or fixed counts, lateral
+ * shoulder offsets, alternating sides, tangent alignment, deterministic scale
+ * variation, and optional terrain surface grounding.
+ */
+export function distributeAlong(
+  template: THREE.Object3D,
+  curve: THREE.Curve<THREE.Vector3>,
+  opts: DistributeAlongOptions = {},
+): THREE.Group {
+  const group = new THREE.Group();
+  if (opts.name) {
+    group.name = opts.name;
+  }
+
+  const sink = opts.sink ?? 0;
+  const role = opts.role ?? 'prop';
+  const relation: PlacementRelation = opts.surface
+    ? sink > 0
+      ? { kind: 'embeddedIn', targetName: getTargetName(opts.surface), depth: sink }
+      : {
+          kind: 'groundedOn',
+          targetName: getTargetName(opts.surface),
+          ...(opts.sink !== undefined ? { sink: opts.sink } : {}),
+        }
+    : { kind: 'manual' };
+
+  const totalLength = typeof curve.getLength === 'function' ? curve.getLength() : 0;
+  const startDist = Math.max(0, opts.startOffset ?? 0);
+  const endDist = Math.max(0, opts.endOffset ?? 0);
+  const usableLength = totalLength - startDist - endDist;
+
+  const isClosed = (curve as { closed?: boolean }).closed === true;
+  const distances: number[] = [];
+
+  if (totalLength > 1e-6 && usableLength >= -1e-6) {
+    const safeUsable = Math.max(0, usableLength);
+    const maxDistLimit = startDist + safeUsable;
+
+    if (opts.spacing !== undefined && opts.spacing > 0) {
+      const step = opts.spacing;
+      const countCap =
+        opts.count !== undefined ? Math.max(0, Math.floor(opts.count)) : Infinity;
+      const closedLoopTrim =
+        isClosed && startDist === 0 && endDist === 0
+          ? Math.min(step * 0.5, 1e-4)
+          : -1e-6;
+      const limit = maxDistLimit - closedLoopTrim;
+
+      for (let d = startDist; d <= limit && distances.length < countCap; d += step) {
+        distances.push(clamp(d, 0, totalLength));
+      }
+    } else if (opts.count !== undefined) {
+      const n = Math.max(0, Math.floor(opts.count));
+      if (n === 1) {
+        distances.push(clamp(startDist + safeUsable * 0.5, 0, totalLength));
+      } else if (n >= 2) {
+        const useClosedInterval = isClosed && startDist === 0 && endDist === 0;
+        const denom = useClosedInterval ? n : n - 1;
+        for (let i = 0; i < n; i++) {
+          distances.push(clamp(startDist + (i / denom) * safeUsable, 0, totalLength));
+        }
+      }
+    } else {
+      const defaultSpacing = 2.0;
+      const closedLoopTrim =
+        isClosed && startDist === 0 && endDist === 0
+          ? Math.min(defaultSpacing * 0.5, 1e-4)
+          : -1e-6;
+      const limit = maxDistLimit - closedLoopTrim;
+      for (let d = startDist; d <= limit; d += defaultSpacing) {
+        distances.push(clamp(d, 0, totalLength));
+      }
+    }
+  }
+
+  if (distances.length === 0) {
+    setStageblockMeta(group, { role, relation });
+    return group;
+  }
+
+  template.updateWorldMatrix(true, true);
+
+  let surfaceIndex: SurfaceIndex | undefined = opts.surfaceIndex;
+  let surfaceBox: THREE.Box3 | undefined;
+  let raycaster: THREE.Raycaster | undefined;
+
+  if (opts.surface) {
+    if (!surfaceIndex) {
+      opts.surface.updateWorldMatrix(true, true);
+      if (distances.length >= 24) {
+        surfaceIndex = createSurfaceIndex(opts.surface);
+      } else {
+        surfaceBox = new THREE.Box3().setFromObject(opts.surface);
+        raycaster = new THREE.Raycaster();
+      }
+    }
+  }
+
+  const lateralOffset = opts.lateralOffset ?? 0;
+  const alternateSides = opts.alternateSides ?? false;
+  const alignTangent = opts.alignTangent ?? true;
+  const yawOffset = opts.yawOffset ?? 0;
+  const alignNormal = clamp(opts.alignNormal ?? 0, 0, 1);
+  const scaleRange = opts.scaleRange;
+  const rng = scaleRange ? createMulberry32(opts.seed ?? 1337) : null;
+  const baseName = opts.name || template.name || 'distributed';
+
+  const horizTangent = new THREE.Vector3();
+  const rightVec = new THREE.Vector3();
+  const boxCenter = new THREE.Vector3();
+  const cloneBox = new THREE.Box3();
+
+  for (let i = 0; i < distances.length; i++) {
+    const u = clamp(distances[i] / totalLength, 0, 1);
+    const pt = curve.getPointAt(u);
+    const tangent = curve.getTangentAt(u);
+
+    horizTangent.set(tangent.x, 0, tangent.z);
+    if (horizTangent.lengthSq() > 1e-10) {
+      horizTangent.normalize();
+    } else {
+      horizTangent.set(0, 0, 1);
+    }
+    rightVec.crossVectors(horizTangent, WORLD_UP).normalize();
+
+    const sideSign = alternateSides ? (i % 2 === 0 ? 1 : -1) : 1;
+    const signedOffset = lateralOffset * sideSign;
+    const worldX = pt.x + rightVec.x * signedOffset;
+    const worldZ = pt.z + rightVec.z * signedOffset;
+
+    const clone = template.clone(true);
+    clone.name = `${baseName}_${i}`;
+    clone.position.set(0, 0, 0);
+
+    if (scaleRange && rng) {
+      const sMin = scaleRange[0];
+      const sMax = scaleRange[1];
+      const s = sMin === sMax ? sMin : sMin + rng() * (sMax - sMin);
+      clone.scale.multiplyScalar(s);
+    }
+
+    if (alignTangent) {
+      const yaw = Math.atan2(horizTangent.x, horizTangent.z) + yawOffset;
+      clone.quaternion.setFromAxisAngle(WORLD_UP, yaw);
+    } else if (yawOffset !== 0) {
+      const qOffset = new THREE.Quaternion().setFromAxisAngle(WORLD_UP, yawOffset);
+      clone.quaternion.premultiply(qOffset).normalize();
+    }
+
+    clone.updateWorldMatrix(true, true);
+
+    let targetY = pt.y;
+    if (surfaceIndex) {
+      const sample = surfaceIndex.sampleDown(worldX, worldZ);
+      targetY = sample.y;
+      if (alignNormal > 0 && sample.hit) {
+        alignUpTowardNormal(clone, sample.normal, alignNormal);
+      }
+    } else if (opts.surface) {
+      const sample = sampleSurfaceDown(opts.surface, worldX, worldZ, surfaceBox, raycaster);
+      targetY = sample.y;
+      if (alignNormal > 0 && sample.hit) {
+        alignUpTowardNormal(clone, sample.normal, alignNormal);
+      }
+    }
+
+    cloneBox.setFromObject(clone);
+    const desiredMinY = targetY - sink;
+    if (!cloneBox.isEmpty()) {
+      cloneBox.getCenter(boxCenter);
+      clone.position.x += worldX - boxCenter.x;
+      clone.position.z += worldZ - boxCenter.z;
+      clone.position.y += desiredMinY - cloneBox.min.y;
+    } else {
+      clone.position.set(worldX, desiredMinY, worldZ);
+    }
+    clone.updateWorldMatrix(true, true);
+
+    setStageblockMeta(clone, { role, relation });
+    group.add(clone);
+  }
+
+  setStageblockMeta(group, { role, relation });
+  group.updateWorldMatrix(true, true);
+  return group;
+}
+

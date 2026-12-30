@@ -24,15 +24,23 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Ensure Linux sharp native binding
+        run: |
+          node --input-type=module -e "import { createRequire } from 'node:module'; const r = createRequire(process.cwd() + '/packages/cli/package.json'); r('sharp');" 2>/dev/null || \
+            npm --prefix packages/cli install --no-save --no-package-lock --os=linux --cpu=x64 sharp
+
       - name: Build packages and sync bundled assets
         run: npm run build
 
       - name: Run offline test suites
         run: npm test
 
-      - name: Verify CLI bundled registry & skill stay in sync
+      - name: Verify bundled registry, skill, starter & examples stay in sync
         run: |
           diff -ru registry/blocks packages/cli/registry/blocks
+          diff -ru registry/blocks starter/src/stageblock
+          diff -ru registry/blocks examples/infinite-world/src/stageblock
+          diff -ru registry/blocks examples/geo-showcase/src/stageblock
           diff -u skills/stageblock/SKILL.md packages/cli/skills/stageblock/SKILL.md
 
       - name: Build starter template
@@ -43,3 +51,90 @@ jobs:
       - name: Verify Three.js compatibility (pinned 0.174.0 + three@latest)
         if: matrix.node-version == 22
         run: npm run test:three-compat
+
+  visual-smoke:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          node --input-type=module -e "import { createRequire } from 'node:module'; const r = createRequire(process.cwd() + '/packages/cli/package.json'); r('sharp');" 2>/dev/null || \
+            npm --prefix packages/cli install --no-save --no-package-lock --os=linux --cpu=x64 sharp
+          npm --prefix starter ci
+
+      - name: Build packages and starter
+        run: |
+          npm run build
+          npm run starter:build
+
+      - name: Verify starter project health with stageblock doctor
+        run: |
+          node packages/cli/dist/index.js doctor --dir starter --json > /tmp/stageblock-doctor.json
+          cat /tmp/stageblock-doctor.json
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            const report = JSON.parse(fs.readFileSync('/tmp/stageblock-doctor.json', 'utf8'));
+            if (report.status === 'ERROR') {
+              console.error('stageblock doctor returned ERROR:', report.checks);
+              process.exit(1);
+            }
+            const byId = new Map((report.checks || []).map((c) => [c.id, c]));
+            for (const id of ['stageblock-config', 'vite-dedupe', 'stage-kit-blocks', 'asset-budget']) {
+              const check = byId.get(id);
+              if (!check || check.status !== 'pass') {
+                console.error('stageblock doctor core check failed:', id, check);
+                process.exit(1);
+              }
+            }
+          "
+
+      - name: Install Playwright Chromium for headless visual inspection
+        run: npx --yes playwright install --with-deps chromium
+
+      - name: Run headless visual & audit smoke gate on starter
+        run: |
+          set -euo pipefail
+          PW_CHROME="$(find "${HOME}/.cache/ms-playwright" -type f \( -path '*/chrome-linux/chrome' -o -path '*/chrome-linux64/chrome' \) 2>/dev/null | head -n 1 || true)"
+          if [ -n "${PW_CHROME}" ] && [ -x "${PW_CHROME}" ]; then
+            export CHROME_PATH="${PW_CHROME}"
+          fi
+
+          npm --prefix starter run preview -- --port 4173 --strictPort --host 127.0.0.1 > /tmp/starter-preview.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "${SERVER_PID}" 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:4173/ >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://localhost:4173/ >/dev/null
+
+          node packages/cli/dist/index.js inspect \
+            --url http://localhost:4173/ \
+            --out .stageblock/ci-visual-smoke \
+            --views hero,sheet,depth,normals \
+            --json > /tmp/stageblock-inspect.json
+          cat /tmp/stageblock-inspect.json
+
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            const res = JSON.parse(fs.readFileSync('/tmp/stageblock-inspect.json', 'utf8'));
+            const consoleErrors = Array.isArray(res.consoleErrors) ? res.consoleErrors : [];
+            const pageErrors = Array.isArray(res.pageErrors) ? res.pageErrors : [];
+            const auditPass = res.audit && res.audit.pass === true;
+            if (consoleErrors.length > 0 || pageErrors.length > 0 || !auditPass) {
+              console.error('Visual smoke gate failed:', { consoleErrors, pageErrors, auditPass, status: res.status });
+              process.exit(1);
+            }
+            console.log('Visual smoke gate passed:', { views: (res.captures || []).map((c) => c.view), status: res.status });
+          "

@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js"
+    "test": "tsc -p tsconfig.test.json && node -e \"import('node:fs').then(fs=>{const d='dist-test/src/stageblock';if(!fs.existsSync(d))return;for(const f of fs.readdirSync(d)){if(!f.endsWith('.js'))continue;const p=d+'/'+f;fs.writeFileSync(p,fs.readFileSync(p,'utf8').replace(/(from\\s+['\\\"])(\\.\\/[^'\\\"]+?)(?<!\\.js)(['\\\"])/g,(_,a,b,c)=>a+b+'.js'+c))}})\" && node --test dist-test/test/*.test.js"
   },
   "dependencies": {
     "@stageblock/layout": "file:../../packages/layout",

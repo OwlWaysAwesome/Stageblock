@@ -226,14 +226,34 @@ export function typecheckTouch(stage?: StageKit.StageHandle) {
     void { s2, sky, csm, probe, probeCtrl };
   }
 
-${hasWebGpu ? `  // v1.0 WebGPU + TSL forward path type checks
+${hasWebGpu ? `  // v1.0 + v3.0 WebGPU + TSL forward path type checks
   const gpuApiAvailable: boolean = WebGpuKit.isWebGpuBrowserApiAvailable();
   const gpuCapPromise: Promise<WebGpuKit.WebGpuCapabilityReport> = WebGpuKit.detectWebGpuCapability();
   const tslMatPromise: Promise<WebGpuKit.TslMaterialResult> = WebGpuKit.createTslPbrMaterial({
     color: '#c8c2b8',
     slopeTint: '#5a7048',
     weatheringStrength: 0.5,
+    triplanar: { scale: 0.5, sharpness: 4.0 },
+    heightBand: { level: 0, height: 1.0, tint: '#2a2620', roughness: 0.16 },
+    macroVariation: { scale: 0.14, strength: 0.18 },
+    groundContactAo: { groundY: 0, height: 0.45, strength: 0.5 },
+    edgeWear: { strength: 0.18, roughnessReduction: 0.14 },
+    rainStreaks: { strength: 0.2, scale: 2.6 },
+    sunBleach: { strength: 0.16, roughnessBoost: 0.12 },
+    aerialMist: { color: '#c8d8e8', density: 0.008, startDistance: 18 },
   });
+  const tslPostPromise: Promise<WebGpuKit.TslPostProcessingHandle | null> =
+    WebGpuKit.createTslPostProcessing(
+      { render() {}, dispose() {} },
+      scene,
+      cam,
+      {
+        bloom: { strength: 0.35, radius: 0.4, threshold: 0.85 },
+        exposure: 1.05,
+        vignette: 0.2,
+        grading: { contrast: 1.04, saturation: 1.08, temperature: 0.1 },
+      },
+    );
   const fwdStagePromise: Promise<WebGpuKit.ForwardStageResult> = WebGpuKit.createForwardStage({
     preferWebGpu: false,
   });
@@ -241,7 +261,14 @@ ${hasWebGpu ? `  // v1.0 WebGPU + TSL forward path type checks
     fallbackToWebGL: true,
     fallbackMode: 'webgl-stage',
   });
-  void { gpuApiAvailable, gpuCapPromise, tslMatPromise, fwdStagePromise, webgpuStagePromise };
+  void {
+    gpuApiAvailable,
+    gpuCapPromise,
+    tslMatPromise,
+    tslPostPromise,
+    fwdStagePromise,
+    webgpuStagePromise,
+  };
   if (stage) {
     const adapted = WebGpuKit.adaptStageHandleToWebGpu(stage, {
       supported: false,
@@ -252,7 +279,7 @@ ${hasWebGpu ? `  // v1.0 WebGPU + TSL forward path type checks
     detachDirector();
   }` : ''}
 
-${hasTiles ? `  // v1.0 Real-world GIS & 3D Tiles context type checks
+${hasTiles ? `  // v1.0 + v3.0 Real-world GIS & 3D Tiles context type checks
   const localMeters: [number, number] = TilesKit.latLonToLocalMeters(37.775, -122.419, 37.774, -122.419);
   const terrariumElev: number = TilesKit.decodeTerrariumPixel(128, 0, 0);
   const osmH: number = TilesKit.parseOsmBuildingHeight({ height: '14 m' });
@@ -268,6 +295,17 @@ ${hasTiles ? `  // v1.0 Real-world GIS & 3D Tiles context type checks
   };
   const demGeo = TilesKit.buildGeoTerrainGeometry(demSample);
   const bldgGeo = TilesKit.buildBuildingGeometry([[-4, -4], [4, -4], [4, 4], [-4, 4]], 12, 0, 0);
+  const gabledGeo = TilesKit.buildBuildingGeometry([[-4, -3], [4, -3], [4, 3], [-4, 3]], 10, 0, 0, {
+    roofShape: 'gabled',
+    roofHeightMeters: 2.8,
+    storyHeightMeters: 3.2,
+  });
+  const hippedGeo = TilesKit.buildBuildingGeometry([[-4, -3], [4, -3], [4, 3], [-4, 3]], 10, 0, 0, {
+    roofShape: 'hipped',
+  });
+  const pyramidalGeo = TilesKit.buildBuildingGeometry([[-3, -3], [3, -3], [3, 3], [-3, 3]], 9, 0, 0, {
+    roofShape: 'pyramidal',
+  });
   const geoCtx = TilesKit.createGeoContext({
     version: 1,
     id: 'compat',
@@ -278,6 +316,9 @@ ${hasTiles ? `  // v1.0 Real-world GIS & 3D Tiles context type checks
     buildings: parsedOsm.buildings,
     roads: parsedOsm.roads,
     water: parsedOsm.water,
+  }, {
+    buildingStyle: 'procedural-facade',
+    roadCurbs: true,
   });
   const loadedCtxPromise = TilesKit.loadGeoContext({
     data: {
@@ -292,7 +333,149 @@ ${hasTiles ? `  // v1.0 Real-world GIS & 3D Tiles context type checks
       water: [],
     },
   });
-  void { localMeters, terrariumElev, osmH, demGeo, bldgGeo, geoCtx, loadedCtxPromise };` : ''}
+  void {
+    localMeters,
+    terrariumElev,
+    osmH,
+    demGeo,
+    bldgGeo,
+    gabledGeo,
+    hippedGeo,
+    pyramidalGeo,
+    geoCtx,
+    loadedCtxPromise,
+  };` : ''}
+
+  // v3.0 ShaderHook, Water caustics, Splats SH1 + asyncSort, Probes irradiance grid, Lens OBB/blueprint
+  StageKit.appendShaderHook(obj.material as THREE.Material, 'compat_hook', (shader) => {
+    void shader.vertexShader;
+  });
+  const hasHookFlag: boolean = StageKit.hasShaderHook(obj.material as THREE.Material, 'compat_hook');
+
+  const causticsWater = StageKit.createWater({
+    mode: 'reflective-pool',
+    caustics: { strength: 0.45, scale: 1.2, speed: 1.0 },
+    depthAbsorption: { enabled: true, coefficient: 0.35, shallowTint: '#48c6b8' },
+    depthSampler: () => 0.8,
+  });
+
+  const splatShData: StageKit.ParsedSplatData = {
+    count: 1,
+    positions: new Float32Array([0, 0, 0]),
+    scales: new Float32Array([0.1, 0.1, 0.1]),
+    rotations: new Float32Array([0, 0, 0, 1]),
+    colors: new Uint8Array([255, 255, 255, 255]),
+    shDegree: 1,
+    shCoeffs: new Float32Array(9),
+  };
+  const splatShHandle = StageKit.createGaussianSplat(splatShData, { asyncSort: true });
+
+  const obbSample: StageKit.OrientedBox | null = StageKit.extractOrientedBox(
+    new THREE.Box3(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1)),
+    obj.matrixWorld,
+  );
+  const obbOverlap: number = obbSample ? StageKit.computeObbOverlapDepth(obbSample, obbSample) : 0;
+  const blueprintSpec: StageKit.BlueprintSpec = {
+    subject: 'compat-pavilion',
+    realWorldDimensionsMeters: { width: 10, depth: 8, height: 4, tolerancePct: 20 },
+    componentCounts: { column: 4 },
+    requiredMaterials: ['stone'],
+  };
+  const livePatchSpec: StageKit.StageblockLivePatch = {
+    stage: { exposure: 1.1 },
+    sky: { time: 0.5 },
+    camera: { position: [0, 3, 8], target: [0, 1, 0], fov: 40 },
+    entities: { hero: { visible: true } },
+    materials: { stone: { roughness: 0.7 } },
+  };
+  const v3LensMode: StageKit.LensMode = 'studio';
+
+  if (stage) {
+    const irrGrid: StageKit.IrradianceGridHandle = StageKit.createIrradianceGrid(stage, {
+      bounds: { min: [-4, 0, -4], max: [4, 4, 4] },
+      counts: [2, 2, 2],
+      autoBake: false,
+    });
+    const irrSample: StageKit.IrradianceSample = irrGrid.sampleAt([0, 1, 0]);
+    void { irrGrid, irrSample };
+  }
+
+  // v3.0 Living Worlds blocks: audio, sequencer, world, scene, viewer
+  const soundscape: StageKit.SoundscapeHandle = StageKit.createSoundscape({ camera: cam });
+  soundscape.addAmbientPreset('forest', 0.4);
+  soundscape.addWaterZone({ position: [0, 0, 0], radius: 8, kind: 'river' });
+  soundscape.triggerFootstep('stone');
+
+  const seq: StageKit.CameraSequencerHandle = StageKit.createCameraSequencer(
+    { camera: cam },
+    {
+      keyframes: [
+        { time: 0, position: [0, 2, 8], target: [0, 1, 0], fov: 40 },
+        { time: 4, position: [6, 3, 6], target: [0, 1, 0], fov: 36 },
+      ],
+      duration: 4,
+      loop: true,
+      ease: 'easeInOutCubic',
+    },
+  );
+  const seqSample: StageKit.CameraSequenceSample = seq.seek(2);
+
+  const chunkStreamer: StageKit.ChunkStreamerHandle<number> = StageKit.createChunkStreamer({
+    chunkSize: 32,
+    viewRadius: 1,
+    lodRadii: [0, 1],
+    maxBuildsPerFrame: 2,
+    createChunk: (ctx) => ctx.lod,
+  });
+  chunkStreamer.streamAll(0, 0);
+
+  const explorer: StageKit.ExplorerControllerHandle = StageKit.createExplorerController(
+    { camera: cam },
+    { sampleHeight: () => 0, waterLevel: -1, mode: 'walk', attachInput: false },
+  );
+  explorer.update(0.016);
+
+  const sceneSpec: StageKit.StageblockSceneSpec = {
+    version: 1,
+    name: 'compat-scene',
+    entities: [{ name: 'box1', kind: 'box', params: { size: [1, 1, 1] }, placement: { groundY: 0 } }],
+  };
+  const builtScenePromise: Promise<StageKit.BuiltSceneHandle> = StageKit.buildSceneFromSpec(sceneSpec);
+  const viewerDefined: boolean = StageKit.defineStageblockViewer();
+
+  // v3.0 @stageblock/layout spatial APIs
+  const surfaceIdx: Layout.SurfaceIndex = Layout.createSurfaceIndex(obj);
+  Layout.place(obj).on(obj, { footprint: 'corners', surfaceIndex: surfaceIdx });
+  Layout.faceToward(obj, [0, 0, 5], { lockPitch: true, yawOffset: 0 });
+  const distCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(10, 0, 0),
+  ]);
+  const distributedGroup = Layout.distributeAlong(obj, distCurve, {
+    spacing: 2,
+    surface: obj,
+    surfaceIndex: surfaceIdx,
+    lateralOffset: 0.5,
+    alternateSides: true,
+  });
+
+  void {
+    hasHookFlag,
+    causticsWater,
+    splatShHandle,
+    obbOverlap,
+    blueprintSpec,
+    livePatchSpec,
+    v3LensMode,
+    soundscape,
+    seq,
+    seqSample,
+    chunkStreamer,
+    explorer,
+    builtScenePromise,
+    viewerDefined,
+    distributedGroup,
+  };
 
   return {
     StageKit,
@@ -357,11 +540,17 @@ ${hasTiles ? `  // v1.0 Real-world GIS & 3D Tiles context type checks
     const runtimeScript = `
       import * as THREE from 'three';
       import { Reflector } from 'three/addons/objects/Reflector.js';
-      import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
       import { CSM } from 'three/addons/csm/CSM.js';
       import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
       import { LUTCubeLoader } from 'three/addons/loaders/LUTCubeLoader.js';
-      import { place, setStageblockMeta, getStageblockMeta } from '@stageblock/layout';
+      import {
+        place,
+        setStageblockMeta,
+        getStageblockMeta,
+        createSurfaceIndex,
+        faceToward,
+        distributeAlong,
+      } from '@stageblock/layout';
       import * as StageKit from './dist/stageblock/index.js';
       import {
         createArch,
@@ -774,17 +963,207 @@ ${hasTiles ? `  // v1.0 Real-world GIS & 3D Tiles context type checks
       if (!vCam || !vCam.layers) {
         throw new Error('Reflector virtual camera inaccessible');
       }
-      if (typeof GTAOPass !== 'function') {
-        throw new Error('GTAOPass export missing');
+      let hasAoAddon = false;
+      try {
+        const gtaoMod = await import('three/addons/postprocessing/GTAOPass.js');
+        hasAoAddon = typeof gtaoMod.GTAOPass === 'function';
+      } catch {
+        const gtaoNodeMod = await import('three/addons/tsl/display/GTAONode.js');
+        hasAoAddon = typeof gtaoNodeMod.ao === 'function';
+      }
+      if (!hasAoAddon) {
+        throw new Error('Neither GTAOPass nor TSL GTAONode addon is available');
+      }
+
+      // Verify v3.0 index.ts exports
+      for (const sym of [
+        'appendShaderHook',
+        'hasShaderHook',
+        'createIrradianceGrid',
+        'extractOrientedBox',
+        'computeObbOverlapDepth',
+        'createTslPostProcessing',
+        'createSoundscape',
+        'createCameraSequencer',
+        'createChunkStreamer',
+        'createExplorerController',
+        'buildSceneFromSpec',
+        'applyScenePatch',
+        'serializeSceneSpec',
+        'StageblockViewerElement',
+        'defineStageblockViewer',
+      ]) {
+        assert(StageKit[sym] !== undefined, 'Missing v3.0 index.ts export: ' + sym);
+      }
+
+      // Exercise v3.0 shaderHook composition & deduplication
+      {
+        const shMat = new THREE.MeshStandardMaterial();
+        assert(!StageKit.hasShaderHook(shMat), 'Fresh material should not have shader hook');
+        const hookOrder = [];
+        StageKit.appendShaderHook(shMat, 'compat_a', () => { hookOrder.push('a'); });
+        StageKit.appendShaderHook(shMat, 'compat_b', () => { hookOrder.push('b'); });
+        StageKit.appendShaderHook(shMat, 'compat_a', () => { hookOrder.push('dup'); });
+        assert(StageKit.hasShaderHook(shMat) && StageKit.hasShaderHook(shMat, 'compat_a'), 'hasShaderHook failed');
+        assert(shMat.customProgramCacheKey() === 'stageblock:compat_a|stageblock:compat_b', 'shaderHook cache key mismatch');
+        shMat.onBeforeCompile({ uniforms: {}, vertexShader: '', fragmentShader: '' }, {});
+        assert(hookOrder.join(',') === 'a,b', 'shaderHook order/dedup failed: ' + hookOrder.join(','));
+        shMat.dispose();
+      }
+
+      // Exercise v3.0 @stageblock/layout APIs: createSurfaceIndex, footprint:'corners', faceToward, distributeAlong
+      {
+        const slopePlane = new THREE.Mesh(
+          new THREE.PlaneGeometry(20, 20, 4, 4),
+          new THREE.MeshBasicMaterial(),
+        );
+        slopePlane.rotation.x = -Math.PI / 2 + 0.15;
+        slopePlane.updateMatrixWorld(true);
+        const surfIndex = createSurfaceIndex(slopePlane);
+        assert(surfIndex.triangleCount > 0, 'createSurfaceIndex produced 0 triangles');
+        const s0 = surfIndex.sampleDown(0, 0);
+        assert(s0.hit && Number.isFinite(s0.y), 'createSurfaceIndex.sampleDown failed');
+
+        const wideProp = new THREE.Mesh(new THREE.BoxGeometry(2, 1, 2), new THREE.MeshBasicMaterial());
+        place(wideProp).on(slopePlane, { x: 0, z: 0, footprint: 'corners', surfaceIndex: surfIndex });
+        const propBox = new THREE.Box3().setFromObject(wideProp);
+        const lowestCornerY = Math.min(
+          surfIndex.sampleDown(-1, -1).y,
+          surfIndex.sampleDown(1, -1).y,
+          surfIndex.sampleDown(-1, 1).y,
+          surfIndex.sampleDown(1, 1).y,
+        );
+        assert(Math.abs(propBox.min.y - lowestCornerY) < 0.05, 'footprint corners grounding mismatch');
+
+        const facing = new THREE.Object3D();
+        facing.position.set(0, 0, 0);
+        faceToward(facing, [10, 5, 0], { lockPitch: true });
+        facing.updateMatrixWorld(true);
+        const fwdDir = new THREE.Vector3(0, 0, 1).applyQuaternion(facing.quaternion);
+        assert(fwdDir.x > 0.99 && Math.abs(fwdDir.y) < 1e-4, 'faceToward lockPitch failed');
+
+        const pathCurve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(-4, 0, 0),
+          new THREE.Vector3(4, 0, 0),
+        ]);
+        const postTpl = new THREE.Mesh(new THREE.BoxGeometry(0.2, 1.0, 0.2), new THREE.MeshBasicMaterial());
+        const distGrp = distributeAlong(postTpl, pathCurve, {
+          count: 5,
+          surface: slopePlane,
+          surfaceIndex: surfIndex,
+          lateralOffset: 0.5,
+          alternateSides: true,
+        });
+        assert(distGrp.children.length === 5, 'distributeAlong expected 5 children');
+      }
+
+      // Exercise v3.0 Probes createIrradianceGrid
+      {
+        const irrGrid = StageKit.createIrradianceGrid(mockStage, {
+          bounds: { min: [-4, 0, -4], max: [4, 4, 4] },
+          counts: [2, 2, 2],
+          autoBake: false,
+          customSampler: () => ({ up: '#d0e2ff', down: '#8c7a62' }),
+        });
+        irrGrid.bake();
+        assert(irrGrid.baked && irrGrid.probeCount === 8, 'createIrradianceGrid bake failed');
+        const irrS = irrGrid.sampleAt([0, 2, 0]);
+        assert(irrS.weight > 0.99 && irrS.up.isColor && irrS.down.isColor, 'createIrradianceGrid sampleAt failed');
+        irrGrid.update(new THREE.Vector3(0, 2, 0));
+        irrGrid.dispose();
+      }
+
+      // Exercise v3.0 Lens SAT OBB helpers
+      {
+        const localUnit = new THREE.Box3(new THREE.Vector3(-1, 0, -0.2), new THREE.Vector3(1, 2, 0.2));
+        const mA = new THREE.Matrix4().makeRotationY(Math.PI / 4);
+        const mB = new THREE.Matrix4().makeTranslation(0.6, 0, 0.6).multiply(new THREE.Matrix4().makeRotationY(Math.PI / 4));
+        const obbA = StageKit.extractOrientedBox(localUnit, mA);
+        const obbB = StageKit.extractOrientedBox(localUnit, mB);
+        assert(obbA && obbB, 'extractOrientedBox returned null');
+        assert(StageKit.computeObbOverlapDepth(obbA, obbA) > 0.35, 'OBB self-overlap expected > 0.35');
+        assert(StageKit.computeObbOverlapDepth(obbA, obbB) === 0, 'Separated rotated OBBs should have 0 overlap');
+      }
+
+      // Exercise v3.0 Audio, Sequencer, World, Scene IR, Viewer (headless Node safe)
+      {
+        const audio = StageKit.createSoundscape({ camera: cam });
+        audio.addAmbientPreset('forest', 0.4);
+        audio.addWaterZone({ position: [0, 0, 0], radius: 6, kind: 'river' });
+        audio.triggerFootstep('stone');
+        audio.update(0.016);
+        audio.dispose();
+
+        const seqCam = new THREE.PerspectiveCamera(40, 16 / 9, 0.1, 100);
+        const seq = StageKit.createCameraSequencer(
+          { camera: seqCam },
+          {
+            keyframes: [
+              { time: 0, position: [0, 2, 8], target: [0, 1, 0], fov: 40 },
+              { time: 4, position: [8, 4, 0], target: [0, 1, 0], fov: 32 },
+            ],
+            duration: 4,
+            loop: false,
+            autoStart: false,
+          },
+        );
+        const midSample = seq.seek(2);
+        assert(Number.isFinite(midSample.position.x) && Math.abs(seqCam.fov - 36) < 0.5, 'sequencer seek failed');
+        seq.dispose();
+
+        const disposedChunks = [];
+        const streamer = StageKit.createChunkStreamer({
+          chunkSize: 32,
+          viewRadius: 1,
+          lodRadii: [0, 1],
+          maxBuildsPerFrame: 4,
+          createChunk: (ctx) => ({ key: ctx.key, lod: ctx.lod }),
+          disposeChunk: (c) => disposedChunks.push(c.key),
+        });
+        streamer.streamAll(0, 0);
+        assert(streamer.getStats().activeChunks === 9, 'chunkStreamer expected 9 active chunks');
+        assert(streamer.getChunk(0, 0)?.lod === 0, 'center chunk should be LOD 0');
+        streamer.dispose();
+        assert(disposedChunks.length === 9, 'chunkStreamer dispose failed');
+
+        const expCam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 100);
+        const explorer = StageKit.createExplorerController(
+          { camera: expCam },
+          { sampleHeight: () => 2.0, waterLevel: 0, mode: 'walk', attachInput: false },
+        );
+        explorer.teleport(3, 4);
+        explorer.update(0.05);
+        assert(explorer.state.position.y >= 3.5, 'explorer walk grounding failed');
+        explorer.dispose();
+
+        const built = await StageKit.buildSceneFromSpec({
+          version: 1,
+          name: 'compat-scene',
+          entities: [
+            { name: 'hero_box', kind: 'box', params: { size: [2, 2, 2] }, placement: { groundY: 0 } },
+          ],
+          camera: { position: [0, 3, 8], target: [0, 1, 0], fov: 40 },
+        });
+        assert(built.entities.has('hero_box'), 'buildSceneFromSpec missing entity');
+        const patchRes = StageKit.applyScenePatch(built, {
+          entities: { hero_box: { position: [1, 1, 0] } },
+        });
+        assert(patchRes.applied.length > 0, 'applyScenePatch failed');
+        const serialized = StageKit.serializeSceneSpec(built);
+        assert(serialized.version === 1 && serialized.entities.length === 1, 'serializeSceneSpec failed');
+        built.dispose();
+
+        assert(StageKit.defineStageblockViewer() === false, 'defineStageblockViewer should return false in Node');
       }
 
       ${hasWebGpu ? `
-      // Verify v1.0 webgpu.ts & three/webgpu + three/tsl compatibility
+      // Verify v1.0 + v3.0 webgpu.ts & three/webgpu + three/tsl compatibility
       const WebGpuKit = await import('./dist/stageblock/webgpu.js');
       for (const sym of [
         'isWebGpuBrowserApiAvailable',
         'detectWebGpuCapability',
         'createTslPbrMaterial',
+        'createTslPostProcessing',
         'adaptStageHandleToWebGpu',
         'createWebGpuStage',
         'createForwardStage',
@@ -808,15 +1187,42 @@ ${hasTiles ? `  // v1.0 Real-world GIS & 3D Tiles context type checks
         color: '#b8b0a0',
         slopeTint: '#557744',
         weatheringStrength: 0.55,
+        triplanar: { scale: 0.5 },
+        heightBand: { level: 0, height: 1.0 },
+        macroVariation: { scale: 0.14, strength: 0.18 },
+        groundContactAo: { groundY: 0 },
+        edgeWear: { strength: 0.18 },
+        rainStreaks: { strength: 0.2 },
+        sunBleach: { strength: 0.16 },
+        aerialMist: { color: '#c8d8e8', density: 0.008 },
       });
       assert(tslStd.material && tslStd.material.isMeshStandardNodeMaterial, 'Expected MeshStandardNodeMaterial');
+      assert(tslStd.features && tslStd.features.length === 9, 'Expected 9 TSL weathering features');
       tslStd.setSlopeTint('#336688');
       tslStd.setWeatheringStrength(0.8);
+      tslStd.setAerialMist?.({ density: 0.015 });
       tslStd.dispose();
 
       const tslPhys = await WebGpuKit.createTslPbrMaterial({ physical: true, clearcoat: 0.5 });
       assert(tslPhys.material && tslPhys.material.isMeshPhysicalNodeMaterial, 'Expected MeshPhysicalNodeMaterial');
       tslPhys.dispose();
+
+      const tslPost = await WebGpuKit.createTslPostProcessing(
+        { render() {}, dispose() {} },
+        new THREE.Scene(),
+        new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 100),
+        {
+          bloom: { strength: 0.35, radius: 0.4, threshold: 0.85 },
+          exposure: 1.1,
+          vignette: 0.2,
+          grading: { contrast: 1.05, saturation: 1.1, temperature: 0.1 },
+        },
+      );
+      assert(tslPost && tslPost.stages.includes('pass'), 'createTslPostProcessing failed');
+      tslPost.setExposure(1.2);
+      tslPost.setVignette(0.3);
+      tslPost.setBloomStrength(0.5);
+      tslPost.dispose();
 
       let webgpuStrictRejected = false;
       try {
@@ -863,7 +1269,7 @@ ${hasTiles ? `  // v1.0 Real-world GIS & 3D Tiles context type checks
       ` : ''}
 
       ${hasTiles ? `
-      // Verify v1.0 tiles.ts runtime compatibility
+      // Verify v1.0 + v3.0 tiles.ts runtime compatibility (including OSM roof synthesis winding)
       const TilesKit = await import('./dist/stageblock/tiles.js');
       for (const sym of [
         'latLonToLocalMeters',
@@ -894,6 +1300,17 @@ ${hasTiles ? `  // v1.0 Real-world GIS & 3D Tiles context type checks
       const bldgGeo = TilesKit.buildBuildingGeometry([[-4, -4], [4, -4], [4, 4], [-4, 4]], 10, 0, 0);
       assertPositiveWinding(bldgGeo, 'tiles_building');
       bldgGeo.dispose();
+      for (const roofShape of ['gabled', 'hipped', 'pyramidal']) {
+        const roofGeo = TilesKit.buildBuildingGeometry(
+          [[-5, -3], [5, -3], [5, 3], [-5, 3]],
+          10,
+          0,
+          0,
+          { roofShape, roofHeightMeters: 2.8 },
+        );
+        assertPositiveWinding(roofGeo, 'tiles_building_' + roofShape);
+        roofGeo.dispose();
+      }
       const geoHandle = TilesKit.createGeoContext({
         version: 1,
         id: 'compat-geo',
@@ -907,10 +1324,11 @@ ${hasTiles ? `  // v1.0 Real-world GIS & 3D Tiles context type checks
           centroid: [0, 0],
           heightMeters: 8,
           minHeightMeters: 0,
+          roofShape: 'gabled',
         }],
         roads: [{ id: 'r1', highway: 'residential', points: [[-20, 0], [20, 0]], widthMeters: 4 }],
         water: [],
-      });
+      }, { buildingStyle: 'procedural-facade', roadCurbs: true });
       assertValidObject(geoHandle.terrainMesh, 'tiles_ctx_terrain', false);
       assert(geoHandle.buildingsGroup.children.length === 1, 'Expected 1 building mesh');
       geoHandle.dispose();

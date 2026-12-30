@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { appendShaderHook } from './shaderHook';
 import type { StageHandle } from './stage';
 
 export type SkyCloudStyle = 'volumetric' | 'stylized';
@@ -131,19 +132,19 @@ interface SkyKeyframe {
 
 const KEYFRAMES: SkyKeyframe[] = [
   {
-    // 0.00 Dawn
+    // 0.00 Dawn — deep pre-dawn cobalt zenith transitioning cleanly into warm peach-gold horizon
     t: 0.0,
     elevationDeg: 7,
     azimuthDeg: -72,
-    sunColor: new THREE.Color('#ffad72'),
-    sunIntensity: 2.8,
-    hemiSky: new THREE.Color('#7f98c8'),
-    hemiGround: new THREE.Color('#3a302a'),
+    sunColor: new THREE.Color('#ffaf6e'),
+    sunIntensity: 2.85,
+    hemiSky: new THREE.Color('#6f90c6'),
+    hemiGround: new THREE.Color('#382e28'),
     hemiIntensity: 0.42,
-    zenithTint: new THREE.Color('#132d63'),
-    horizonTint: new THREE.Color('#f7a272'),
-    mistColor: new THREE.Color('#d8b099'),
-    mistStrength: 0.95,
+    zenithTint: new THREE.Color('#0a225c'),
+    horizonTint: new THREE.Color('#f99c56'),
+    mistColor: new THREE.Color('#d9b296'),
+    mistStrength: 0.92,
     mieG: 0.80,
     mieStrength: 0.68,
     sunDiscStrength: 10.0,
@@ -169,19 +170,19 @@ const KEYFRAMES: SkyKeyframe[] = [
     moonFactor: 0.0,
   },
   {
-    // 0.72 Golden Dusk — crisp twilight cobalt zenith + luminous peach-gold horizon + strong key/fill contrast
+    // 0.72 Golden Dusk — deep cobalt zenith transitioning cleanly into warm amber horizon (no mauve mid-band)
     t: 0.72,
     elevationDeg: 9.5,
     azimuthDeg: 66,
-    sunColor: new THREE.Color('#ffa552'),
+    sunColor: new THREE.Color('#ffa64d'),
     sunIntensity: 3.85,
-    hemiSky: new THREE.Color('#6a88c0'),
-    hemiGround: new THREE.Color('#2d231c'),
+    hemiSky: new THREE.Color('#587dc2'),
+    hemiGround: new THREE.Color('#2b211a'),
     hemiIntensity: 0.42,
-    zenithTint: new THREE.Color('#0c2d6e'),
-    horizonTint: new THREE.Color('#fa9342'),
-    mistColor: new THREE.Color('#dfa77e'),
-    mistStrength: 0.92,
+    zenithTint: new THREE.Color('#071f5e'),
+    horizonTint: new THREE.Color('#ff9638'),
+    mistColor: new THREE.Color('#d8a57c'),
+    mistStrength: 0.90,
     mieG: 0.82,
     mieStrength: 0.85,
     sunDiscStrength: 13.5,
@@ -437,26 +438,32 @@ function createPhysicalSkyMaterial(
         float mieBroad = sbHgPhase(cosTheta, clamp(uMieG, 0.2, 0.88));
         float mieTight = sbHgPhase(cosTheta, 0.945);
 
-        // Crisp twilight sky gradient routed through a clean pale cerulean mid-bridge (zero muddy purple band)
-        vec3 skyMidBridge = mix(
-          vec3(0.42, 0.58, 0.78),
-          uZenithColor * 1.65 + vec3(0.08, 0.14, 0.18),
-          0.55
-        ) * (1.0 - uMoonFactor * 0.72);
-        float horizonToMid = smoothstep(0.015, 0.24, elev);
-        float midToZenith = smoothstep(0.18, 0.68, elev);
-        vec3 baseGrad = mix(uHorizonColor, skyMidBridge, pow(horizonToMid, 0.68));
-        baseGrad = mix(baseGrad, uZenithColor, midToZenith);
-        vec3 rayleighScatter = uZenithColor * rayleighPhase * (0.32 + 0.68 * transmittance.b);
+        // Crisp twilight sky gradient routed through a clean pale champagne-to-cerulean mid-bridge
+        // (preserves deeper cobalt zenith transitioning cleanly into warm amber horizon without mid-sky mauve wash)
+        float twilightMask = (1.0 - smoothstep(0.18, 0.55, sunElev)) * (1.0 - uMoonFactor);
+        vec3 linearBridge = mix(uHorizonColor, uZenithColor, 0.46);
+        vec3 twilightBridge = mix(
+          uHorizonColor * vec3(0.82, 1.06, 1.20) + vec3(0.03, 0.13, 0.18),
+          uZenithColor * 1.48 + vec3(0.05, 0.14, 0.24),
+          0.56
+        );
+        vec3 skyMidBridge = mix(linearBridge, twilightBridge, twilightMask);
+        float horizonToMid = smoothstep(0.012, 0.18, elev);
+        float midToZenith = smoothstep(0.12, 0.48, elev);
+        vec3 deepZenith = mix(uZenithColor, uZenithColor * mix(1.06, 0.82, smoothstep(0.32, 0.88, elev)), twilightMask);
+        vec3 baseGrad = mix(uHorizonColor, skyMidBridge, pow(horizonToMid, 0.72));
+        baseGrad = mix(baseGrad, deepZenith, midToZenith);
+        vec3 rayleighScatter = deepZenith * rayleighPhase * (0.30 + 0.70 * transmittance.b);
 
         vec2 dirXZ = normalize(dir.xz + vec2(1e-5, 0.0));
         vec2 sunXZ = normalize(sunDir.xz + vec2(1e-5, 0.0));
         float azAlign = clamp(dot(dirXZ, sunXZ) * 0.5 + 0.5, 0.0, 1.0);
-        float horizonBand = pow(1.0 - elev, 6.2);
-        float warmBelt = horizonBand * (0.22 + 0.78 * pow(azAlign, 2.8)) * (1.0 - uMoonFactor * 0.65);
+        float horizonBand = pow(1.0 - elev, mix(6.2, 8.0, twilightMask));
+        float azBelt = mix(0.22 + 0.78 * pow(azAlign, 2.8), 0.13 + 0.87 * pow(azAlign, 3.2), twilightMask);
+        float warmBelt = horizonBand * azBelt * (1.0 - uMoonFactor * 0.65);
 
-        vec3 upperSky = mix(baseGrad, rayleighScatter, 0.24);
-        upperSky = mix(upperSky, uHorizonColor * (1.12 + 0.14 * sunTrans), clamp(warmBelt * 0.84, 0.0, 0.92));
+        vec3 upperSky = mix(baseGrad, rayleighScatter, 0.22);
+        upperSky = mix(upperSky, uHorizonColor * (1.14 + 0.14 * sunTrans), clamp(warmBelt * 0.86, 0.0, 0.92));
 
         float horizonVis = smoothstep(-0.06, 0.03, h);
         float mieHalo = (min(mieBroad * 0.15, 1.8) + min(mieTight * 0.045, 2.8)) * uTurbidity * uMieStrength * horizonVis;
@@ -662,10 +669,10 @@ export function createPhysicalSky(
 
   const skyUniforms: PhysicalSkyUniformMap = {
     uSunDir: { value: sunDirection.clone() },
-    uSunColor: { value: new THREE.Color('#ffa552') },
-    uZenithColor: { value: new THREE.Color('#0c2d6e') },
-    uHorizonColor: { value: new THREE.Color('#fa9342') },
-    uGroundColor: { value: new THREE.Color('#2d231c') },
+    uSunColor: { value: new THREE.Color('#ffa64d') },
+    uZenithColor: { value: new THREE.Color('#071f5e') },
+    uHorizonColor: { value: new THREE.Color('#ff9638') },
+    uGroundColor: { value: new THREE.Color('#2b211a') },
     uMieG: { value: 0.82 },
     uMieStrength: { value: 0.85 },
     uSunDiscStrength: { value: 13.5 },
@@ -1018,18 +1025,7 @@ export function createPhysicalSky(
   function applyAerialMist<T extends THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>(
     material: T,
   ): T {
-    const prevCompile = material.onBeforeCompile;
-    const hasPrevKey =
-      material.customProgramCacheKey !== THREE.Material.prototype.customProgramCacheKey;
-    const prevKey = hasPrevKey ? material.customProgramCacheKey.bind(material) : null;
-
-    material.customProgramCacheKey = () => {
-      const base = prevKey ? prevKey() : '';
-      return base ? `${base}|sb_sky_mist_v1` : 'sb_sky_mist_v1';
-    };
-
-    material.onBeforeCompile = (shader, renderer) => {
-      if (prevCompile) prevCompile.call(material, shader, renderer);
+    appendShaderHook(material, 'sky_mist_v1', (shader) => {
       for (const [k, u] of Object.entries(mistUniforms)) {
         shader.uniforms[k] = u;
       }
@@ -1057,28 +1053,29 @@ export function createPhysicalSky(
           );
       }
 
-      shader.fragmentShader = shader.fragmentShader
-        .replace(
-          '#include <common>',
-          `#include <common>\nvarying vec3 vSbMistWorldPos;\n${MIST_PARS_FRAGMENT}`,
-        )
-        .replace(
-          '#include <fog_fragment>',
-          `{
-            vec3 sbMistDelta = vSbMistWorldPos - cameraPosition;
-            float sbMistDist = length( sbMistDelta );
-            float sbDistT = smoothstep( uSbMistStart, max( uSbMistEnd, uSbMistStart + 1.0 ), sbMistDist );
-            float sbHeightAtten = exp( -max( vSbMistWorldPos.y - uSbMistBaseY, 0.0 ) / max( uSbMistHeightFalloff, 1.0 ) );
-            float sbFogAmt = clamp( sbDistT * sbHeightAtten * uSbMistMaxOpacity, 0.0, uSbMistMaxOpacity );
-            vec3 sbViewDir = sbMistDelta / max( sbMistDist, 0.0001 );
-            float sbInScatter = pow( clamp( dot( sbViewDir, normalize( uSbMistSunDir ) ), 0.0, 1.0 ), 5.0 );
-            vec3 sbMistFinalCol = mix( uSbMistColor, uSbMistSunColor, sbInScatter * 0.45 );
-            gl_FragColor.rgb = mix( gl_FragColor.rgb, sbMistFinalCol, sbFogAmt );
-          }`,
-        );
-    };
+      if (!shader.fragmentShader.includes('uSbMistColor')) {
+        shader.fragmentShader = shader.fragmentShader
+          .replace(
+            '#include <common>',
+            `#include <common>\nvarying vec3 vSbMistWorldPos;\n${MIST_PARS_FRAGMENT}`,
+          )
+          .replace(
+            '#include <fog_fragment>',
+            `{
+              vec3 sbMistDelta = vSbMistWorldPos - cameraPosition;
+              float sbMistDist = length( sbMistDelta );
+              float sbDistT = smoothstep( uSbMistStart, max( uSbMistEnd, uSbMistStart + 1.0 ), sbMistDist );
+              float sbHeightAtten = exp( -max( vSbMistWorldPos.y - uSbMistBaseY, 0.0 ) / max( uSbMistHeightFalloff, 1.0 ) );
+              float sbFogAmt = clamp( sbDistT * sbHeightAtten * uSbMistMaxOpacity, 0.0, uSbMistMaxOpacity );
+              vec3 sbViewDir = sbMistDelta / max( sbMistDist, 0.0001 );
+              float sbInScatter = pow( clamp( dot( sbViewDir, normalize( uSbMistSunDir ) ), 0.0, 1.0 ), 5.0 );
+              vec3 sbMistFinalCol = mix( uSbMistColor, uSbMistSunColor, sbInScatter * 0.45 );
+              gl_FragColor.rgb = mix( gl_FragColor.rgb, sbMistFinalCol, sbFogAmt );
+            }`,
+          );
+      }
+    });
 
-    material.needsUpdate = true;
     return material;
   }
 
@@ -1191,6 +1188,12 @@ export interface SunShaftsOptions {
   opacity?: number;
   /** Sunbeam tint color (defaults to `sky.sunLight.color`). */
   color?: THREE.ColorRepresentation;
+  /** Animated volumetric dust-mote density modulation strength in `[0..1]` (default `0.35`). */
+  dustModulation?: number;
+  /** Smoothly attenuate sun shafts near the horizon / low sun elevation and ground plane (default `true`). */
+  horizonFade?: boolean;
+  /** Optional world-Y ground elevation for smooth bottom contact fade when `horizonFade` is enabled. */
+  groundY?: number;
   name?: string;
 }
 
@@ -1212,6 +1215,10 @@ export function createSunShafts(
   const width = Math.max(0.5, opts.width ?? 3.8);
   const length = Math.max(2.0, opts.length ?? 18.0);
   const opacity = THREE.MathUtils.clamp(opts.opacity ?? 0.11, 0.01, 0.45);
+  const dustModulation = THREE.MathUtils.clamp(opts.dustModulation ?? 0.35, 0, 1);
+  const horizonFade = opts.horizonFade !== false;
+  const hasGroundY = opts.groundY !== undefined && Number.isFinite(opts.groundY);
+  const groundY = hasGroundY ? opts.groundY! : 0;
   const anchors = opts.anchors.length > 0 ? opts.anchors : [[0, 6, 0]];
 
   // Crossed dual-plane shaft quad centered vertically along -Y so it aims cleanly down sun rays
@@ -1260,6 +1267,10 @@ export function createSunShafts(
     uOpacity: { value: opacity },
     uTime: { value: 0 },
     uSunDir: { value: sky.sunDirection.clone().normalize() },
+    uDustModulation: { value: dustModulation },
+    uHorizonFade: { value: horizonFade ? 1.0 : 0.0 },
+    uHasGroundY: { value: hasGroundY ? 1.0 : 0.0 },
+    uGroundY: { value: groundY },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -1295,26 +1306,83 @@ export function createSunShafts(
       uniform float uOpacity;
       uniform float uTime;
       uniform vec3 uSunDir;
+      uniform float uDustModulation;
+      uniform float uHorizonFade;
+      uniform float uHasGroundY;
+      uniform float uGroundY;
       varying vec2 vUv;
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
+
+      float sbShaftHash31(vec3 p) {
+        p = fract(p * 0.1031);
+        p += dot(p, p.yzx + 33.33);
+        return fract((p.x + p.y) * p.z);
+      }
+
+      float sbShaftNoise3(vec3 p) {
+        vec3 i = floor(p);
+        vec3 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float n000 = sbShaftHash31(i + vec3(0.0, 0.0, 0.0));
+        float n100 = sbShaftHash31(i + vec3(1.0, 0.0, 0.0));
+        float n010 = sbShaftHash31(i + vec3(0.0, 1.0, 0.0));
+        float n110 = sbShaftHash31(i + vec3(1.0, 1.0, 0.0));
+        float n001 = sbShaftHash31(i + vec3(0.0, 0.0, 1.0));
+        float n101 = sbShaftHash31(i + vec3(1.0, 0.0, 1.0));
+        float n011 = sbShaftHash31(i + vec3(0.0, 1.0, 1.0));
+        float n111 = sbShaftHash31(i + vec3(1.0, 1.0, 1.0));
+        float nx00 = mix(n000, n100, f.x);
+        float nx10 = mix(n010, n110, f.x);
+        float nx01 = mix(n001, n101, f.x);
+        float nx11 = mix(n011, n111, f.x);
+        float nxy0 = mix(nx00, nx10, f.y);
+        float nxy1 = mix(nx01, nx11, f.y);
+        return mix(nxy0, nxy1, f.z);
+      }
 
       void main() {
         // Soft Gaussian lateral falloff + smooth top/bottom fade (max(..., 0.0) prevents pow(neg, 2.2) NaN at vUv.x == 1.0!)
         float edgeX = max(sin(clamp(vUv.x, 0.0, 1.0) * 3.14159265), 0.0);
         float beamProfile = pow(edgeX, 2.2);
-        float lenFade = smoothstep(0.0, 0.22, vUv.y) * (1.0 - smoothstep(0.68, 1.0, vUv.y));
+        float bottomEdge = uHorizonFade > 0.5 ? 0.30 : 0.22;
+        float lenFade = smoothstep(0.0, bottomEdge, vUv.y) * (1.0 - smoothstep(0.68, 1.0, vUv.y));
 
         // Gentle multi-ray shimmer mimicking sunlight filtering through moving leaves
         float rays = 0.65 + 0.35 * sin(vUv.x * 18.0 + uTime * 0.45 + vWorldPos.x * 0.3);
 
-        // Hide edge-on card planes smoothly so shafts never show flat edges
-        vec3 viewDir = normalize(cameraPosition - vWorldPos);
-        float viewSoft = pow(max(abs(dot(normalize(vWorldNormal), viewDir)), 0.0), 1.15);
-        float sunForward = 0.35 + 0.65 * pow(clamp(dot(-viewDir, normalize(uSunDir)), 0.0, 1.0), 1.8);
-        float sunUp = smoothstep(0.0, 0.16, uSunDir.y);
+        // Optional drifting atmospheric dust-mote density modulation
+        float dustField = 1.0;
+        if (uDustModulation > 0.001) {
+          vec3 dp = vWorldPos * 0.42 + vec3(uTime * 0.08, -uTime * 0.05, uTime * 0.06);
+          float d1 = sbShaftNoise3(dp);
+          float d2 = sbShaftNoise3(dp * 2.15 + vec3(7.3, -4.1, 3.7) - vec3(0.0, uTime * 0.09, 0.0));
+          float dustVal = d1 * 0.65 + d2 * 0.35;
+          dustField = mix(1.0, 0.45 + 0.95 * smoothstep(0.18, 0.85, dustVal), uDustModulation);
+        }
 
-        float alpha = beamProfile * lenFade * rays * viewSoft * sunForward * sunUp * uOpacity;
+        // Hide edge-on card planes smoothly so shafts never show flat edges
+        vec3 toCam = cameraPosition - vWorldPos;
+        float camDist = max(length(toCam), 0.0001);
+        vec3 viewDir = toCam / camDist;
+        float viewSoft = pow(max(abs(dot(normalize(vWorldNormal), viewDir)), 0.0), 1.15);
+        vec3 sunNorm = normalize(uSunDir);
+        float sunForward = 0.35 + 0.65 * pow(clamp(dot(-viewDir, sunNorm), 0.0, 1.0), 1.8);
+        float sunUp = smoothstep(0.0, 0.16, sunNorm.y);
+
+        // Smooth horizon / distance / ground-contact attenuation
+        float horizonAtten = 1.0;
+        if (uHorizonFade > 0.5) {
+          float sunHorizon = smoothstep(0.02, 0.22, sunNorm.y);
+          float distFade = 1.0 - smoothstep(45.0, 145.0, camDist);
+          float nearFade = smoothstep(0.4, 2.0, camDist);
+          float groundAtten = uHasGroundY > 0.5
+            ? smoothstep(uGroundY - 0.12, uGroundY + 1.15, vWorldPos.y)
+            : 1.0;
+          horizonAtten = sunHorizon * distFade * nearFade * groundAtten;
+        }
+
+        float alpha = beamProfile * lenFade * rays * dustField * viewSoft * sunForward * sunUp * horizonAtten * uOpacity;
         if (!(alpha >= 0.002)) discard;
         gl_FragColor = vec4(uColor * alpha, alpha);
       }
@@ -1338,9 +1406,11 @@ export function createSunShafts(
   const downAxis = new THREE.Vector3(0, -1, 0);
   const rayDir = new THREE.Vector3();
   const qAlign = new THREE.Quaternion();
+  const lastSunDir = new THREE.Vector3();
 
   const updateMatrices = (): void => {
-    rayDir.copy(sky.sunDirection).negate().normalize();
+    lastSunDir.copy(sky.sunDirection).normalize();
+    rayDir.copy(lastSunDir).negate();
     qAlign.setFromUnitVectors(downAxis, rayDir);
     for (let i = 0; i < anchors.length; i++) {
       const [ax, ay, az] = anchors[i];
@@ -1364,6 +1434,9 @@ export function createSunShafts(
       simTime = elapsed !== undefined && elapsed > 0 ? elapsed : simTime + dt;
       uniforms.uTime.value = simTime;
       uniforms.uSunDir.value.copy(sky.sunDirection).normalize();
+      if (uniforms.uSunDir.value.distanceToSquared(lastSunDir) > 1e-6) {
+        updateMatrices();
+      }
       if (opts.color === undefined) {
         uniforms.uColor.value.copy(sky.sunLight.color);
       }

@@ -6,18 +6,31 @@ export {
 } from './types.js';
 
 export {
+  createSurfaceIndex,
+  type SurfaceIndex,
+  type SurfaceIndexOptions,
+  type SurfaceRaycastHit,
+} from './spatialIndex.js';
+
+export {
   place,
   align,
   span,
   embed,
   sampleSurfaceDown,
+  faceToward,
+  distributeAlong,
   type PlacementAnchor,
+  type PlacementFootprint,
   type PlaceOnOptions,
   type AlignSide,
   type AlignAgainstOptions,
   type SpanBetweenOptions,
   type EmbedIntoOptions,
   type SurfaceSample,
+  type FaceTowardTarget,
+  type FaceTowardOptions,
+  type DistributeAlongOptions,
 } from './place.js';
 
 export {

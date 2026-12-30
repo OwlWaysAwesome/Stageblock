@@ -54,6 +54,10 @@ export interface CoupledRigHandle {
   readonly preset: RigPreset;
   readonly sunDirection: THREE.Vector3;
   readonly sunLight: THREE.DirectionalLight;
+  /** Opposite-azimuth atmospheric sky-bounce GI directional fill light (castShadow=false). */
+  readonly bounceLight: THREE.DirectionalLight;
+  /** Grazing backlight rim kicker separating hero silhouettes and beveled edges (castShadow=false). */
+  readonly rimLight: THREE.DirectionalLight;
   readonly hemiLight: THREE.HemisphereLight;
   readonly skyMesh: THREE.Mesh;
   readonly fog: THREE.FogExp2;
@@ -92,15 +96,15 @@ const RIG_PRESETS: Record<RigPreset, RigPresetConfig> = {
     sunColor: '#ffba6e',
     sunIntensity: 3.4,
     hemiIntensity: 0.65,
-    skyTopColor: '#12468f',
-    skyHorizonColor: '#f5984c',
-    groundColor: '#3a3027',
+    skyTopColor: '#092a6d',
+    skyHorizonColor: '#ff9640',
+    groundColor: '#362c24',
     fogColor: '#d9b596',
     fogDensity: 0.0052,
     exposure: 1.0,
     envIntensity: 0.9,
-    sunDiscStrength: 6.0,
-    mieStrength: 0.55,
+    sunDiscStrength: 6.5,
+    mieStrength: 0.58,
   },
   'overcast-mist': {
     sunAzimuthDeg: 55,
@@ -137,18 +141,18 @@ const RIG_PRESETS: Record<RigPreset, RigPresetConfig> = {
   'gallery-matte': {
     sunAzimuthDeg: 32,
     sunElevationDeg: 54,
-    sunColor: '#fffaf2',
+    sunColor: '#fffdf8',
     sunIntensity: 2.5,
-    hemiIntensity: 0.9,
-    skyTopColor: '#e8ecf0',
-    skyHorizonColor: '#f4f3ef',
-    groundColor: '#d6d6d4',
-    fogColor: '#efeee9',
-    fogDensity: 0.0025,
+    hemiIntensity: 1.05,
+    skyTopColor: '#f0f3f7',
+    skyHorizonColor: '#f7f7f6',
+    groundColor: '#eceef1',
+    fogColor: '#f3f3f1',
+    fogDensity: 0.0022,
     exposure: 1.0,
     envIntensity: 1.0,
-    sunDiscStrength: 2.4,
-    mieStrength: 0.16,
+    sunDiscStrength: 2.2,
+    mieStrength: 0.14,
   },
   'stylized-daylight': {
     sunAzimuthDeg: 34,
@@ -235,32 +239,47 @@ function createSkyMaterial(uniforms: {
         float h = dir.y;
         float elev = clamp(h, 0.0, 1.0);
 
-        // Perceptually balanced twilight gradient: stays crisp cobalt-blue in upper camera view (elev 0.18..0.40)
-        // while keeping warm golden-amber tight along the solar horizon instead of linear-RGB mauve wash.
-        float zenithT = smoothstep(0.03, 0.36, elev);
-        vec3 upperLifted = uTopColor * mix(1.55, 1.0, smoothstep(0.18, 0.72, elev));
-        vec3 midBridge = mix(uHorizonColor, upperLifted, pow(zenithT, 0.68));
-        vec3 upperSky = mix(midBridge, upperLifted, smoothstep(0.16, 0.58, elev));
+        // Perceptually balanced twilight gradient: preserves deep cobalt-blue in upper camera view (elev 0.16..0.45)
+        // and transitions cleanly through a luminous pale champagne-cerulean bridge into warm amber along the horizon,
+        // avoiding the linear-RGB mauve wash while keeping neutral/overcast/studio presets linear and smooth.
+        float warmCoolContrast = clamp((uHorizonColor.r - uHorizonColor.b) * 1.45, 0.0, 1.0)
+          * clamp((uTopColor.b - uTopColor.r) * 3.2, 0.0, 1.0);
 
-        // Directional solar-side horizon belt concentrated near the sun azimuth
+        float lowToMid = smoothstep(0.015, 0.17, elev);
+        float midToZenith = smoothstep(0.11, 0.44, elev);
+        vec3 deepZenith = uTopColor * mix(1.08, 0.82, smoothstep(0.28, 0.88, elev));
+        vec3 linearBridge = mix(uHorizonColor, uTopColor, 0.45);
+        vec3 cleanTwilightBridge = mix(
+          uHorizonColor * vec3(0.84, 1.04, 1.18) + vec3(0.03, 0.12, 0.16),
+          uTopColor * 1.32 + vec3(0.06, 0.14, 0.22),
+          0.54
+        );
+        vec3 skyMidBridge = mix(linearBridge, cleanTwilightBridge, warmCoolContrast);
+
+        vec3 baseGrad = mix(uHorizonColor, skyMidBridge, pow(lowToMid, 0.72));
+        vec3 upperSky = mix(baseGrad, mix(uTopColor, deepZenith, warmCoolContrast), midToZenith);
+
+        // Directional solar-side horizon belt concentrated tightly near the sun azimuth
         float sunCos = clamp(dot(dir, sunDir), -1.0, 1.0);
         float sunPos = max(sunCos, 0.0);
         vec2 dirXZ = normalize(dir.xz + vec2(1e-5, 0.0));
         vec2 sunXZ = normalize(sunDir.xz + vec2(1e-5, 0.0));
         float sunAzimuthAlign = clamp(dot(dirXZ, sunXZ) * 0.5 + 0.5, 0.0, 1.0);
-        float horizonBand = pow(1.0 - elev, 6.2);
-        float warmBelt = horizonBand * (0.24 + 0.76 * pow(sunAzimuthAlign, 2.8));
-        upperSky = mix(upperSky, uHorizonColor * 1.12, clamp(warmBelt * 0.75, 0.0, 0.85));
+        float horizonExp = mix(6.2, 7.8, warmCoolContrast);
+        float horizonBand = pow(1.0 - elev, horizonExp);
+        float azFocus = mix(0.24 + 0.76 * pow(sunAzimuthAlign, 2.8), 0.14 + 0.86 * pow(sunAzimuthAlign, 3.2), warmCoolContrast);
+        float warmBelt = horizonBand * azFocus;
+        upperSky = mix(upperSky, uHorizonColor * 1.14, clamp(warmBelt * 0.78, 0.0, 0.88));
 
         float groundT = smoothstep(-0.22, 0.02, h);
         vec3 baseSky = mix(uGroundColor, upperSky, groundT);
 
-        // Coupled Mie scatter halo + crisp solar disc aligned to uSunDir
-        float horizonGlow = pow(1.0 - clamp(abs(h), 0.0, 1.0), 6.5) * (0.10 + 0.90 * pow(max(sunPos, 0.0001), 3.5));
-        float mieHalo = pow(max(sunPos, 0.0001), 24.0) * uMieStrength;
-        float sunCore = smoothstep(0.9982, 0.9995, sunCos) * uSunDiscStrength;
+        // Coupled Mie scatter halo (broad + tight corona) + physical 0.53-deg crisp HDR solar disc
+        float horizonGlow = pow(1.0 - clamp(abs(h), 0.0, 1.0), 7.2) * (0.08 + 0.92 * pow(max(sunPos, 0.0001), 3.8));
+        float mieHalo = (pow(max(sunPos, 0.0001), 16.0) * 0.45 + pow(max(sunPos, 0.0001), 140.0) * 1.45) * uMieStrength;
+        float sunCore = smoothstep(0.99962, 0.99990, sunCos) * uSunDiscStrength * 1.65 * smoothstep(-0.02, 0.01, h);
 
-        vec3 skyColor = baseSky + uSunColor * (horizonGlow * 0.24 + mieHalo + sunCore);
+        vec3 skyColor = baseSky + uSunColor * (horizonGlow * 0.28 + mieHalo + sunCore);
         gl_FragColor = vec4(max(skyColor, vec3(0.0)), 1.0);
       }
     `,
@@ -501,15 +520,49 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
   sunLight.shadow.camera.top = shadowFrustumSize;
   sunLight.shadow.camera.bottom = -shadowFrustumSize;
   sunLight.shadow.bias = -0.0003;
-  sunLight.shadow.normalBias = 0.025;
-  sunLight.shadow.radius = 2.5;
+  sunLight.shadow.normalBias = 0.022;
+  sunLight.shadow.radius = 2.6;
   sunLight.shadow.camera.updateProjectionMatrix();
   stage.scene.add(sunLight);
   stage.scene.add(sunLight.target);
 
-  // 4) Matched Hemisphere Bounce Fill
-  const hemiSkyColor = skyTopColor.clone().lerp(skyHorizonColor, 0.45);
-  const hemiLight = new THREE.HemisphereLight(hemiSkyColor, groundColor, hemiIntensity);
+  // 3b) UE5-Style Coupled Opposite Sky-Bounce Fill + Grazing Rim Kicker (zero shadow-map overhead!)
+  const bounceColor = skyTopColor.clone().lerp(skyHorizonColor, 0.36);
+  const bounceLight = new THREE.DirectionalLight(bounceColor, Math.max(0.18, hemiIntensity * 0.58));
+  bounceLight.name = 'stageblock_bounce_light';
+  bounceLight.castShadow = false;
+  bounceLight.target.position.set(0, 0, 0);
+  stage.scene.add(bounceLight);
+  stage.scene.add(bounceLight.target);
+
+  const rimColor = sunColor.clone().lerp(skyHorizonColor, 0.45);
+  const rimLight = new THREE.DirectionalLight(rimColor, Math.max(0.22, sunIntensity * 0.20));
+  rimLight.name = 'stageblock_rim_light';
+  rimLight.castShadow = false;
+  rimLight.target.position.set(0, 0, 0);
+  stage.scene.add(rimLight);
+  stage.scene.add(rimLight.target);
+
+  function syncSecondaryCinemaLights(): void {
+    bounceLight.position.set(
+      -sunDirection.x * 55,
+      Math.max(0.32, sunDirection.y * 0.55 + 0.32) * 55,
+      -sunDirection.z * 55,
+    );
+    // Low grazing back-quarter rim light for instant AAA silhouette edge separation
+    const rx = -sunDirection.x * 0.72 - sunDirection.z * 0.69;
+    const rz = sunDirection.x * 0.69 - sunDirection.z * 0.72;
+    rimLight.position.set(rx * 50, Math.max(0.18, sunDirection.y * 0.35 + 0.14) * 50, rz * 50);
+  }
+  syncSecondaryCinemaLights();
+
+  // 4) Matched Hemisphere Bounce Fill (tuned down ~18% on outdoor rigs for deeper 3D shadow contrast;
+  // kept full neutral architectural fill on gallery-matte so white plaster ceilings stay crisp off-white)
+  const hemiSkyColor = skyTopColor
+    .clone()
+    .lerp(skyHorizonColor, preset === 'gallery-matte' ? 0.62 : 0.45);
+  const hemiScale = preset === 'gallery-matte' ? 1.0 : 0.82;
+  const hemiLight = new THREE.HemisphereLight(hemiSkyColor, groundColor, hemiIntensity * hemiScale);
   hemiLight.name = 'stageblock_hemi_light';
   stage.scene.add(hemiLight);
 
@@ -582,6 +635,7 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
     computeSunDirection(currentAzimuthDeg, currentElevationDeg, sunDirection);
     skyUniforms.uSunDir.value.copy(sunDirection);
     sunLight.position.copy(sunDirection).multiplyScalar(60);
+    syncSecondaryCinemaLights();
     for (const shaft of shafts) {
       orientShaftToSun(shaft);
     }
@@ -597,6 +651,10 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
     stage.scene.remove(skyMesh);
     stage.scene.remove(sunLight);
     stage.scene.remove(sunLight.target);
+    stage.scene.remove(bounceLight);
+    stage.scene.remove(bounceLight.target);
+    stage.scene.remove(rimLight);
+    stage.scene.remove(rimLight.target);
     stage.scene.remove(hemiLight);
     if (stage.scene.fog === fog) {
       stage.scene.fog = null;
@@ -630,6 +688,8 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
     skyMaterial.dispose();
     pmremGenerator.dispose();
     sunLight.dispose();
+    bounceLight.dispose();
+    rimLight.dispose();
     hemiLight.dispose();
   }
 
@@ -637,6 +697,8 @@ export function createCoupledRig(stage: StageHandle, opts: CoupledRigOptions = {
     preset,
     sunDirection,
     sunLight,
+    bounceLight,
+    rimLight,
     hemiLight,
     skyMesh,
     fog,

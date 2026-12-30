@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import {
   applySurfaceWeathering,
@@ -12,11 +13,54 @@ import {
   type FoliageCardOptions,
 } from './foliage';
 
+export type QualityProfile = 'web' | 'showcase' | 'cinema';
+
+export const QUALITY_PROFILE_BUDGETS_MB: Record<QualityProfile, number> = {
+  web: 4,
+  showcase: 20,
+  cinema: 60,
+};
+
+export interface QualityProfileSettings {
+  profile: QualityProfile;
+  budgetMB: number;
+  maxTexSize: number;
+  shadowMapSize: number;
+  dprCap: number;
+  msaaSamples: number;
+  gtaoScale: number;
+}
+
+export type AssetTextureFormat = 'webp' | 'ktx2';
+export type Ktx2Codec = 'etc1s' | 'uastc';
+export type Ktx2Supercompression = 'basislz' | 'zstd' | 'none';
+
+export interface AssetProfileVariant {
+  files?: Partial<StageblockAssetManifest['files']>;
+  totalBytes: number;
+  resolution?: string;
+  textureFormat?: AssetTextureFormat;
+  ktx2?: {
+    codec: Ktx2Codec;
+    supercompression: Ktx2Supercompression;
+    mipmaps: boolean;
+  };
+}
+
 export interface StageblockAssetManifest {
   id: string;
-  source: 'polyhaven' | 'local';
+  source:
+    | 'polyhaven'
+    | 'ambientcg'
+    | 'sketchfab'
+    | 'smithsonian'
+    | 'eztree'
+    | 'meshy'
+    | 'tripo'
+    | 'hunyuan3d'
+    | 'local';
   type: 'model' | 'texture' | 'hdri' | 'card' | 'splat';
-  license: 'CC0' | 'custom';
+  license: 'CC0' | 'MIT' | 'custom';
   files: {
     glb?: string;
     hdri?: string;
@@ -33,6 +77,14 @@ export interface StageblockAssetManifest {
     resolution?: string;
     splats?: number;
   };
+  profile?: QualityProfile;
+  textureFormat?: AssetTextureFormat;
+  ktx2?: {
+    codec: Ktx2Codec;
+    supercompression: Ktx2Supercompression;
+    mipmaps: boolean;
+  };
+  profiles?: Partial<Record<QualityProfile, AssetProfileVariant>>;
   splat?: {
     format: 'spz' | 'splat';
     count: number;
@@ -47,6 +99,14 @@ export interface StageblockAssetManifest {
     shadowMode: 'alphaTest';
     coveragePct: number;
     bleedPx: number;
+  };
+  decal?: {
+    enabled: boolean;
+    nonTiling: boolean;
+    hasAlpha: boolean;
+    alphaTest: number;
+    coveragePct: number;
+    wrapMode: 'clamp' | 'repeat';
   };
   bounds?: {
     size: [number, number, number];
@@ -102,12 +162,32 @@ export interface LoadPbrMaterialOptions {
   anisotropy?: number;
   /** Material face culling side (default `THREE.FrontSide`). */
   side?: THREE.Side;
+  /** Enable alpha blending (defaults to `true` when `manifest.decal?.hasAlpha` is set). */
+  transparent?: boolean;
+  /** Alpha cutout discard threshold in `[0, 1]` (defaults to `manifest.decal.alphaTest` when `manifest.decal?.hasAlpha` is set). */
+  alphaTest?: number;
+  /** Write depth buffer (defaults to `false` when `manifest.decal?.hasAlpha` is set). */
+  depthWrite?: boolean;
+  /** Enable polygon offset to prevent coplanar z-fighting on decals (defaults to `true` when `manifest.decal?.hasAlpha` is set). */
+  polygonOffset?: boolean;
+  /** Polygon offset factor (defaults to `-1` when `manifest.decal?.hasAlpha` is set). */
+  polygonOffsetFactor?: number;
+  /** Polygon offset units (defaults to `-1` when `manifest.decal?.hasAlpha` is set). */
+  polygonOffsetUnits?: number;
   /** Upgrade to `THREE.MeshPhysicalMaterial` for clearcoat, transmission, sheen, iridescence, or glass/candy/jade surfaces. */
   physical?: boolean | PhysicalMaterialOptions;
   /** Optional `applySurfaceWeathering` configuration applied automatically after map wiring. */
   weathering?: SurfaceWeatheringOptions;
   /** Optional shared `THREE.TextureLoader` instance. */
   textureLoader?: THREE.TextureLoader;
+  /** Optional target quality profile selecting `manifest.profiles[profile].files` when present. */
+  profile?: QualityProfile;
+  /** Optional `KTX2Loader` instance for `.ktx2` textures. */
+  ktx2Loader?: KTX2Loader;
+  /** Optional `WebGLRenderer` used to lazily initialize a shared `KTX2Loader`. */
+  renderer?: THREE.WebGLRenderer;
+  /** Optional Basis transcoder path prefix (default `'./basis/'`). */
+  transcoderPath?: string;
 }
 
 export interface LoadedPbrMaterial {
@@ -126,6 +206,14 @@ export interface LoadedPbrMaterial {
 export type LoadFoliageCardOptions = Omit<FoliageCardOptions, 'texture'> & {
   /** Optional shared `THREE.TextureLoader` instance. */
   textureLoader?: THREE.TextureLoader;
+  /** Optional target quality profile selecting `manifest.profiles[profile].files` when present. */
+  profile?: QualityProfile;
+  /** Optional `KTX2Loader` instance for `.ktx2` textures. */
+  ktx2Loader?: KTX2Loader;
+  /** Optional `WebGLRenderer` used to lazily initialize a shared `KTX2Loader`. */
+  renderer?: THREE.WebGLRenderer;
+  /** Optional Basis transcoder path prefix (default `'./basis/'`). */
+  transcoderPath?: string;
 };
 
 export interface LoadedFoliageCard extends FoliageCardHandle {
@@ -150,6 +238,14 @@ export interface LoadModelOptions {
   excludeFromGtao?: boolean;
   allowFloat?: boolean;
   allowOverlap?: boolean;
+  /** Optional target quality profile selecting `manifest.profiles[profile].files` when present. */
+  profile?: QualityProfile;
+  /** Optional `KTX2Loader` instance for KTX2-compressed GLB textures. */
+  ktx2Loader?: KTX2Loader;
+  /** Optional `WebGLRenderer` used to lazily initialize a shared `KTX2Loader`. */
+  renderer?: THREE.WebGLRenderer;
+  /** Optional Basis transcoder path prefix (default `'./basis/'`). */
+  transcoderPath?: string;
 }
 
 export interface LoadedModel {
@@ -163,6 +259,142 @@ export interface LoadedModel {
 
 let sharedTextureLoader: THREE.TextureLoader | null = null;
 let sharedGltfLoader: GLTFLoader | null = null;
+
+export function getQualityProfileSettings(profile: QualityProfile): QualityProfileSettings {
+  switch (profile) {
+    case 'web':
+      return {
+        profile: 'web',
+        budgetMB: QUALITY_PROFILE_BUDGETS_MB.web,
+        maxTexSize: 1024,
+        shadowMapSize: 1024,
+        dprCap: 1.5,
+        msaaSamples: 2,
+        gtaoScale: 0.5,
+      };
+    case 'showcase':
+      return {
+        profile: 'showcase',
+        budgetMB: QUALITY_PROFILE_BUDGETS_MB.showcase,
+        maxTexSize: 2048,
+        shadowMapSize: 2048,
+        dprCap: 2,
+        msaaSamples: 4,
+        gtaoScale: 0.5,
+      };
+    case 'cinema':
+      return {
+        profile: 'cinema',
+        budgetMB: QUALITY_PROFILE_BUDGETS_MB.cinema,
+        maxTexSize: 4096,
+        shadowMapSize: 4096,
+        dprCap: 2,
+        msaaSamples: 4,
+        gtaoScale: 1.0,
+      };
+    default:
+      throw new Error(`[stageblock/assets] Unknown quality profile: "${String(profile)}"`);
+  }
+}
+
+export function getDefaultKtx2Loader(
+  renderer?: THREE.WebGLRenderer,
+  transcoderPath = './basis/',
+): KTX2Loader {
+  const g = globalThis as Record<string, unknown>;
+  const existing = g.__STAGEBLOCK_KTX2_LOADER__ as KTX2Loader | undefined;
+  if (existing) {
+    return existing;
+  }
+
+  const targetRenderer =
+    renderer ?? (g.__BENCH_RENDERER__ as THREE.WebGLRenderer | undefined);
+  if (!targetRenderer) {
+    throw new Error(
+      '[stageblock/assets] Loading .ktx2 textures requires a KTX2Loader (pass opts.ktx2Loader, opts.renderer, or call createStage()).',
+    );
+  }
+
+  const loader = new KTX2Loader();
+  loader.setTranscoderPath(transcoderPath);
+  loader.detectSupport(targetRenderer);
+  g.__STAGEBLOCK_KTX2_LOADER__ = loader;
+  return loader;
+}
+
+export async function loadKtx2Texture(
+  url: string,
+  opts: {
+    ktx2Loader?: KTX2Loader;
+    renderer?: THREE.WebGLRenderer;
+    transcoderPath?: string;
+    colorSpace?: THREE.ColorSpace;
+    repeat?: number | [number, number];
+    wrapMode?: THREE.Wrapping;
+    anisotropy?: number;
+  } = {},
+): Promise<THREE.Texture> {
+  const loader =
+    opts.ktx2Loader ?? getDefaultKtx2Loader(opts.renderer, opts.transcoderPath);
+  const tex = await loader.loadAsync(url);
+  const repeat: [number, number] = Array.isArray(opts.repeat)
+    ? [opts.repeat[0], opts.repeat[1]]
+    : [opts.repeat ?? 1, opts.repeat ?? 1];
+  return configurePbrTexture(
+    tex,
+    opts.colorSpace ?? THREE.SRGBColorSpace,
+    repeat,
+    opts.anisotropy,
+    opts.wrapMode ?? THREE.RepeatWrapping,
+  );
+}
+
+export function resolveManifestFiles(
+  manifest: StageblockAssetManifest,
+  profile?: QualityProfile,
+): StageblockAssetManifest['files'] {
+  if (profile && manifest.profiles?.[profile]?.files) {
+    return {
+      ...manifest.files,
+      ...manifest.profiles[profile]!.files,
+    };
+  }
+  return manifest.files;
+}
+
+function isKtx2Url(url: string): boolean {
+  const clean = url.split('?')[0].split('#')[0].toLowerCase();
+  return clean.endsWith('.ktx2');
+}
+
+async function loadTextureAuto(
+  url: string,
+  colorSpace: THREE.ColorSpace,
+  repeat: [number, number],
+  wrapMode: THREE.Wrapping,
+  opts: {
+    textureLoader?: THREE.TextureLoader;
+    ktx2Loader?: KTX2Loader;
+    renderer?: THREE.WebGLRenderer;
+    transcoderPath?: string;
+    anisotropy?: number;
+  },
+): Promise<THREE.Texture> {
+  if (isKtx2Url(url)) {
+    return loadKtx2Texture(url, {
+      ktx2Loader: opts.ktx2Loader,
+      renderer: opts.renderer,
+      transcoderPath: opts.transcoderPath,
+      colorSpace,
+      repeat,
+      wrapMode,
+      anisotropy: opts.anisotropy,
+    });
+  }
+  const loader = opts.textureLoader ?? getDefaultTextureLoader();
+  const tex = await loader.loadAsync(url);
+  return configurePbrTexture(tex, colorSpace, repeat, opts.anisotropy, wrapMode);
+}
 
 function getDefaultTextureLoader(): THREE.TextureLoader {
   if (!sharedTextureLoader) {
@@ -218,10 +450,11 @@ function configurePbrTexture(
   colorSpace: THREE.ColorSpace,
   repeat: [number, number],
   anisotropy?: number,
+  wrapMode: THREE.Wrapping = THREE.RepeatWrapping,
 ): THREE.Texture {
   tex.colorSpace = colorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
+  tex.wrapS = wrapMode;
+  tex.wrapT = wrapMode;
   tex.repeat.set(repeat[0], repeat[1]);
   if (anisotropy !== undefined && anisotropy > 0) {
     tex.anisotropy = anisotropy;
@@ -247,26 +480,42 @@ export async function loadPbrMaterial(
     );
   }
 
-  const loader = opts.textureLoader ?? getDefaultTextureLoader();
+  const files = resolveManifestFiles(manifest, opts.profile);
   const repeat: [number, number] = Array.isArray(opts.repeat)
     ? [opts.repeat[0], opts.repeat[1]]
     : [opts.repeat ?? 1, opts.repeat ?? 1];
+  const wrapMode: THREE.Wrapping =
+    manifest.decal?.nonTiling || manifest.decal?.wrapMode === 'clamp'
+      ? THREE.ClampToEdgeWrapping
+      : THREE.RepeatWrapping;
 
   const [diffuse, normal, arm] = await Promise.all([
-    manifest.files.diffuse
-      ? loader
-          .loadAsync(resolveManifestRelativeUrl(resolvedUrl, manifest.files.diffuse))
-          .then((t) => configurePbrTexture(t, THREE.SRGBColorSpace, repeat, opts.anisotropy))
+    files.diffuse
+      ? loadTextureAuto(
+          resolveManifestRelativeUrl(resolvedUrl, files.diffuse),
+          THREE.SRGBColorSpace,
+          repeat,
+          wrapMode,
+          opts,
+        )
       : Promise.resolve(undefined),
-    manifest.files.normal
-      ? loader
-          .loadAsync(resolveManifestRelativeUrl(resolvedUrl, manifest.files.normal))
-          .then((t) => configurePbrTexture(t, THREE.NoColorSpace, repeat, opts.anisotropy))
+    files.normal
+      ? loadTextureAuto(
+          resolveManifestRelativeUrl(resolvedUrl, files.normal),
+          THREE.NoColorSpace,
+          repeat,
+          wrapMode,
+          opts,
+        )
       : Promise.resolve(undefined),
-    manifest.files.arm
-      ? loader
-          .loadAsync(resolveManifestRelativeUrl(resolvedUrl, manifest.files.arm))
-          .then((t) => configurePbrTexture(t, THREE.NoColorSpace, repeat, opts.anisotropy))
+    files.arm
+      ? loadTextureAuto(
+          resolveManifestRelativeUrl(resolvedUrl, files.arm),
+          THREE.NoColorSpace,
+          repeat,
+          wrapMode,
+          opts,
+        )
       : Promise.resolve(undefined),
   ]);
 
@@ -274,6 +523,14 @@ export async function loadPbrMaterial(
   const normalScaleVec = Array.isArray(opts.normalScale)
     ? new THREE.Vector2(opts.normalScale[0], opts.normalScale[1])
     : new THREE.Vector2(opts.normalScale ?? 1.0, opts.normalScale ?? 1.0);
+
+  const isAlphaDecal = Boolean(manifest.decal?.hasAlpha);
+  const transparent = opts.transparent ?? (isAlphaDecal ? true : undefined);
+  const alphaTest = opts.alphaTest ?? (isAlphaDecal ? manifest.decal!.alphaTest : undefined);
+  const depthWrite = opts.depthWrite ?? (isAlphaDecal ? false : undefined);
+  const polygonOffset = opts.polygonOffset ?? (isAlphaDecal ? true : undefined);
+  const polygonOffsetFactor = opts.polygonOffsetFactor ?? (isAlphaDecal ? -1 : undefined);
+  const polygonOffsetUnits = opts.polygonOffsetUnits ?? (isAlphaDecal ? -1 : undefined);
 
   const baseParams: THREE.MeshStandardMaterialParameters = {
     name: manifest.id,
@@ -288,6 +545,12 @@ export async function loadPbrMaterial(
     metalnessMap: useMetalnessMap ? (arm ?? null) : null,
     metalness: opts.metalness ?? (useMetalnessMap ? 1.0 : 0.0),
     side: opts.side ?? THREE.FrontSide,
+    ...(transparent !== undefined ? { transparent } : {}),
+    ...(alphaTest !== undefined ? { alphaTest } : {}),
+    ...(depthWrite !== undefined ? { depthWrite } : {}),
+    ...(polygonOffset !== undefined ? { polygonOffset } : {}),
+    ...(polygonOffsetFactor !== undefined ? { polygonOffsetFactor } : {}),
+    ...(polygonOffsetUnits !== undefined ? { polygonOffsetUnits } : {}),
   };
 
   let material: THREE.MeshStandardMaterial;
@@ -366,21 +629,29 @@ export async function loadFoliageCard(
   opts: LoadFoliageCardOptions = {},
 ): Promise<LoadedFoliageCard> {
   const { manifest, resolvedUrl } = await loadAssetManifest(manifestUrl);
-  if (manifest.type !== 'card' || !manifest.files.card) {
+  const files = resolveManifestFiles(manifest, opts.profile);
+  if (manifest.type !== 'card' || !files.card) {
     throw new Error(
       `[stageblock/assets] Expected card manifest with files.card at "${manifestUrl}", got type "${manifest.type}"`,
     );
   }
 
-  const loader = opts.textureLoader ?? getDefaultTextureLoader();
-  const texture = await loader.loadAsync(
-    resolveManifestRelativeUrl(resolvedUrl, manifest.files.card),
+  const texture = await loadTextureAuto(
+    resolveManifestRelativeUrl(resolvedUrl, files.card),
+    THREE.SRGBColorSpace,
+    [1, 1],
+    THREE.ClampToEdgeWrapping,
+    opts,
   );
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.wrapS = THREE.ClampToEdgeWrapping;
-  texture.wrapT = THREE.ClampToEdgeWrapping;
 
-  const { textureLoader: _ignoredLoader, ...cardOpts } = opts;
+  const {
+    textureLoader: _ignoredLoader,
+    profile: _ignoredProfile,
+    ktx2Loader: _ignoredKtx2,
+    renderer: _ignoredRenderer,
+    transcoderPath: _ignoredTranscoder,
+    ...cardOpts
+  } = opts;
   const handle = createFoliageCards({
     ...cardOpts,
     texture,
@@ -409,14 +680,26 @@ export async function loadModel(
   opts: LoadModelOptions = {},
 ): Promise<LoadedModel> {
   const { manifest, resolvedUrl } = await loadAssetManifest(manifestUrl);
-  if (manifest.type !== 'model' || !manifest.files.glb) {
+  const files = resolveManifestFiles(manifest, opts.profile);
+  if (manifest.type !== 'model' || !files.glb) {
     throw new Error(
       `[stageblock/assets] Expected model manifest with files.glb at "${manifestUrl}", got type "${manifest.type}"`,
     );
   }
 
   const loader = opts.gltfLoader ?? getDefaultGltfLoader();
-  const glbUrl = resolveManifestRelativeUrl(resolvedUrl, manifest.files.glb);
+  const g = globalThis as Record<string, unknown>;
+  const ktx2 =
+    opts.ktx2Loader ??
+    (g.__STAGEBLOCK_KTX2_LOADER__ as KTX2Loader | undefined) ??
+    (opts.renderer || g.__BENCH_RENDERER__
+      ? getDefaultKtx2Loader(opts.renderer, opts.transcoderPath)
+      : undefined);
+  if (ktx2) {
+    loader.setKTX2Loader(ktx2);
+  }
+
+  const glbUrl = resolveManifestRelativeUrl(resolvedUrl, files.glb);
   const gltf = await loader.loadAsync(glbUrl);
   const object = gltf.scene;
   object.name = opts.name ?? manifest.id;
@@ -489,15 +772,17 @@ export async function loadModel(
  */
 export async function resolveHdriUrl(
   manifestUrl: string,
+  opts: { profile?: QualityProfile } = {},
 ): Promise<{ url: string; manifest: StageblockAssetManifest }> {
   const { manifest, resolvedUrl } = await loadAssetManifest(manifestUrl);
-  if (manifest.type !== 'hdri' || !manifest.files.hdri) {
+  const files = resolveManifestFiles(manifest, opts.profile);
+  if (manifest.type !== 'hdri' || !files.hdri) {
     throw new Error(
       `[stageblock/assets] Expected hdri manifest with files.hdri at "${manifestUrl}", got type "${manifest.type}"`,
     );
   }
   return {
-    url: resolveManifestRelativeUrl(resolvedUrl, manifest.files.hdri),
+    url: resolveManifestRelativeUrl(resolvedUrl, files.hdri),
     manifest,
   };
 }

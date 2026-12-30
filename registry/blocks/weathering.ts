@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { appendShaderHook } from './shaderHook';
 
 export interface TriplanarOptions {
   /** World-space texture tiling scale in repeats per meter (e.g. 0.5 = 2m per tile). */
@@ -466,20 +467,7 @@ export function applySurfaceWeathering<
     };
   }
 
-  const prevOnBeforeCompile = material.onBeforeCompile;
-  const hasCustomPrevKey =
-    material.customProgramCacheKey !== THREE.Material.prototype.customProgramCacheKey;
-  const prevCacheKey = hasCustomPrevKey ? material.customProgramCacheKey.bind(material) : null;
-
-  material.customProgramCacheKey = () => {
-    const base = prevCacheKey ? prevCacheKey() : '';
-    return base ? `${base}|${cacheKey}` : cacheKey;
-  };
-
-  material.onBeforeCompile = (shader, renderer) => {
-    if (prevOnBeforeCompile) {
-      prevOnBeforeCompile.call(material, shader, renderer);
-    }
+  appendShaderHook(material, cacheKey, (shader) => {
 
     for (const [name, uniform] of Object.entries(uniforms)) {
       shader.uniforms[name] = uniform;
@@ -1029,9 +1017,8 @@ roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scBaseSpecVar
         );
       }
     }
-  };
+  });
 
   material.userData.stageblockWeathering = { cacheKey, uniforms };
-  material.needsUpdate = true;
   return material;
 }

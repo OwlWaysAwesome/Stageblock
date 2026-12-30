@@ -6,6 +6,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { runDoctor } from '../doctor.js';
 import type { DoctorResult } from '../types.js';
 
 const execFileAsync = promisify(execFile);
@@ -37,6 +38,7 @@ describe('stageblock doctor', () => {
       ]);
       const res = JSON.parse(stdout) as DoctorResult;
       assert.equal(res.status, 'OK');
+      assert.equal(res.cliVersion, '3.0.0');
       assert.equal(res.assets.exists, false);
       assert.equal(res.assets.count, 0);
       assert.equal(res.assets.totalBytes, 0);
@@ -202,6 +204,82 @@ describe('stageblock doctor', () => {
       const webRes = JSON.parse(webOut) as DoctorResult;
       assert.equal(webRes.status, 'WARN');
       assert.equal(webRes.assets.budgetMB, 4);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-repairs drifted blocks, stale stageblock.json, missing Vite three dedupe, and Basis transcoder via runDoctor({ fix: true }) and --fix', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-doctor-fix-'));
+    try {
+      const projectDir = path.join(tmpRoot, 'repair-scene');
+      await fs.mkdir(projectDir, { recursive: true });
+      await fs.writeFile(
+        path.join(projectDir, 'package.json'),
+        JSON.stringify({ name: 'repair-scene', dependencies: { three: '0.174.0' } }, null, 2),
+        'utf8',
+      );
+
+      await execFileAsync(process.execPath, [CLI_ENTRY, 'init', '--dir', projectDir, '--json']);
+      await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'add',
+        'stage',
+        'lens',
+        '--dir',
+        projectDir,
+        '--json',
+      ]);
+
+      // Introduce drift, stale version, broken vite.config.js, and missing Basis transcoder
+      const stageBlockPath = path.join(projectDir, 'src', 'stageblock', 'stage.ts');
+      const originalStage = await fs.readFile(stageBlockPath, 'utf8');
+      await fs.writeFile(stageBlockPath, '// drifted local copy\n', 'utf8');
+      await fs.unlink(path.join(projectDir, 'vite.config.ts'));
+      await fs.writeFile(
+        path.join(projectDir, 'vite.config.js'),
+        'export default { server: { port: 4173 } };\n',
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(projectDir, 'stageblock.json'),
+        JSON.stringify({ version: '1.0.0', blocksDir: 'src/stageblock', profile: 'web', installedBlocks: ['stage', 'lens'] }, null, 2) + '\n',
+        'utf8',
+      );
+      await fs.unlink(path.join(projectDir, 'public', 'basis', 'basis_transcoder.wasm'));
+
+      // Before fix: doctor reports warnings/issues
+      const before = await runDoctor({ dir: projectDir });
+      assert.notEqual(before.status, 'OK');
+      assert.equal(before.checks.find((c) => c.id === 'vite-dedupe')?.status, 'warn');
+
+      // Run API runDoctor({ dir, fix: true })
+      const after = await runDoctor({ dir: projectDir, fix: true });
+      assert.equal(after.status, 'OK');
+      assert.equal(after.cliVersion, '3.0.0');
+      assert.ok(after.checks.every((c) => c.status === 'pass'));
+      assert.equal(await fs.readFile(stageBlockPath, 'utf8'), originalStage);
+      const patchedVite = await fs.readFile(path.join(projectDir, 'vite.config.js'), 'utf8');
+      assert.ok(/dedupe\s*:\s*\[[^\]]*['"]three['"]/.test(patchedVite));
+      const updatedCfg = JSON.parse(
+        await fs.readFile(path.join(projectDir, 'stageblock.json'), 'utf8'),
+      ) as { version: string };
+      assert.equal(updatedCfg.version, '3.0.0');
+      await fs.access(path.join(projectDir, 'public', 'basis', 'basis_transcoder.wasm'));
+
+      // Also verify CLI `stageblock doctor --fix --json` works cleanly
+      await fs.writeFile(stageBlockPath, '// drifted again\n', 'utf8');
+      const { stdout: cliFixOut } = await execFileAsync(process.execPath, [
+        CLI_ENTRY,
+        'doctor',
+        '--dir',
+        projectDir,
+        '--fix',
+        '--json',
+      ]);
+      const cliFixRes = JSON.parse(cliFixOut) as DoctorResult;
+      assert.equal(cliFixRes.status, 'OK');
+      assert.equal(await fs.readFile(stageBlockPath, 'utf8'), originalStage);
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }

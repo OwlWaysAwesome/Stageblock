@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { sampleSurfaceDown } from './place.js';
+import { createSurfaceIndex, type SurfaceIndex } from './spatialIndex.js';
 import {
   setStageblockMeta,
   type PlacementRelation,
@@ -21,6 +22,8 @@ export interface ScatterOptions {
   minSpacing?: number;
   seed?: number | string;
   surface?: THREE.Object3D;
+  /** Optional pre-built spatial index accelerating downward surface sampling. When omitted and `surface` is supplied with `count >= 24`, an index is built automatically. */
+  surfaceIndex?: SurfaceIndex;
   avoid?: THREE.Object3D[];
   avoidPadding?: number;
   avoidSplines?: AvoidSpline[];
@@ -315,11 +318,17 @@ export function scatter(
   const avoidSplines = prepareAvoidSplines(opts.avoidSplines);
 
   const surface = opts.surface;
+  let surfaceIndex: SurfaceIndex | undefined = opts.surfaceIndex;
   let surfaceBox: THREE.Box3 | undefined;
-  const raycaster = new THREE.Raycaster();
-  if (surface) {
+  let raycaster: THREE.Raycaster | undefined;
+  if (!surfaceIndex && surface) {
     surface.updateWorldMatrix(true, true);
-    surfaceBox = new THREE.Box3().setFromObject(surface);
+    if (maxCount >= 24) {
+      surfaceIndex = createSurfaceIndex(surface);
+    } else {
+      surfaceBox = new THREE.Box3().setFromObject(surface);
+      raycaster = new THREE.Raycaster();
+    }
   }
 
   const heightRange = opts.heightRange;
@@ -397,7 +406,12 @@ export function scatter(
     let y = baseY;
     let normal = WORLD_UP;
 
-    if (surface) {
+    if (surfaceIndex) {
+      const sample = surfaceIndex.sampleDown(x, z);
+      if (!sample.hit) return false;
+      y = sample.y;
+      normal = sample.normal;
+    } else if (surface) {
       const sample = sampleSurfaceDown(surface, x, z, surfaceBox, raycaster);
       if (!sample.hit) return false;
       y = sample.y;
@@ -427,11 +441,12 @@ export function scatter(
     return true;
   };
 
+  const hasSurface = surface !== undefined || surfaceIndex !== undefined;
   const impossibleFilter =
     (heightRange !== undefined && heightRange[0] > heightRange[1]) ||
     (effectiveSlopeRange !== undefined &&
       effectiveSlopeRange[0] > effectiveSlopeRange[1]) ||
-    (!surface &&
+    (!hasSurface &&
       ((heightRange !== undefined &&
         (baseY < heightRange[0] || baseY > heightRange[1])) ||
         (effectiveSlopeRange !== undefined &&

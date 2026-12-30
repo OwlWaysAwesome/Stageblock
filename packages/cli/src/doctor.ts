@@ -1,7 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { validateKtx2File } from './ktx2.js';
-import { discoverBlocks, resolveRegistryDir, VITE_CONFIG_CANDIDATES } from './scaffold.js';
+import {
+  DEFAULT_VITE_CONFIG,
+  discoverBlocks,
+  resolveRegistryDir,
+  VITE_CONFIG_CANDIDATES,
+} from './scaffold.js';
+import { syncBlocks } from './sync.js';
 import {
   PROFILE_BUDGET_MB,
   QUALITY_PROFILES,
@@ -19,6 +25,8 @@ export interface DoctorOptions {
   maxAssetsMb?: number;
   profile?: QualityProfile;
   registryDir?: string;
+  /** Auto-repair drifted/missing Stage Kit blocks, stageblock.json, Basis transcoder, and Vite resolve.dedupe ['three']. */
+  fix?: boolean;
 }
 
 async function exists(p: string): Promise<boolean> {
@@ -27,6 +35,63 @@ async function exists(p: string): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+async function repairViteDedupeConfig(projectDir: string): Promise<void> {
+  let foundVitePath: string | null = null;
+  for (const candidate of VITE_CONFIG_CANDIDATES) {
+    const full = path.join(projectDir, candidate);
+    if (await exists(full)) {
+      foundVitePath = full;
+      break;
+    }
+  }
+
+  if (!foundVitePath) {
+    await fs.writeFile(path.join(projectDir, 'vite.config.ts'), DEFAULT_VITE_CONFIG, 'utf8');
+    return;
+  }
+
+  const content = await fs.readFile(foundVitePath, 'utf8');
+  if (/dedupe\s*:\s*\[[^\]]*['"]three['"]/s.test(content)) {
+    return;
+  }
+
+  // Case 1: existing `dedupe: [...]` array lacking 'three'
+  const dedupeArrMatch = /(dedupe\s*:\s*\[)([^\]]*)\]/s.exec(content);
+  if (dedupeArrMatch) {
+    const inner = dedupeArrMatch[2].trim();
+    const updatedArr = inner.length > 0 ? `${dedupeArrMatch[1]}${inner}, 'three']` : `${dedupeArrMatch[1]}'three']`;
+    const patched = content.replace(dedupeArrMatch[0], updatedArr);
+    await fs.writeFile(foundVitePath, patched, 'utf8');
+    return;
+  }
+
+  // Case 2: existing `resolve: { ... }` block lacking `dedupe`
+  if (/resolve\s*:\s*\{/s.test(content)) {
+    const patched = content.replace(/resolve\s*:\s*\{/s, "resolve: {\n    dedupe: ['three'],");
+    await fs.writeFile(foundVitePath, patched, 'utf8');
+    return;
+  }
+
+  // Case 3: standard `defineConfig({ ... })` object literal
+  if (/defineConfig\s*\(\s*\{/s.test(content)) {
+    const patched = content.replace(
+      /defineConfig\s*\(\s*\{/s,
+      "defineConfig({\n  resolve: {\n    dedupe: ['three'],\n  },",
+    );
+    await fs.writeFile(foundVitePath, patched, 'utf8');
+    return;
+  }
+
+  // Case 4: plain `export default { ... }` object literal
+  if (/export\s+default\s*\{/s.test(content)) {
+    const patched = content.replace(
+      /export\s+default\s*\{/s,
+      "export default {\n  resolve: {\n    dedupe: ['three'],\n  },",
+    );
+    await fs.writeFile(foundVitePath, patched, 'utf8');
   }
 }
 
@@ -65,6 +130,15 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     ? path.resolve(projectDir, options.assetsDir)
     : path.join(projectDir, 'public', 'assets');
   const registryDir = await resolveRegistryDir(options.registryDir);
+
+  if (options.fix) {
+    await syncBlocks({
+      dir: projectDir,
+      registryDir,
+      force: true,
+    });
+    await repairViteDedupeConfig(projectDir);
+  }
 
   const checks: DoctorCheck[] = [];
 
