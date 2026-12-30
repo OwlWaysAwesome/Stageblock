@@ -30,6 +30,7 @@ import { packPbr } from './packPbr.js';
 import { composePerceptualCompare } from './perceptualDiff.js';
 import { runPlanWorld } from './planWorld.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
+import { runVerifyScene } from './verifyScene.js';
 import {
   addBlocks,
   BLOCK_DEPENDENCIES,
@@ -806,6 +807,28 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         write: { type: 'boolean', description: 'Whether to write the blueprint to disk (defaults to true if dir or outPath is given).' },
       },
       required: ['world'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'verify_scene',
+    description:
+      'Run the automated visual & audit regression gate (console/page errors, grounding, overlaps, draw-call/pass budgets, optional blueprint assertions, and SSIM/perceptual diff against a golden PNG).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Live HTTP(S) URL of the running Stageblock scene.' },
+        candidateImage: { type: 'string', description: 'Offline candidate PNG path (alternative to live url).' },
+        goldenPath: { type: 'string', description: 'Golden baseline PNG path for SSIM regression comparison.' },
+        updateGolden: { type: 'boolean', default: false, description: 'Write/update the golden baseline PNG from the captured hero frame.' },
+        outDir: { type: 'string', description: 'Output directory for captures and verify-diff.png.' },
+        minSsim: { type: 'number', description: 'Minimum acceptable SSIM [0..1] (default: 0.92).' },
+        minScore: { type: 'number', description: 'Minimum acceptable overall perceptual score [0..100] (default: 85).' },
+        maxDrawCalls: { type: 'number', description: 'Maximum allowed draw calls (default: 600).' },
+        maxPasses: { type: 'number', description: 'Maximum allowed render passes (default: 12).' },
+        blueprintPath: { type: 'string', description: 'Optional .stageblock/blueprint.json path.' },
+        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
+      },
       additionalProperties: false,
     },
   },
@@ -2265,6 +2288,23 @@ async function executeToolCall(
       dir,
       outPath,
       write,
+    });
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  if (name === 'verify_scene') {
+    const result = await runVerifyScene({
+      url: getOptString(args, 'url'),
+      candidateImage: getOptString(args, 'candidateImage'),
+      goldenPath: getOptString(args, 'goldenPath'),
+      updateGolden: getOptBool(args, 'updateGolden'),
+      outDir: getOptString(args, 'outDir'),
+      minSsim: getOptNumber(args, 'minSsim'),
+      minScore: getOptNumber(args, 'minScore'),
+      maxDrawCalls: getOptNumber(args, 'maxDrawCalls'),
+      maxPasses: getOptNumber(args, 'maxPasses'),
+      blueprintPath: getOptString(args, 'blueprintPath'),
+      chromePath: getOptString(args, 'chromePath'),
     });
     return makeToolSuccess(result as unknown as Record<string, unknown>);
   }

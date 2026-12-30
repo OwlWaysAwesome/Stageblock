@@ -127,6 +127,7 @@ export function createInteractionSystem(opts: InteractionSystemOptions): Interac
   const states = new Map<string, { active: boolean; fireCount: number; insideProximity: boolean }>();
   const baseTransforms = new WeakMap<THREE.Object3D, SavedTransform>();
   const hoverSavedEmissive = new WeakMap<THREE.MeshStandardMaterial, { color: THREE.Color; intensity: number }>();
+  const toggleSavedEmissive = new WeakMap<THREE.MeshStandardMaterial, THREE.Color>();
   const activeAnims = new Map<THREE.Object3D, ActiveTransformAnim>();
   let activeCamAnim: ActiveCameraAnim | null = null;
 
@@ -250,7 +251,15 @@ export function createInteractionSystem(opts: InteractionSystemOptions): Interac
             const m = node as THREE.Mesh;
             const mat = m.material as THREE.MeshStandardMaterial | undefined;
             if (m.isMesh && mat && mat.emissive) {
-              if (nextActive && onCol) mat.emissive.copy(onCol);
+              if (!toggleSavedEmissive.has(mat)) {
+                toggleSavedEmissive.set(mat, mat.emissive.clone());
+              }
+              if (nextActive) {
+                if (onCol) mat.emissive.copy(onCol);
+              } else {
+                const orig = toggleSavedEmissive.get(mat);
+                if (orig) mat.emissive.copy(orig);
+              }
               mat.emissiveIntensity = nextActive ? onInt : offInt;
             }
           });

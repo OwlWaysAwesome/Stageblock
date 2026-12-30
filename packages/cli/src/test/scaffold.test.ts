@@ -314,7 +314,7 @@ describe('stageblock init & add', () => {
       assert.equal(res.status, 'OK');
       assert.equal(res.template, 'stylized');
       assert.equal(res.profile, 'showcase');
-      assert.equal(res.addedBlocks.length, 31);
+      assert.equal(res.addedBlocks.length, 34);
       for (const expectedBlock of [
         'materials',
         'geo',

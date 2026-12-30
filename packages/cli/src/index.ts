@@ -30,6 +30,7 @@ import { startPreviewServer } from './preview.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
 import { addBlocks, createProject, initProject } from './scaffold.js';
 import { installExternalBlocks, syncBlocks } from './sync.js';
+import { runVerifyScene } from './verifyScene.js';
 import {
   ASSET_TYPES,
   IMAGE_PROVIDERS,
@@ -112,10 +113,16 @@ Usage:
                                    [--size <px>] [--max-kb <n>] [--normal] [--linear]
                                    [--flip-y] [--no-mipmaps] [--json]
   stageblock init [--dir <path>] [--profile web|showcase|cinema] [--install-skill] [--registry <dir>] [--json]
-  stageblock add <blocks...> [--dir <path>] [--all] [--registry <dir>] [--json]
+  stageblock add <blocks...> [--dir <path>] [--all] [--from <dir|url>] [--force] [--registry <dir>] [--json]
   stageblock sync [--dir <path>] [--dry-run] [--force] [--blocks <csv>] [--add-missing] [--registry <dir>] [--json]
+  stageblock plan --world <prompt> [--dir <path>] [--out <path>] [--no-write] [--json]
+  stageblock fix [--url <url> | --spec <path>] [--dir <path>] [--write] [--out <patch.json>] [--json]
+  stageblock verify (--url <url> | --candidate <png>) [--golden <png>] [--update-golden]
+                    [--min-ssim 0.92] [--min-score 85] [--max-draw-calls 600] [--max-passes 12]
+                    [--blueprint <path>] [--out <dir>] [--chrome <path>] [--json]
+  stageblock preview <file|dir> [--port 4180] [--host 127.0.0.1] [--json]
   stageblock doctor [--dir <path>] [--fix] [--profile web|showcase|cinema] [--assets <dir>] [--max-assets-mb <n>] [--registry <dir>] [--json]
-  stageblock export <dir> [--format bundle|glb] [--out <path>] [--spec <path>] [--no-build] [--compress] [--json]
+  stageblock export <dir> [--format bundle|glb|html|react] [--out <path>] [--spec <path>] [--no-build] [--compress] [--json]
   stageblock cache <status|clear> [--cache-dir <dir>] [--namespace <name>] [--json]
   stageblock inspect --url <url> [--out <dir>] [--size 1280x720] [--dpr 2]
                      [--views hero,orbit-left,orbit-right,eye-level,closeup,sheet,depth,normals,albedo,roughness]
@@ -131,7 +138,7 @@ Usage:
                        [--overpass-url <url>] [--dem-url <url>]
                        [--google-api-key <key>] [--cesium-token <token>] [--cesium-asset-id <id>]
                        [--timeout-ms <n>] [--json]
-  stageblock mcp       Start stdio MCP JSON-RPC 2.0 server exposing 20 Stageblock tools + 4 Resources
+  stageblock mcp       Start stdio MCP JSON-RPC 2.0 server exposing 23 Stageblock tools + 4 Resources
 
 Mood presets:
   golden-hour | overcast-mist | nocturnal-neon | gallery-matte | stylized-daylight | studio-showcase
@@ -1457,6 +1464,52 @@ async function main(): Promise<void> {
         process.once('SIGINT', stop);
         process.once('SIGTERM', stop);
       });
+      return;
+    }
+
+    if (command === 'verify') {
+      const url = getStringFlag(flags, 'url');
+      const candidateImage = getStringFlag(flags, 'candidate');
+      const goldenPath = getStringFlag(flags, 'golden');
+      const updateGolden = getBoolFlag(flags, 'update-golden');
+      const outDir = getStringFlag(flags, 'out');
+      const minSsim = getNumberFlag(flags, 'min-ssim');
+      const minScore = getNumberFlag(flags, 'min-score');
+      const maxDrawCalls = getNumberFlag(flags, 'max-draw-calls');
+      const maxPasses = getNumberFlag(flags, 'max-passes');
+      const blueprintPath = getStringFlag(flags, 'blueprint');
+      const size = getStringFlag(flags, 'size');
+      const chromePath = getStringFlag(flags, 'chrome');
+
+      const result = await runVerifyScene({
+        url,
+        candidateImage,
+        goldenPath,
+        updateGolden,
+        outDir,
+        minSsim,
+        minScore,
+        maxDrawCalls,
+        maxPasses,
+        blueprintPath,
+        size,
+        chromePath,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(`Stageblock Verify (${result.mode}) — ${result.status}`);
+        for (const c of result.checks) {
+          console.log(`  [${c.pass ? 'PASS' : 'FAIL'}] ${c.id}: ${c.message}`);
+        }
+        if (result.diffHeatmapPath) {
+          console.log(`  Diff heatmap: ${result.diffHeatmapPath}`);
+        }
+      }
+      if (!result.pass) {
+        process.exitCode = 1;
+      }
       return;
     }
 

@@ -1,24 +1,24 @@
-# Stageblock (v3.0)
+# Stageblock (v3.1)
 
-Stageblock is an AI-native, WebGPU-ready Three.js 3D world engine and toolkit for building realistic, smooth 60 FPS 3D worlds, architectural scenes, and real-world places in the browser — with zero runtime npm dependencies outside `three`, 100% chrome-free default `/` viewports, and full compatibility from `three@0.174.0` through `three@latest`.
+Stageblock is an AI-native, WebGPU-ready Three.js 3D world engine and toolkit for building realistic, interactive, smooth 60 FPS 3D worlds, architectural scenes, and real-world places in the browser — with zero runtime npm dependencies outside `three`, 100% chrome-free default `/` viewports, and full compatibility from `three@0.174.0` through `three@latest`.
 
-Instead of raw primitives and slow cold-rebuild loops, Stageblock pairs a **25-module zero-dep Stage Kit**, **`@stageblock/layout` v3**, a **Declarative Scene IR (`scene.stageblock.json`)**, a **live `<100 ms` warm-CDP bridge (`?lens=studio`)**, and a **20-tool + 4-Resource MCP v2 server** so both developers and AI agents iterate like a modern game engine.
+Instead of raw primitives and slow cold-rebuild loops, Stageblock pairs a **34-module zero-dep Stage Kit**, **`@stageblock/layout` v3**, a **Declarative Scene IR (`scene.stageblock.json`)**, a **live `<100 ms` warm-CDP + SSE hot-patch bridge (`?studio=1` / `?lens=studio`)**, and a **23-tool + 4-Resource MCP v2 server** so both developers and AI agents iterate like a modern game engine.
 
-## What's New in v3.0
+## What's New in v3.1
 
-- **Declarative Scene IR, Live Hot-Patch Bridge & `?lens=studio`:** Define entire scenes in JSON (`scene.stageblock.json` + `scene.ts`), hot-patch lighting, sky time, exposure, LUTs, materials, and entity transforms live in `<100 ms` via `window.__stageblock.patch()`, and inspect or edit visually in **`/?lens=studio`** (zero DOM overlays on default `/`). Includes single-pass diagnostic G-buffer views (`?lens=depth|normals|albedo|roughness`) and 15-axis SAT OBB overlap detection.
-- **Autonomous AI Brain v2 (`stageblock mcp`):** Expands the stdio MCP server to **20 strictly typed tools + 4 MCP Resources** (`stageblock://skill`, `stageblock://blocks`, `stageblock://blueprint`, `stageblock://manifests`), including warm-CDP live bridge tools (`query_scene`, `patch_scene`, `inspect_entity`, `validate_blueprint`), collider-aware inspection cameras (`findSafeCamera`), auto-zoom defect captures (`defect-*.png`), executable `.stageblock/blueprint.json` assertions, and pure-Node + `sharp` **perceptual diff heatmaps** (`SSIM`, Sobel `edgeIoU`, CIELAB `paletteDeltaE`).
-- **Composable Shader Hooks, WebGPU/TSL Parity & Async SH Splats:** Unified `shaderHook.ts` (`appendShaderHook` / `hasShaderHook`) chains `foliage`, `weathering`, `materials`, `terrain`, `sky`, and `csm` in any order with zero overwrites. `webgpu.ts` brings full TSL PBR weathering parity + `createTslPostProcessing()`, and `splats.ts` adds view-dependent `SH1`–`SH3` spherical harmonics and zero-dep inline `Blob` Web Worker depth sorting.
-- **Living Worlds & `@stageblock/layout` v3:** Three new zero-dep world blocks — `audio.ts` (coupled spatial procedural WebAudio), `sequencer.ts` (Catmull-Rom camera/DOF/sky timelapse rails synced to `stageblock record`), and `world.ts` (reusable ring-LOD chunk streaming + walk/fly explorer) — plus `@stageblock/layout` v3 (`createSurfaceIndex` ~300× faster terrain queries, 5-point `footprint: 'corners'` slope grounding, `faceToward`, `distributeAlong`, and accelerated `scatter` / `createObstacleSafeOrbit`).
-- **Real-World GIS & Rendering Realism:** `tiles.ts` synthesizes OSM pitched roofs (`gabled`, `hipped`, `pyramidal`), procedural architectural facade textures (`residential`, `commercial`, `historic`, `industrial`), and road curbs/lane markings; `sky.ts` & `rig.ts` deliver deep cobalt-to-amber twilight gradients (zero mid-sky mauve wash), dust-modulated sun shafts, and calibrated neutral off-white `gallery-matte` ceiling bounce; `water.ts` adds animated Voronoi caustics and Beer-Lambert depth absorption; `probes.ts` adds 3D SH interior irradiance bounce grids (`createIrradianceGrid`).
-- **Multi-Provider PBR, Global Cache, `sync`, `export` & `<stageblock-viewer>`:** Route `generate-pbr` across `gemini` (Nano Banana 3), `openai` (`gpt-image-1`), or custom `http` endpoints with automatic semantic surface priors and a content-addressed global disk cache (`stageblock cache`). Keep projects drift-free with `stageblock sync` and `stageblock doctor --fix`, ship deployable bundles or compiled `.glb` files via `stageblock export`, and embed worlds in 3 lines with `<stageblock-viewer>`.
+- **Vibe-Agnostic Scaffolding & World DNA Planner (`stageblock plan`):** `--world "<description>"` starts with a clean custom canvas (zero forced coastal/starter meshes) and auto-compiles `.stageblock/blueprint.json` with tailored blocks, selective visual-pipeline enable/disable lists, procedural PBR recipes, and anti-hallucination guardrails.
+- **Parametric Architecture, CSG, Decals & Real Area Lights:** `architecture.ts` (walls with recessed openings/mullions, arches, staircases, fluted columns, pitched roofs, hanging pipes/cables, beveled boxes, pure-TS BSP CSG), `decals.ts` (8 procedural RGBA decal patterns + `DecalGeometry` projection), and `createAreaLight` (`RectAreaLight` + LTC tables + emissive panels in `rig.ts`).
+- **Playable & Living Worlds:** Zero-WASM walkable FPS/TPS/Fly controller (`controller.ts`), declarative click/hover/proximity/key interaction triggers (`interact.ts`), deterministic rigid-body impulse physics (`physics.ts`), unified dynamic weather director (`weather.ts` — `clear`/`overcast`/`fog`/`rain`/`storm`/`snow` + lightning), and autonomous agents (`agents.ts` — A\* pathfinding, spline patrols/traffic, and single-draw-call 3D Reynolds boids).
+- **Opt-In Rendering Realism & Massive Scale:** Seamless procedural PBR map synthesizer (`createProceduralPbrMaps`), steep POM `parallax` + rain `puddles` (`weathering.ts`), general-purpose `createPlanarReflector` + 3D SH3 indirect bounce GI (`createIrradianceProbeGrid`), `VolumetricFogPass`, `MotionBlurPass`, fused zero-extra-pass CAS `sharpen` + `anamorphic` glare, `createAutoLod`, and `createInstancedChunkCuller`.
+- **Co-Editing, Self-Healing & Automated Regression Gates:** Interactive 3D gizmo overlay (`studio.ts` via `Ctrl+Shift+S` or `?studio=1`) with zero-reload SSE live hot-patch sync (`preview.ts` `/__stageblock/events`), autonomous self-healer (`stageblock fix` / MCP `auto_fix_scene`), and golden perceptual regression gate (`stageblock verify` / MCP `verify_scene`).
+- **Zero-Friction Distribution:** Single-file standalone HTML export (`--format html`), drop-in React component export (`--format react`), consolidated `.glb` / static bundle export, instant `stageblock preview <file|dir>`, and shadcn-style community block installation (`stageblock add <block> --from <dir|url>`).
 
 ## Quick Start
 
 Create a ready-to-run Vite + TypeScript + Three.js project in one command:
 
 ```bash
-# Specific custom world (zero predefined starter meshes — build only what fits the world):
+# Specific custom world (zero predefined starter meshes + auto World DNA blueprint):
 npx stageblock create ./my-world --world "cyberpunk rain alley" --profile showcase
 # Or start with a generic demo scene (adds predefined template meshes):
 npx stageblock create ./my-demo --template stylized --profile showcase
@@ -48,51 +48,60 @@ npm install three
 ### Common Commands
 
 ```bash
+# Compile a vibe-agnostic World DNA .stageblock/blueprint.json for any prompt
+npx stageblock plan --world "rainy Tokyo neon alley at midnight" --dir . --json
+
 # Generate a seamless weathered PBR texture (auto: Nano Banana 3 / OpenAI / HTTP + semantic priors + global cache)
-npx stageblock generate-pbr "weathered coastal cedar bench planks with sun bleach" \
+npx stageblock generate-pbr "weathered cedar planks with sun bleach" \
   --provider auto --name bench_wood --profile showcase --out public/assets --json
 
 # Turn any local AI image into a seamless PBR material (color + normal + ARM)
 npx stageblock pack-pbr --albedo ./raw/concrete.png --auto-height --delight --seam-mode toroidal --name concrete --out public/assets --json
 
-# Fetch realistic 3D trees and bushes from eztree.dev (offline, keyless, MIT license)
-npx stageblock search "oak" --source eztree --type model --json
-npx stageblock fetch "Oak Medium" --source eztree --type model --height 8.5 --seed 101 --name coastal_oak --out public/assets --json
-
-# Fetch CC0 HDRIs, PBR scans, and 3D models from Poly Haven or ambientCG
+# Fetch CC0 HDRIs, PBR scans, 3D models (Poly Haven / ambientCG / EZ-Tree), or real-world OSM + DEM GIS data
 npx stageblock fetch "golden sunset" --type hdri --res 1k --out public/assets --json
-
-# Pull real-world OpenStreetMap buildings (with roof shapes/heights), roads, and DEM elevation
 npx stageblock fetch-geo --lat 47.6062 --lon -122.3321 --radius 200 --out public/assets/geo --name plaza --json
 
-# Run visual, G-buffer, blueprint, and perceptual-diff checks at Retina 2x DPR (with auto-zoom defect captures)
+# Autonomously self-heal floating objects, overlaps, and clipped exposure (live URL or declarative spec)
+npx stageblock fix --url http://localhost:4173/ --json
+npx stageblock fix --spec ./scene.stageblock.json --write --json
+
+# Run visual, G-buffer, blueprint, and perceptual-diff inspection at Retina 2x DPR
 npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect \
   --views hero,orbit-left,orbit-right,eye-level,closeup,sheet,depth,normals \
   --ref .stageblock/reference.png --blueprint .stageblock/blueprint.json --dpr 2 --json
 
-# Keep installed Stage Kit blocks in sync, repair project health, or manage the global cache
-npx stageblock sync --dir . --json
-npx stageblock doctor --dir . --fix --json
-npx stageblock cache status --json
+# CI Visual & Audit Regression Gate (fails non-zero on SSIM, grounding, overlap, or draw-call regressions)
+npx stageblock verify --url http://localhost:4173/ --golden .stageblock/golden-hero.png --min-ssim 0.92 --json
 
-# Export a self-contained static deployable bundle or compiled binary .glb
+# Instant zero-config preview server (with live SSE hot-patch sync for Director Studio)
+npx stageblock preview ./scene.stageblock.json --port 4180
+
+# Keep Stage Kit blocks in sync, install community blocks, or repair project health
+npx stageblock sync --dir . --json
+npx stageblock add my-block --from https://example.com/blocks --dir . --json
+npx stageblock doctor --dir . --fix --json
+
+# Export as a static bundle, compiled .glb, single-file standalone .html, or React component (.tsx)
 npx stageblock export . --format bundle --out ./dist-bundle --json
 npx stageblock export . --format glb --spec ./scene.stageblock.json --out ./scene.glb --json
+npx stageblock export . --format html --out ./dist/standalone.html --json
+npx stageblock export . --format react --out ./src/StageblockScene.tsx --json
 
 # Render a smooth 1080p MP4 video loop (synced with sequencer.ts camera/sky rails)
 npx stageblock record --url http://localhost:4173/ --duration 12 --fps 30 --size 1920x1080 --loop-overlap 0.6 --out hero.mp4
 
-# Start the stdio MCP v2 server (20 tools + 4 Resources + warm CDP bridge)
+# Start the stdio MCP v2 server (23 tools + 4 Resources + warm CDP bridge)
 npx stageblock mcp
 ```
 
-Open `/?lens=studio` for the interactive click-to-pick Studio inspector, `/?lens=hud` for live FPS/GPU/grounding telemetry, `/?lens=sheet` for a multi-angle contact sheet, or `/?lens=depth|normals|albedo|roughness` for single-pass diagnostic G-buffers. The default `/` view stays **100% chrome-free**.
+Open `/?studio=1` (or press `Ctrl+Shift+S`) for the 3D gizmo Director Studio overlay, `/?lens=studio` for the click-to-pick inspector, `/?lens=hud` for live FPS/GPU/grounding telemetry, `/?lens=sheet` for a multi-angle contact sheet, or `/?lens=depth|normals|albedo|roughness` for single-pass diagnostic G-buffers. The default `/` view stays **100% chrome-free**.
 
 ## Packages
 
-- [`stageblock`](https://www.npmjs.com/package/stageblock) (`packages/cli/`): The CLI (`create`, `init`, `add`, `sync`, `doctor --fix`, `export`, `cache`, `search`, `fetch`, `fetch-geo`, `generate-pbr`, `generate-model`, `pack-pbr`, `pack-card`, `compress-ktx2`, `ingest`, `ingest-splat`, `inspect`, `record`, `mcp`), MCP v2 server (20 tools + 4 Resources), perceptual diff engine, warm CDP pool, and all **25 copy-in Stage Kit TypeScript blocks**.
+- [`stageblock`](https://www.npmjs.com/package/stageblock) (`packages/cli/`): The CLI (`create`, `plan`, `init`, `add`, `sync`, `doctor --fix`, `fix`, `verify`, `preview`, `export`, `cache`, `search`, `fetch`, `fetch-geo`, `generate-pbr`, `generate-model`, `pack-pbr`, `pack-card`, `compress-ktx2`, `ingest`, `ingest-splat`, `inspect`, `record`, `mcp`), MCP v2 server (23 tools + 4 Resources), perceptual diff engine, warm CDP pool, SSE hot-patch preview server, and all **34 copy-in Stage Kit TypeScript blocks**.
 - [`@stageblock/layout`](https://www.npmjs.com/package/@stageblock/layout) (`packages/layout/`): Spatial constraint engine with `createSurfaceIndex` (grid/DDA triangle acceleration), `place` & `embed` (with 5-point `footprint: 'corners'` slope grounding), `align`, `span`, `faceToward`, `distributeAlong`, Poisson-disk `scatter`, shadow frustum fitting, and collision-safe `createObstacleSafeOrbit`.
-- [`skills/stageblock/SKILL.md`](skills/stageblock/SKILL.md): The Stageblock v3.0 operating manual installed into projects via `--install-skill` (and served as `stageblock://skill` via MCP).
+- [`skills/stageblock/SKILL.md`](skills/stageblock/SKILL.md): The Stageblock operating manual installed into projects via `--install-skill` (and served as `stageblock://skill` via MCP).
 
 ## Local Development
 
