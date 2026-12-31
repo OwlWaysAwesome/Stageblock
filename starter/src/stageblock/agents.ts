@@ -94,11 +94,17 @@ export function createNavigationGrid(opts: NavigationGridOptions): NavigationGri
       if (isBlocked(x0, y0)) return false;
       if (x0 === c1 && y0 === r1) return true;
       const e2 = 2 * err;
-      if (e2 > -dy) {
+      const stepX = e2 > -dy;
+      const stepY = e2 < dx;
+      if (stepX && stepY) {
+        // Supercover anti-corner-cutting: disallow squeezing between diagonal corners
+        if (isBlocked(x0 + sx, y0) || isBlocked(x0, y0 + sy)) return false;
+      }
+      if (stepX) {
         err -= dy;
         x0 += sx;
       }
-      if (e2 < dx) {
+      if (stepY) {
         err += dx;
         y0 += sy;
       }
@@ -219,22 +225,48 @@ export function createNavigationGrid(opts: NavigationGridOptions): NavigationGri
     worldToCell,
     cellToWorld,
     markObstacleBox(minX, minZ, maxX, maxZ, pad = 0) {
-      const [c0, r0] = worldToCell(minX - pad, minZ - pad);
-      const [c1, r1] = worldToCell(maxX + pad, maxZ + pad);
-      for (let r = Math.min(r0, r1); r <= Math.max(r0, r1); r++) {
-        for (let c = Math.min(c0, c1); c <= Math.max(c0, c1); c++) {
+      const loX = Math.min(minX, maxX) - pad;
+      const hiX = Math.max(minX, maxX) + pad;
+      const loZ = Math.min(minZ, maxZ) - pad;
+      const hiZ = Math.max(minZ, maxZ) + pad;
+      const rawC0 = Math.floor((loX - originX) / cellSize);
+      const rawC1 = Math.floor((hiX - originX) / cellSize);
+      const rawR0 = Math.floor((loZ - originZ) / cellSize);
+      const rawR1 = Math.floor((hiZ - originZ) / cellSize);
+      if (rawC1 < 0 || rawC0 >= cols || rawR1 < 0 || rawR0 >= rows) return;
+      const c0 = Math.max(0, rawC0);
+      const c1 = Math.min(cols - 1, rawC1);
+      const r0 = Math.max(0, rawR0);
+      const r1 = Math.min(rows - 1, rawR1);
+      for (let r = r0; r <= r1; r++) {
+        for (let c = c0; c <= c1; c++) {
           setBlocked(c, r, true);
         }
       }
     },
     markObstacleCircle(x, z, radius) {
+      if (!(radius >= 0)) return;
       const rSq = radius * radius;
-      const [c0, r0] = worldToCell(x - radius, z - radius);
-      const [c1, r1] = worldToCell(x + radius, z + radius);
-      for (let r = Math.min(r0, r1); r <= Math.max(r0, r1); r++) {
-        for (let c = Math.min(c0, c1); c <= Math.max(c0, c1); c++) {
-          const w = cellToWorld(c, r);
-          if ((w.x - x) ** 2 + (w.z - z) ** 2 <= rSq) {
+      const rawC0 = Math.floor((x - radius - originX) / cellSize);
+      const rawC1 = Math.floor((x + radius - originX) / cellSize);
+      const rawR0 = Math.floor((z - radius - originZ) / cellSize);
+      const rawR1 = Math.floor((z + radius - originZ) / cellSize);
+      if (rawC1 < 0 || rawC0 >= cols || rawR1 < 0 || rawR0 >= rows) return;
+      const c0 = Math.max(0, rawC0);
+      const c1 = Math.min(cols - 1, rawC1);
+      const r0 = Math.max(0, rawR0);
+      const r1 = Math.min(rows - 1, rawR1);
+      for (let r = r0; r <= r1; r++) {
+        const cellMinZ = originZ + r * cellSize;
+        const cellMaxZ = cellMinZ + cellSize;
+        const closestZ = Math.max(cellMinZ, Math.min(z, cellMaxZ));
+        const dz = z - closestZ;
+        for (let c = c0; c <= c1; c++) {
+          const cellMinX = originX + c * cellSize;
+          const cellMaxX = cellMinX + cellSize;
+          const closestX = Math.max(cellMinX, Math.min(x, cellMaxX));
+          const dx = x - closestX;
+          if (dx * dx + dz * dz <= rSq) {
             setBlocked(c, r, true);
           }
         }
@@ -455,7 +487,7 @@ export function createBoidsFlock(opts?: BoidsFlockOptions): BoidsFlockHandle {
   const geometry =
     opts?.geometry ??
     (() => {
-      const g = new THREE.ConeGeometry(0.14 * scale, 0.55 * scale, 4);
+      const g = new THREE.ConeGeometry(0.14, 0.55, 4);
       g.rotateX(Math.PI / 2); // align cone tip along +Z
       return g;
     })();
@@ -493,6 +525,7 @@ export function createBoidsFlock(opts?: BoidsFlockOptions): BoidsFlockHandle {
       dummy.position.set(px[i], py[i], pz[i]);
       lookTarget.set(px[i] + vx[i], py[i] + vy[i], pz[i] + vz[i]);
       dummy.lookAt(lookTarget);
+      dummy.scale.setScalar(scale);
       dummy.updateMatrix();
       mesh.setMatrixAt(i, dummy.matrix);
     }
@@ -508,7 +541,9 @@ export function createBoidsFlock(opts?: BoidsFlockOptions): BoidsFlockHandle {
     },
     update(rawDt) {
       const dt = THREE.MathUtils.clamp(Number.isFinite(rawDt) ? rawDt : 1 / 60, 0.001, 0.08);
-      const margin = 2.5;
+      const marginX = Math.min(2.5, Math.max(0.05, (bMax.x - bMin.x) * 0.35));
+      const marginY = Math.min(2.5, Math.max(0.05, (bMax.y - bMin.y) * 0.35));
+      const marginZ = Math.min(2.5, Math.max(0.05, (bMax.z - bMin.z) * 0.35));
       const turnForce = 12.0;
 
       for (let i = 0; i < count; i++) {
@@ -556,13 +591,13 @@ export function createBoidsFlock(opts?: BoidsFlockOptions): BoidsFlockHandle {
           az += (aliZ * invN - vz[i]) * wAli + (cohZ * invN - iz) * wCoh;
         }
 
-        // Soft containment within bounds
-        if (ix < bMin.x + margin) ax += turnForce;
-        else if (ix > bMax.x - margin) ax -= turnForce;
-        if (iy < bMin.y + margin) ay += turnForce;
-        else if (iy > bMax.y - margin) ay -= turnForce;
-        if (iz < bMin.z + margin) az += turnForce;
-        else if (iz > bMax.z - margin) az -= turnForce;
+        // Soft containment within bounds (clamped per-axis so narrow boxes remain symmetric)
+        if (ix < bMin.x + marginX) ax += turnForce;
+        if (ix > bMax.x - marginX) ax -= turnForce;
+        if (iy < bMin.y + marginY) ay += turnForce;
+        if (iy > bMax.y - marginY) ay -= turnForce;
+        if (iz < bMin.z + marginZ) az += turnForce;
+        if (iz > bMax.z - marginZ) az -= turnForce;
 
         // Spherical obstacle repulsion
         for (const obs of obstacles) {

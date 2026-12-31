@@ -166,6 +166,7 @@ function attachWindSwayShader(
     shader.uniforms.uSbWindTime = uniforms.uSbWindTime;
     shader.uniforms.uSbWindStrength = uniforms.uSbWindStrength;
     shader.uniforms.uSbWindSpeed = uniforms.uSbWindSpeed;
+    shader.uniforms.uSbInvHeight = { value: invHeight };
     if (uniforms.uSbRootAo) shader.uniforms.uSbRootAo = uniforms.uSbRootAo;
     if (uniforms.uSbTranslucency) shader.uniforms.uSbTranslucency = uniforms.uSbTranslucency;
     if (uniforms.uSbSunDir) shader.uniforms.uSbSunDir = uniforms.uSbSunDir;
@@ -180,13 +181,14 @@ function attachWindSwayShader(
         uniform float uSbWindTime;
         uniform float uSbWindStrength;
         uniform float uSbWindSpeed;
+        uniform float uSbInvHeight;
         varying float vSbCardHeightT;
         ${needWorldPos ? 'varying vec3 vSbCardWorldPos;' : ''}`,
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
-        float sbHeightT = clamp(position.y * ${invHeight.toFixed(4)}, 0.0, 1.0);
+        float sbHeightT = clamp(position.y * uSbInvHeight, 0.0, 1.0);
         vSbCardHeightT = sbHeightT;
         if (uSbWindStrength > 0.0001) {
           float sbPhase = 0.0;
@@ -1036,6 +1038,7 @@ export function createVolumetricFoliage(
   const invHeight = 1.0 / Math.max(0.25, height);
   appendShaderHook(material, `sb_vol_foliage_v1_${preset}`, (shader) => {
     Object.assign(shader.uniforms, volUniforms);
+    shader.uniforms.uSbInvHeight = { value: invHeight };
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -1044,6 +1047,7 @@ export function createVolumetricFoliage(
         uniform float uSbVolTime;
         uniform float uSbVolWindStrength;
         uniform float uSbVolWindSpeed;
+        uniform float uSbInvHeight;
         varying vec3 vSbVolWorldPos;
         varying vec3 vSbVolWorldN;`,
       )
@@ -1055,7 +1059,7 @@ export function createVolumetricFoliage(
           #ifdef USE_INSTANCING
             sbPhase = instanceMatrix[3].x * 0.47 + instanceMatrix[3].z * 0.83;
           #endif
-          float sbHT = clamp(position.y * ${invHeight.toFixed(4)}, 0.0, 1.0);
+          float sbHT = clamp(position.y * uSbInvHeight, 0.0, 1.0);
           float sbGust = sin(uSbVolTime * uSbVolWindSpeed + sbPhase + position.y * 0.8) * 0.7
             + sin(uSbVolTime * (uSbVolWindSpeed * 1.9) + sbPhase * 1.7 + position.x * 2.1) * 0.3;
           float sbAmt = sbGust * uSbVolWindStrength * pow(sbHT, 1.6);
@@ -1878,6 +1882,7 @@ function attachBotanicalLeafShader(
 ): void {
   appendShaderHook(mat, `sb_eztree_leaf_v1_${isColor ? 'c' : 'd'}`, (shader) => {
     Object.assign(shader.uniforms, uniforms);
+    shader.uniforms.uSbInvHeight = { value: invHeight };
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -1886,13 +1891,14 @@ function attachBotanicalLeafShader(
         uniform float uSbTreeTime;
         uniform float uSbTreeWindStr;
         uniform float uSbTreeWindSpd;
+        uniform float uSbInvHeight;
         varying float vSbLeafHeightT;
         ${isColor ? 'varying vec3 vSbLeafWorldPos;\nvarying vec3 vSbLeafWorldN;' : ''}`,
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
-        float sbLeafHt = clamp(position.y * ${invHeight.toFixed(4)}, 0.0, 1.0);
+        float sbLeafHt = clamp(position.y * uSbInvHeight, 0.0, 1.0);
         vSbLeafHeightT = sbLeafHt;
         if (uSbTreeWindStr > 0.0001) {
           float sbInstPhase = 0.0;

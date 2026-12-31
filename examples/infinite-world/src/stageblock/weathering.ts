@@ -414,7 +414,11 @@ export function applySurfaceWeathering<
   if (hasCavityAo) keyParts.push('cav');
   if (hasGroundContactAo) keyParts.push('gcao');
   if (hasEdgeWear) keyParts.push('ew');
-  if (hasDistanceDetail) keyParts.push(hasDedicatedDetailMap || hasDedicatedDetailNormal ? 'ddet2' : 'ddet');
+  if (hasDistanceDetail) {
+    keyParts.push('ddet');
+    if (hasDedicatedDetailMap) keyParts.push('dmap');
+    if (hasDedicatedDetailNormal) keyParts.push('dnorm');
+  }
   if (hasSunBleach) keyParts.push('sbl');
   if (hasRainStreaks) keyParts.push('rain');
   if (hasParallax) keyParts.push('pom');
@@ -892,6 +896,11 @@ varying vec3 vScWorldNormal;`,
     vec3 scNx = texture2D( normalMap, scUvX ).xyz * 2.0 - 1.0;
     vec3 scNy = texture2D( normalMap, scUvY ).xyz * 2.0 - 1.0;
     vec3 scNz = texture2D( normalMap, scUvZ ).xyz * 2.0 - 1.0;
+    #if defined( USE_PACKED_NORMALMAP )
+      scNx = vec3( scNx.xy, sqrt( saturate( 1.0 - dot( scNx.xy, scNx.xy ) ) ) );
+      scNy = vec3( scNy.xy, sqrt( saturate( 1.0 - dot( scNy.xy, scNy.xy ) ) ) );
+      scNz = vec3( scNz.xy, sqrt( saturate( 1.0 - dot( scNz.xy, scNz.xy ) ) ) );
+    #endif
     scNx.xy *= normalScale;
     scNy.xy *= normalScale;
     scNz.xy *= normalScale;${triTangentSpaceSaa}
@@ -925,7 +934,7 @@ varying vec3 vScWorldNormal;`,
   #endif
 #endif${cavityAoGlsl}`,
         );
-    } else if (hasSpecularAA || hasParallax) {
+    } else if (hasSpecularAA || hasParallax || hasDistanceDetail) {
       const normalUvExpr = hasParallax ? '( vNormalMapUv + scPomOffset )' : 'vNormalMapUv';
       const objSaaGlsl = hasSpecularAA
         ? /* glsl */ `
@@ -957,6 +966,33 @@ varying vec3 vScWorldNormal;`,
     roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + scNormalVar ), scRoughFloor, 1.0 );
   }`
         : '';
+      const dedicatedDetNoBaseGlsl =
+        hasDistanceDetail && hasDedicatedDetailNormal
+          ? /* glsl */ `
+#else
+  {
+    vec2 scDetNoBaseUv = ( vScWorldPos.xz + vScWorldPos.xy * 0.35 ) * uScDetScale;
+    vec2 scDetNoBaseDx = dFdx( scDetNoBaseUv );
+    vec2 scDetNoBaseDy = dFdy( scDetNoBaseUv );
+    float scDetDist = length( cameraPosition - vScWorldPos );
+    float scDetNoBaseW = 1.0 - smoothstep( uScDetFadeStart, uScDetFadeEnd, scDetDist );
+    if ( scDetNoBaseW > 0.004 && uScDetNormStr > 0.001 ) {
+      vec3 scDetN = textureGrad( uScDetNormalMap, scDetNoBaseUv, scDetNoBaseDx, scDetNoBaseDy ).xyz * 2.0 - 1.0;
+      vec3 scDp1 = dFdx( - vViewPosition );
+      vec3 scDp2 = dFdy( - vViewPosition );
+      vec2 scDuv1 = dFdx( scDetNoBaseUv );
+      vec2 scDuv2 = dFdy( scDetNoBaseUv );
+      vec3 scDp2Perp = cross( scDp2, normal );
+      vec3 scDp1Perp = cross( normal, scDp1 );
+      vec3 scT = scDp2Perp * scDuv1.x + scDp1Perp * scDuv2.x;
+      vec3 scB = scDp2Perp * scDuv1.y + scDp1Perp * scDuv2.y;
+      float scInvMax = inversesqrt( max( dot( scT, scT ), dot( scB, scB ) ) + 1e-8 );
+      mat3 scTbn = mat3( scT * scInvMax, scB * scInvMax, normal );
+      vec3 scPert = normalize( vec3( scDetN.xy * ( uScDetNormStr * scDetNoBaseW ), 1.0 ) );
+      normal = normalize( scTbn * scPert );
+    }
+  }`
+          : '';
       shader.fragmentShader = shader.fragmentShader.replace(
         '#include <normal_fragment_maps>',
         /* glsl */ `#ifdef USE_NORMALMAP_OBJECTSPACE
@@ -970,10 +1006,13 @@ varying vec3 vScWorldNormal;`,
   normal = normalize( normalMatrix * normal );${objSaaGlsl}
 #elif defined( USE_NORMALMAP_TANGENTSPACE )
   vec3 mapN = texture2D( normalMap, ${normalUvExpr} ).xyz * 2.0 - 1.0;
+  #if defined( USE_PACKED_NORMALMAP )
+    mapN = vec3( mapN.xy, sqrt( saturate( 1.0 - dot( mapN.xy, mapN.xy ) ) ) );
+  #endif
   mapN.xy *= normalScale;${tanSaaGlsl}
   normal = normalize( tbn * mapN );
 #elif defined( USE_BUMPMAP )
-  normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );${bumpSaaGlsl}
+  normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );${bumpSaaGlsl}${dedicatedDetNoBaseGlsl}
 #endif${puddleNormalFlatten}`,
       );
     } else if (hasPuddles) {

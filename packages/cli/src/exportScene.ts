@@ -13,6 +13,7 @@ import {
   type NodeIO,
   type Primitive as GltfPrimitive,
 } from '@gltf-transform/core';
+import { KHRMaterialsEmissiveStrength } from '@gltf-transform/extensions';
 import { dedup, mergeDocuments, meshopt, prune, unpartition } from '@gltf-transform/functions';
 import { MeshoptEncoder } from 'meshoptimizer';
 import * as THREE from 'three';
@@ -354,7 +355,21 @@ function buildProceduralGeometry(ent: DeclarativeEntitySpec): THREE.BufferGeomet
     return new THREE.BoxGeometry(Math.max(0.01, w), Math.max(0.01, h), Math.max(0.01, d));
   }
 
-  if (kind === 'cylinder' || kind === 'pillar' || kind === 'column') {
+  if (kind === 'column') {
+    const baseRadius = numOr(ent.radius ?? params.radius, 0.28);
+    const rTop = numOr(ent.radiusTop ?? params.radiusTop, baseRadius * 0.88);
+    const rBot = numOr(ent.radiusBottom ?? params.radiusBottom, baseRadius);
+    const h = Math.max(0.01, numOr(ent.height ?? params.height, sizeVec ? sizeVec[1] : 4));
+    const segs = Math.max(
+      6,
+      Math.round(numOr(ent.radialSegments ?? ent.segments ?? params.radialSegments ?? params.segments, 24)),
+    );
+    const geo = new THREE.CylinderGeometry(Math.max(0.001, rTop), Math.max(0.001, rBot), h, segs);
+    geo.translate(0, h / 2, 0);
+    return geo;
+  }
+
+  if (kind === 'cylinder' || kind === 'pillar') {
     const baseRadius = numOr(ent.radius ?? params.radius, 0.5);
     const rTop = numOr(ent.radiusTop ?? params.radiusTop, baseRadius);
     const rBot = numOr(ent.radiusBottom ?? params.radiusBottom, baseRadius);
@@ -633,7 +648,14 @@ async function exportGlbFormat(
     if (spec?.emissive !== undefined) {
       const [er, eg, eb] = parseColorFactor(spec.emissive, 1);
       const strength = Math.max(0, numOr(spec.emissiveIntensity, 1));
-      mat.setEmissiveFactor([er * strength, eg * strength, eb * strength]);
+      if (strength > 1) {
+        mat.setEmissiveFactor([er, eg, eb]);
+        const emissiveExt = doc.createExtension(KHRMaterialsEmissiveStrength);
+        const emissiveStrength = emissiveExt.createEmissiveStrength().setEmissiveStrength(strength);
+        mat.setExtension('KHR_materials_emissive_strength', emissiveStrength);
+      } else {
+        mat.setEmissiveFactor([er * strength, eg * strength, eb * strength]);
+      }
     }
     if (opacity < 0.999) {
       mat.setAlphaMode('BLEND');
@@ -809,40 +831,64 @@ async function exportHtmlFormat(
   const outPath = path.resolve(options.outPath ?? path.join(projectDir, 'dist', 'stageblock-standalone.html'));
   const distDir = path.resolve(projectDir, options.distDir ?? 'dist');
   const indexHtmlPath = path.join(distDir, 'index.html');
-  const specCandidate = options.sceneSpecPath
-    ? path.resolve(options.sceneSpecPath)
-    : path.join(projectDir, 'scene.stageblock.json');
+
+  const resolveSpecCandidate = async (): Promise<string | null> => {
+    if (options.sceneSpecPath) {
+      const fromProject = path.resolve(projectDir, options.sceneSpecPath);
+      if (await pathExists(fromProject)) return fromProject;
+      const fromCwd = path.resolve(options.sceneSpecPath);
+      if (await pathExists(fromCwd)) return fromCwd;
+      return fromProject;
+    }
+    const defaults = [
+      path.join(projectDir, 'scene.stageblock.json'),
+      path.join(projectDir, 'public', 'scene.stageblock.json'),
+      path.join(projectDir, 'src', 'scene.stageblock.json'),
+    ];
+    for (const candidate of defaults) {
+      if (await pathExists(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  const specCandidate = await resolveSpecCandidate();
 
   let html: string;
   const warnings: string[] = [];
 
-  if (await pathExists(indexHtmlPath)) {
+  if (!options.sceneSpecPath && (await pathExists(indexHtmlPath))) {
     // Inline built CSS and JS assets from dist/ into a single self-contained HTML bundle
     let raw = await fs.readFile(indexHtmlPath, 'utf8');
-    // Inline <link rel="stylesheet" href="...">
-    const linkRe = /<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi;
+    // Inline <link ... rel="stylesheet" ... href="..."> regardless of attribute order
+    const linkRe = /<link\b[^>]*\/?>/gi;
     const linkMatches = [...raw.matchAll(linkRe)];
     for (const m of linkMatches) {
-      const href = m[1].replace(/^\.\//, '').replace(/^\//, '');
+      const tag = m[0];
+      if (!/\brel=["']stylesheet["']/i.test(tag)) continue;
+      const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(tag);
+      if (!hrefMatch) continue;
+      const href = hrefMatch[1].replace(/^\.\//, '').replace(/^\//, '');
       const assetPath = path.join(distDir, href);
       if (await pathExists(assetPath)) {
-        const css = await fs.readFile(assetPath, 'utf8');
-        raw = raw.replace(m[0], `<style>\n${css}\n</style>`);
+        const css = (await fs.readFile(assetPath, 'utf8')).replace(/<\/style>/gi, '<\\/style>');
+        // Replacer function avoids String.prototype.replace interpreting $& / $' / $$ in minified bundles
+        raw = raw.replace(tag, () => `<style>\n${css}\n</style>`);
       }
     }
     // Inline <script type="module" ... src="..."></script>
-    const scriptRe = /<script\b[^>]*src=["']([^"']+)["'][^>]*><\/script>/gi;
+    const scriptRe = /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*><\/script>/gi;
     const scriptMatches = [...raw.matchAll(scriptRe)];
     for (const m of scriptMatches) {
       const src = m[1].replace(/^\.\//, '').replace(/^\//, '');
       const assetPath = path.join(distDir, src);
       if (await pathExists(assetPath)) {
         const js = (await fs.readFile(assetPath, 'utf8')).replace(/<\/script>/gi, '<\\/script>');
-        raw = raw.replace(m[0], `<script type="module">\n${js}\n</script>`);
+        // Replacer function avoids String.prototype.replace expanding `$&` in minified Rollup/Vite bundles
+        raw = raw.replace(m[0], () => `<script type="module">\n${js}\n</script>`);
       }
     }
     html = raw;
-  } else if (await pathExists(specCandidate)) {
+  } else if (specCandidate && (await pathExists(specCandidate))) {
     // Standalone zero-build HTML viewer embedding declarative scene.stageblock.json
     const specJson = await fs.readFile(specCandidate, 'utf8');
     const safeJson = specJson.replace(/<\/script>/gi, '<\\/script>');
@@ -874,54 +920,76 @@ async function exportHtmlFormat(
     renderer.toneMappingExposure = spec.stage?.exposure ?? 1.05;
     app.appendChild(renderer.domElement);
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#141a24');
-    const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 500);
-    camera.position.set(8, 5, 10);
+    scene.background = new THREE.Color(spec.stage?.background ?? '#141a24');
+    const camera = new THREE.PerspectiveCamera(spec.camera?.fov ?? 42, window.innerWidth / window.innerHeight, 0.1, 500);
+    if (Array.isArray(spec.camera?.position)) camera.position.set(...spec.camera.position);
+    else camera.position.set(8, 5, 10);
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
+    if (Array.isArray(spec.camera?.target)) { controls.target.set(...spec.camera.target); controls.update(); }
     scene.add(new THREE.HemisphereLight(0xbcd6ff, 0x2d2a26, 0.9));
     const sun = new THREE.DirectionalLight(0xfff1dc, 2.2);
     sun.position.set(10, 16, 12);
     scene.add(sun);
     const matMap = new Map();
+    function makeMat(m) {
+      if (typeof m === 'string' && matMap.has(m)) return matMap.get(m);
+      const src = m && typeof m === 'object' ? m : {};
+      const side = src.side === 'double' ? THREE.DoubleSide : src.side === 'back' ? THREE.BackSide : THREE.FrontSide;
+      const opacity = typeof src.opacity === 'number' ? src.opacity : 1;
+      const matOpts = {
+        color: src.color ?? '#8b95a5',
+        roughness: src.roughness ?? 0.68,
+        metalness: src.metalness ?? 0.08,
+        side,
+        opacity,
+        transparent: Boolean(src.transparent || opacity < 0.999),
+      };
+      if (src.emissive !== undefined) {
+        matOpts.emissive = new THREE.Color(src.emissive);
+        matOpts.emissiveIntensity = typeof src.emissiveIntensity === 'number' ? src.emissiveIntensity : 1;
+      }
+      return new THREE.MeshStandardMaterial(matOpts);
+    }
     for (const [k, m] of Object.entries(spec.materials || {})) {
-      matMap.set(k, new THREE.MeshStandardMaterial({ color: m.color ?? '#c8c4bc', roughness: m.roughness ?? 0.72, metalness: m.metalness ?? 0.08 }));
+      matMap.set(k, makeMat(m));
     }
     function buildEntityObj(e) {
       const p = e.params || {};
-      const mat = typeof e.material === 'string' && matMap.has(e.material)
-        ? matMap.get(e.material)
-        : new THREE.MeshStandardMaterial({ color: e.material?.color ?? '#8b95a5', roughness: e.material?.roughness ?? 0.68, metalness: e.material?.metalness ?? 0.08 });
-      if (e.kind === 'area-light') {
+      const matRef = e.materialRef ?? (typeof e.material === 'string' ? e.material : undefined);
+      const mat = matRef && matMap.has(matRef) ? matMap.get(matRef) : makeMat(e.material);
+      let obj;
+      if (e.kind === 'group') {
+        obj = new THREE.Group();
+      } else if (e.kind === 'area-light') {
         const g = new THREE.Group();
         const w = p.width ?? e.width ?? 2.4, h = p.height ?? e.height ?? 1.2;
         const col = new THREE.Color(p.color ?? '#fff4e6');
         g.add(new THREE.RectAreaLight(col, p.intensity ?? 4.5, w, h));
         if (p.showPanel !== false) {
-          const panel = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ color: '#111', emissive: col, emissiveIntensity: p.panelEmissiveIntensity ?? 2.4 }));
+          const panel = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ color: '#111', emissive: col, emissiveIntensity: p.panelEmissiveIntensity ?? 2.4, side: THREE.DoubleSide }));
           panel.rotation.y = Math.PI; panel.position.z = 0.008;
           g.add(panel);
         }
-        return g;
-      }
-      if (e.kind === 'wall') {
+        obj = g;
+      } else if (e.kind === 'wall') {
         const w = p.width ?? e.width ?? 6, h = p.height ?? e.height ?? 3.2, t = p.thickness ?? p.depth ?? e.depth ?? 0.25;
         const s = new THREE.Shape();
         s.moveTo(-w / 2, 0); s.lineTo(w / 2, 0); s.lineTo(w / 2, h); s.lineTo(-w / 2, h); s.closePath();
         for (const op of (p.openings || [])) {
-          const ow = Math.min(Math.max(Number(op.width ?? 1.2), 0.15), w - 0.12);
-          const oy = Math.max(0.002, Number(op.y ?? (op.kind === 'door' ? 0.002 : 0.95)));
-          const oh = Math.min(Math.max(Number(op.height ?? 1.4), 0.15), h - oy - 0.05);
-          const ox = Number(op.x ?? 0);
+          const ow = Math.min(Math.max(Number(op.width ?? 1.2), 0.15), Math.max(0.15, w - 0.12));
+          const oy = Math.min(Math.max(0.002, Number(op.y ?? (op.kind === 'door' ? 0.002 : 0.95))), Math.max(0.002, h - 0.2));
+          const oh = Math.min(Math.max(Number(op.height ?? 1.4), 0.15), Math.max(0.15, h - oy - 0.05));
+          const maxOx = Math.max(0, w / 2 - ow / 2 - 0.06);
+          const ox = Math.max(-maxOx, Math.min(maxOx, Number(op.x ?? 0)));
           const hole = new THREE.Path();
           hole.moveTo(ox - ow / 2, oy); hole.lineTo(ox + ow / 2, oy); hole.lineTo(ox + ow / 2, oy + oh); hole.lineTo(ox - ow / 2, oy + oh); hole.closePath();
           s.holes.push(hole);
         }
         const geo = new THREE.ExtrudeGeometry(s, { depth: t, bevelEnabled: false });
         geo.translate(0, 0, -t / 2);
-        return new THREE.Mesh(geo, mat);
-      }
-      if (e.kind === 'staircase') {
+        obj = new THREE.Mesh(geo, mat);
+      } else if (e.kind === 'staircase') {
         const g = new THREE.Group();
         const w = p.width ?? e.width ?? 1.2, h = p.height ?? e.height ?? 2.4;
         const steps = Math.max(2, Math.round(p.steps ?? Math.ceil(h / 0.18)));
@@ -932,43 +1000,50 @@ async function exportHtmlFormat(
           m.position.set(0, sh / 2, (i + 0.5) * tread);
           g.add(m);
         }
-        return g;
-      }
-      if (e.kind === 'column') {
+        obj = g;
+      } else if (e.kind === 'column') {
         const h = p.height ?? e.height ?? 4, r = p.radius ?? e.radius ?? 0.28;
         const geo = new THREE.CylinderGeometry(r * 0.88, r, h, 24);
         geo.translate(0, h / 2, 0);
-        return new THREE.Mesh(geo, mat);
-      }
-      if (e.kind === 'roof') {
+        obj = new THREE.Mesh(geo, mat);
+      } else if (e.kind === 'roof') {
         const oh = p.overhang ?? 0.35;
         const w = (p.width ?? e.width ?? 6) + oh * 2, d = (p.depth ?? e.depth ?? 8) + oh * 2, h = p.height ?? e.height ?? 2;
         const s = new THREE.Shape();
         s.moveTo(-w / 2, 0); s.lineTo(w / 2, 0); s.lineTo(0, h); s.closePath();
         const geo = new THREE.ExtrudeGeometry(s, { depth: d, bevelEnabled: false });
         geo.translate(0, 0, -d / 2);
-        return new THREE.Mesh(geo, mat);
-      }
-      if (e.kind === 'pipe') {
-        const pts = (p.points || [[0, 0, 0], [2, 0, 0]]).map((v) => new THREE.Vector3(v[0], v[1], v[2]));
+        obj = new THREE.Mesh(geo, mat);
+      } else if (e.kind === 'pipe') {
+        const rawPts = Array.isArray(p.points) && p.points.length >= 2 ? p.points : [[0, 0, 0], [2, 0, 0]];
+        const pts = rawPts.map((v) => new THREE.Vector3(v[0] ?? 0, v[1] ?? 0, v[2] ?? 0));
         const geo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), Math.max(8, pts.length * 10), p.radius ?? e.radius ?? 0.05, 10, false);
-        return new THREE.Mesh(geo, mat);
+        obj = new THREE.Mesh(geo, mat);
+      } else {
+        const sz = Array.isArray(p.size) ? p.size : Array.isArray(e.size) ? e.size : null;
+        let geo;
+        if (e.kind === 'sphere') geo = new THREE.SphereGeometry(p.radius ?? e.radius ?? 0.6, 24, 18);
+        else if (e.kind === 'cylinder') geo = new THREE.CylinderGeometry(p.radiusTop ?? p.radius ?? e.radius ?? 0.5, p.radiusBottom ?? p.radius ?? e.radius ?? 0.5, p.height ?? e.height ?? 1.5, 24);
+        else if (e.kind === 'plane') { geo = new THREE.PlaneGeometry(sz?.[0] ?? p.width ?? e.width ?? 20, sz?.[2] ?? sz?.[1] ?? p.depth ?? e.depth ?? 20); geo.rotateX(-Math.PI / 2); }
+        else geo = new THREE.BoxGeometry(sz?.[0] ?? p.width ?? e.width ?? 1, sz?.[1] ?? p.height ?? e.height ?? 1, sz?.[2] ?? p.depth ?? e.depth ?? 1);
+        obj = new THREE.Mesh(geo, mat);
       }
-      let geo;
-      if (e.kind === 'sphere') geo = new THREE.SphereGeometry(p.radius ?? e.radius ?? 0.6, 24, 18);
-      else if (e.kind === 'cylinder') geo = new THREE.CylinderGeometry(p.radiusTop ?? p.radius ?? e.radius ?? 0.5, p.radiusBottom ?? p.radius ?? e.radius ?? 0.5, p.height ?? e.height ?? 1.5, 24);
-      else if (e.kind === 'plane') { geo = new THREE.PlaneGeometry(e.size?.[0] ?? p.width ?? e.width ?? 20, e.size?.[2] ?? p.depth ?? e.depth ?? 20); geo.rotateX(-Math.PI / 2); }
-      else geo = new THREE.BoxGeometry(e.size?.[0] ?? p.width ?? e.width ?? 1, e.size?.[1] ?? p.height ?? e.height ?? 1, e.size?.[2] ?? p.depth ?? e.depth ?? 1);
-      return new THREE.Mesh(geo, mat);
+      if (e.name) obj.name = e.name;
+      if (Array.isArray(e.position)) obj.position.set(e.position[0] ?? 0, e.position[1] ?? 0, e.position[2] ?? 0);
+      if (Array.isArray(e.rotation)) {
+        if (e.rotation.length === 4) obj.quaternion.set(e.rotation[0], e.rotation[1], e.rotation[2], e.rotation[3]);
+        else obj.rotation.set(e.rotation[0] ?? 0, e.rotation[1] ?? 0, e.rotation[2] ?? 0);
+      }
+      if (typeof e.scale === 'number') obj.scale.setScalar(e.scale);
+      else if (Array.isArray(e.scale)) obj.scale.set(e.scale[0] ?? 1, e.scale[1] ?? 1, e.scale[2] ?? 1);
+      if (typeof e.visible === 'boolean') obj.visible = e.visible;
+      if (Array.isArray(e.children)) {
+        for (const ch of e.children) obj.add(buildEntityObj(ch));
+      }
+      return obj;
     }
     for (const e of (spec.entities || [])) {
-      const obj = buildEntityObj(e);
-      if (e.name) obj.name = e.name;
-      if (Array.isArray(e.position)) obj.position.set(...e.position);
-      if (Array.isArray(e.rotation)) obj.rotation.set(...e.rotation);
-      if (typeof e.scale === 'number') obj.scale.setScalar(e.scale);
-      else if (Array.isArray(e.scale)) obj.scale.set(...e.scale);
-      scene.add(obj);
+      scene.add(buildEntityObj(e));
     }
     window.addEventListener('resize', () => {
       camera.aspect = window.innerWidth / window.innerHeight;
@@ -1005,7 +1080,23 @@ async function exportReactFormat(
   options: ExportSceneOptions,
   projectDir: string,
 ): Promise<ExportSceneResult> {
-  const outPath = path.resolve(options.outPath ?? path.join(projectDir, 'dist', 'StageblockScene.tsx'));
+  const outPath = path.resolve(options.outPath ?? path.join(projectDir, 'src', 'StageblockScene.tsx'));
+  let blocksRel = 'src/stageblock';
+  try {
+    const cfgRaw = await fs.readFile(path.join(projectDir, 'stageblock.json'), 'utf8');
+    const cfg = JSON.parse(cfgRaw) as { blocksDir?: string };
+    if (typeof cfg.blocksDir === 'string' && cfg.blocksDir.trim()) {
+      blocksRel = cfg.blocksDir.trim();
+    }
+  } catch {
+    // default to src/stageblock
+  }
+  const absBlocksDir = path.resolve(projectDir, blocksRel);
+  let importPath = path.relative(path.dirname(outPath), absBlocksDir).split(path.sep).join('/');
+  if (!importPath.startsWith('.')) {
+    importPath = `./${importPath}`;
+  }
+
   const componentSrc = `import React, { useEffect, useRef } from 'react';
 import {
   buildSceneFromSpec,
@@ -1015,7 +1106,7 @@ import {
   type ScenePatch,
   type StageblockSceneSpec,
   type StudioPatchSnapshot,
-} from './stageblock';
+} from '${importPath}';
 
 export interface StageblockSceneProps {
   /** Declarative Stageblock scene spec object. */
@@ -1046,6 +1137,8 @@ export const StageblockScene: React.FC<StageblockSceneProps> = ({
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const handleRef = useRef<BuiltSceneHandle | null>(null);
+  const patchRef = useRef<ScenePatch | null | undefined>(patch);
+  patchRef.current = patch;
 
   useEffect(() => {
     const el = hostRef.current;
@@ -1059,6 +1152,9 @@ export const StageblockScene: React.FC<StageblockSceneProps> = ({
         return;
       }
       handleRef.current = built;
+      if (patchRef.current) {
+        applyScenePatch(built, patchRef.current);
+      }
       if (studio) {
         studioHandle = attachDirectorStudio(built.stage, {
           open: true,

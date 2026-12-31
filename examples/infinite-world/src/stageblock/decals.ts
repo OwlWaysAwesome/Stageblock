@@ -79,6 +79,7 @@ export function createDecalTexture(opts: DecalTextureOptions): THREE.DataTexture
   const [defA, defB] = DEFAULT_DECAL_COLORS[opts.kind];
   const colA = new THREE.Color(opts.color ?? defA);
   const colB = new THREE.Color(opts.accentColor ?? defB);
+  const tmpColor = new THREE.Color();
   const data = new Uint8Array(size * size * 4);
 
   for (let py = 0; py < size; py++) {
@@ -160,14 +161,13 @@ export function createDecalTexture(opts: DecalTextureOptions): THREE.DataTexture
         }
       }
 
-      const r = THREE.MathUtils.lerp(colA.r, colB.r, blend);
-      const g = THREE.MathUtils.lerp(colA.g, colB.g, blend);
-      const b = THREE.MathUtils.lerp(colA.b, colB.b, blend);
+      // Encode linear THREE.Color into sRGB bytes for the SRGBColorSpace DataTexture
+      tmpColor.copy(colA).lerp(colB, blend).convertLinearToSRGB();
 
       const idx = (py * size + px) * 4;
-      data[idx] = Math.round(THREE.MathUtils.clamp(r, 0, 1) * 255);
-      data[idx + 1] = Math.round(THREE.MathUtils.clamp(g, 0, 1) * 255);
-      data[idx + 2] = Math.round(THREE.MathUtils.clamp(b, 0, 1) * 255);
+      data[idx] = Math.round(THREE.MathUtils.clamp(tmpColor.r, 0, 1) * 255);
+      data[idx + 1] = Math.round(THREE.MathUtils.clamp(tmpColor.g, 0, 1) * 255);
+      data[idx + 2] = Math.round(THREE.MathUtils.clamp(tmpColor.b, 0, 1) * 255);
       data[idx + 3] = Math.round(THREE.MathUtils.clamp(alpha, 0, 1) * 255);
     }
   }
@@ -334,6 +334,16 @@ export function createDecalManager(opts?: DecalManagerOptions): DecalManagerHand
     return handle;
   };
 
+  const normalMatrix = new THREE.Matrix3();
+  const isChildOfGroup = (node: THREE.Object3D): boolean => {
+    let cur: THREE.Object3D | null = node;
+    while (cur) {
+      if (cur === group) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+
   const projectFromRay: DecalManagerHandle['projectFromRay'] = (origin, direction, targets, pOpts) => {
     const o = toVec3(origin);
     const d = toVec3(direction).normalize();
@@ -344,7 +354,9 @@ export function createDecalManager(opts?: DecalManagerOptions): DecalManagerHand
     for (const hit of hits) {
       const mesh = hit.object as THREE.Mesh;
       if (!mesh.isMesh || !hit.face) continue;
-      const worldNormal = hit.face.normal.clone().transformDirection(mesh.matrixWorld).normalize();
+      if (isChildOfGroup(mesh)) continue;
+      normalMatrix.getNormalMatrix(mesh.matrixWorld);
+      const worldNormal = hit.face.normal.clone().applyMatrix3(normalMatrix).normalize();
       return project(mesh, {
         ...pOpts,
         position: hit.point,

@@ -301,26 +301,50 @@ export function createCascadedShadows(stage: StageHandle, opts: CsmOptions = {})
     });
   }
 
+  let csmDirty = true;
+  const lastCamMatrix = new THREE.Matrix4();
+  const lastProjMatrix = new THREE.Matrix4();
+  const lastLightDir = new THREE.Vector3(Number.NaN, Number.NaN, Number.NaN);
+
   function setFade(enabled: boolean): void {
     if (disposed) return;
     csm.fade = enabled;
     csm.updateFrustums();
+    csmDirty = true;
   }
 
   function updateFrustums(): void {
     if (disposed) return;
     csm.updateFrustums();
+    csmDirty = true;
   }
 
-  let lastUpdateFrameToken = -1;
-  let autoTickSeq = 0;
+  function hasCameraOrSunChanged(): boolean {
+    if (csmDirty) return true;
+    stage.camera.updateMatrixWorld();
+    if (!csm.lightDirection.equals(lastLightDir)) return true;
+    const cm = stage.camera.matrixWorld.elements;
+    const lm = lastCamMatrix.elements;
+    for (let i = 0; i < 16; i++) {
+      if (Math.abs(cm[i] - lm[i]) > 1e-6) return true;
+    }
+    const pm = stage.camera.projectionMatrix.elements;
+    const lpm = lastProjMatrix.elements;
+    for (let i = 0; i < 16; i++) {
+      if (Math.abs(pm[i] - lpm[i]) > 1e-6) return true;
+    }
+    return false;
+  }
 
   function update(): void {
     if (disposed) return;
-    // Deduplicate redundant calls within the same tick frame (e.g. autoUpdate + explicit scene csm.update())
-    if (lastUpdateFrameToken === autoTickSeq && autoTickSeq > 0) return;
-    lastUpdateFrameToken = autoTickSeq;
+    if (!hasCameraOrSunChanged()) return;
     csm.update();
+    stage.camera.updateMatrixWorld();
+    lastCamMatrix.copy(stage.camera.matrixWorld);
+    lastProjMatrix.copy(stage.camera.projectionMatrix);
+    lastLightDir.copy(csm.lightDirection);
+    csmDirty = false;
   }
 
   if (opts.autoSetupScene !== false) {
@@ -330,7 +354,6 @@ export function createCascadedShadows(stage: StageHandle, opts: CsmOptions = {})
   let unsubTick: (() => void) | null = null;
   if (opts.autoUpdate !== false) {
     unsubTick = stage.onTick(() => {
-      autoTickSeq++;
       update();
     });
   }

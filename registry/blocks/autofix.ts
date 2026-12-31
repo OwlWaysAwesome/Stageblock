@@ -67,19 +67,25 @@ function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
 
-function isHelperOrIgnored(obj: THREE.Object3D): boolean {
-  if (!obj.visible) return true;
-  if (obj.userData?.__stageblockHelper) return true;
-  if (obj.name.startsWith('__Stageblock')) return true;
-  const meta = obj.userData?.stageblock as
-    | { role?: string; allowFloat?: boolean; allowOverlap?: boolean }
-    | undefined;
-  if (meta?.role === 'atmosphere' || meta?.role === 'water') return true;
+function hasIgnoredAncestor(obj: THREE.Object3D): boolean {
+  let cur: THREE.Object3D | null = obj;
+  while (cur) {
+    if (!cur.visible) return true;
+    if (cur.userData?.__stageblockHelper) return true;
+    if (cur.name.startsWith('__Stageblock')) return true;
+    const meta = cur.userData?.stageblock as { role?: string } | undefined;
+    if (meta?.role === 'atmosphere' || meta?.role === 'water') return true;
+    cur = cur.parent;
+  }
   return false;
 }
 
+function isHelperOrIgnored(obj: THREE.Object3D): boolean {
+  return hasIgnoredAncestor(obj);
+}
+
 function isSupportCandidate(obj: THREE.Object3D): boolean {
-  if (!obj.visible || obj.userData?.__stageblockHelper) return false;
+  if (hasIgnoredAncestor(obj)) return false;
   const meta = obj.userData?.stageblock as { role?: string } | undefined;
   if (meta?.role === 'terrain' || meta?.role === 'support') return true;
   return (obj as THREE.Mesh).isMesh === true;
@@ -89,7 +95,7 @@ function collectDescendantMeshes(root: THREE.Object3D): THREE.Mesh[] {
   const list: THREE.Mesh[] = [];
   root.traverse((n) => {
     const m = n as THREE.Mesh;
-    if (m.isMesh && m.visible && !m.userData?.__stageblockHelper) {
+    if (m.isMesh && !hasIgnoredAncestor(m)) {
       list.push(m);
     }
   });
@@ -114,12 +120,23 @@ export function autoGroundFloatingEntities(
   tolerance = 0.02,
 ): GroundedFixEntry[] {
   scene.updateMatrixWorld(true);
-  const allSupportMeshes: THREE.Mesh[] = [];
+  const taggedSupportMeshes: THREE.Mesh[] = [];
+  const allFallbackMeshes: THREE.Mesh[] = [];
   scene.traverse((n) => {
-    if ((n as THREE.Mesh).isMesh && isSupportCandidate(n)) {
-      allSupportMeshes.push(n as THREE.Mesh);
+    if (!(n as THREE.Mesh).isMesh || !isSupportCandidate(n)) return;
+    allFallbackMeshes.push(n as THREE.Mesh);
+    // Walk ancestors so meshes nested inside a terrain/support Group also count as explicit supports
+    let cur: THREE.Object3D | null = n;
+    while (cur) {
+      const role = (cur.userData?.stageblock as { role?: string } | undefined)?.role;
+      if (role === 'terrain' || role === 'support') {
+        taggedSupportMeshes.push(n as THREE.Mesh);
+        break;
+      }
+      cur = cur.parent;
     }
   });
+  const allSupportMeshes = taggedSupportMeshes.length > 0 ? taggedSupportMeshes : allFallbackMeshes;
 
   const raycaster = new THREE.Raycaster();
   const down = new THREE.Vector3(0, -1, 0);
@@ -197,6 +214,8 @@ export function resolveSiblingOverlaps(
       const oy = Math.min(a.box.max.y, b.box.max.y) - Math.max(a.box.min.y, b.box.min.y);
       const oz = Math.min(a.box.max.z, b.box.max.z) - Math.max(a.box.min.z, b.box.min.z);
       if (ox <= tolerance || oy <= tolerance || oz <= tolerance) continue;
+      // Avoid shoving stacked objects horizontally when vertical overlap is only a thin seating contact
+      if (oy < Math.min(ox, oz) * 0.25 && oy < 0.08) continue;
 
       const ca = a.box.getCenter(new THREE.Vector3());
       const cb = b.box.getCenter(new THREE.Vector3());
@@ -245,11 +264,22 @@ export function optimizeStaticInstances(
 
   scene.traverse((node) => {
     const m = node as THREE.Mesh;
-    if (!m.isMesh || !m.visible) return;
+    if (!m.isMesh) return;
     if ((m as THREE.InstancedMesh).isInstancedMesh || (m as THREE.SkinnedMesh).isSkinnedMesh) return;
-    if (m.userData?.__stageblockHelper || m.userData?.stageblock?.dynamic) return;
     if (Array.isArray(m.material)) return;
     if (m.children.length > 0) return;
+
+    // Walk ancestors for visibility, helper, and dynamic markers
+    let cur: THREE.Object3D | null = m;
+    while (cur) {
+      if (!cur.visible) return;
+      if (cur.userData?.__stageblockHelper || cur.name.startsWith('__Stageblock')) return;
+      if (cur.userData?.stageblock?.dynamic) return;
+      cur = cur.parent;
+    }
+
+    // Negative-scale mirrored transforms flip face winding inside an InstancedMesh
+    if (m.matrixWorld.determinant() < 0) return;
 
     const key = `${m.geometry.uuid}::${m.material.uuid}`;
     let bucket = buckets.get(key);
@@ -299,7 +329,7 @@ export function calibrateExposureFromHistogram(
   const prev = THREE.MathUtils.clamp(currentExposure, 0.1, 4.0);
   if (hist.clippedWhitePct > 2.0 || hist.p95 > 0.94) {
     const factor = hist.clippedWhitePct > 8 ? 0.72 : 0.84;
-    const next = round3(THREE.MathUtils.clamp(prev * factor, 0.25, 2.5));
+    const next = round3(THREE.MathUtils.clamp(prev * factor, 0.1, 4.0));
     return {
       previous: round3(prev),
       recommended: next,
@@ -308,7 +338,7 @@ export function calibrateExposureFromHistogram(
   }
   if (hist.p50 < 0.08 && hist.p95 < 0.55) {
     const factor = hist.p50 < 0.04 ? 1.38 : 1.22;
-    const next = round3(THREE.MathUtils.clamp(prev * factor, 0.25, 2.5));
+    const next = round3(THREE.MathUtils.clamp(prev * factor, 0.1, 4.0));
     return {
       previous: round3(prev),
       recommended: next,
@@ -320,8 +350,8 @@ export function calibrateExposureFromHistogram(
 
 /**
  * Runs a deterministic self-healing pass over a Three.js scene:
- * grounds floating entities, resolves minor horizontal overlaps, optionally batches repeated
- * static meshes into `InstancedMesh`, and optionally calibrates tone-mapping exposure.
+ * resolves minor horizontal overlaps, grounds floating entities onto surfaces below their final XZ,
+ * optionally batches repeated static meshes into `InstancedMesh`, and optionally calibrates exposure.
  */
 export function autoFixScene(
   scene: THREE.Scene,
@@ -331,6 +361,19 @@ export function autoFixScene(
     opts?.groundFloating !== false ? autoGroundFloatingEntities(scene, opts?.floatTolerance ?? 0.02) : [];
   const separated =
     opts?.resolveOverlaps !== false ? resolveSiblingOverlaps(scene, opts?.overlapTolerance ?? 0.03) : [];
+  if (opts?.groundFloating !== false && separated.length > 0) {
+    const reGrounded = autoGroundFloatingEntities(scene, opts?.floatTolerance ?? 0.02);
+    for (const entry of reGrounded) {
+      const existing = grounded.find((g) => g.name === entry.name);
+      if (existing) {
+        existing.newY = entry.newY;
+        existing.gapMeters = round3(existing.gapMeters + entry.gapMeters);
+        existing.supportName = entry.supportName;
+      } else {
+        grounded.push(entry);
+      }
+    }
+  }
   const instancing = opts?.optimizeInstancing
     ? optimizeStaticInstances(scene, opts.minInstanceGroupSize ?? 3)
     : { groupsCreated: 0, meshesInstanced: 0, drawCallsSaved: 0 };
@@ -350,7 +393,9 @@ export function autoFixScene(
     ...separated.map((s) => s.b),
   ]);
   for (const name of touchedNames) {
-    const obj = scene.getObjectByName(name);
+    const obj =
+      scene.getObjectByName(name) ??
+      scene.getObjectByProperty('uuid', name);
     if (obj) {
       entityPatches[name] = {
         position: [round3(obj.position.x), round3(obj.position.y), round3(obj.position.z)],

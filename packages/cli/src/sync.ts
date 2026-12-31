@@ -157,23 +157,24 @@ export async function syncBlocks(options: SyncBlocksOptions = {}): Promise<SyncB
         addWithDeps(b.name);
       }
     }
-    // If the barrel `index.ts` is installed and will be synced (or addMissing), ensure all blocks re-exported by index.ts are included so TS imports stay valid
-    if (targetNames.has('index') && registryByName.has('index')) {
-      const regIndexEntry = registryByName.get('index')!;
-      const regIndexSrc = await fs.readFile(regIndexEntry.sourcePath, 'utf8');
-      const localIndexPath = path.join(blocksDir, regIndexEntry.filename);
-      const localIndexExists = await pathExists(localIndexPath);
-      const localIndexSrc = localIndexExists ? await fs.readFile(localIndexPath, 'utf8') : null;
-      const willUpdateIndex =
-        !localIndexExists ||
-        localIndexSrc === regIndexSrc ||
-        force ||
-        (localIndexSrc !== null && prevHashes.index === sha256Text(localIndexSrc));
-      if (willUpdateIndex || addMissing) {
-        for (const imported of parseBarrelRelativeImports(regIndexSrc)) {
-          if (registryByName.has(imported)) {
-            addWithDeps(imported);
-          }
+  }
+
+  // If the barrel `index.ts` is targeted and will be synced (or addMissing), ensure all blocks re-exported by index.ts are included so TS imports stay valid
+  if (targetNames.has('index') && registryByName.has('index')) {
+    const regIndexEntry = registryByName.get('index')!;
+    const regIndexSrc = await fs.readFile(regIndexEntry.sourcePath, 'utf8');
+    const localIndexPath = path.join(blocksDir, regIndexEntry.filename);
+    const localIndexExists = await pathExists(localIndexPath);
+    const localIndexSrc = localIndexExists ? await fs.readFile(localIndexPath, 'utf8') : null;
+    const willUpdateIndex =
+      !localIndexExists ||
+      localIndexSrc === regIndexSrc ||
+      force ||
+      (localIndexSrc !== null && prevHashes.index === sha256Text(localIndexSrc));
+    if (willUpdateIndex || addMissing || (options.blocks && options.blocks.length > 0)) {
+      for (const imported of parseBarrelRelativeImports(regIndexSrc)) {
+        if (registryByName.has(imported)) {
+          addWithDeps(imported);
         }
       }
     }
@@ -308,7 +309,8 @@ export async function syncBlocks(options: SyncBlocksOptions = {}): Promise<SyncB
       return a.localeCompare(b);
     });
 
-    const nextConfig: StageblockProjectConfig = {
+    const nextConfig = {
+      ...parsedConfig,
       version: CLI_VERSION,
       blocksDir: configuredBlocksRel,
       profile: parsedConfig.profile ?? 'web',
@@ -395,9 +397,16 @@ export async function installExternalBlocks(
       : {}
   );
 
-  for (const rawName of opts.blocks) {
-    const cleanName = rawName.replace(/\.ts$/i, '').replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!cleanName) continue;
+  const validNames = (opts.blocks ?? [])
+    .map((rawName) => rawName.replace(/\.ts$/i, '').replace(/[^a-zA-Z0-9_-]/g, ''))
+    .filter((n) => n.length > 0);
+  if (validNames.length === 0) {
+    throw new Error(
+      'No valid block names provided for --from install. Example: stageblock add my-block --from ./blocks',
+    );
+  }
+
+  for (const cleanName of validNames) {
     const filename = `${cleanName}.ts`;
     const destPath = path.join(blocksDir, filename);
 

@@ -297,19 +297,58 @@ export function getQualityProfileSettings(profile: QualityProfile): QualityProfi
   }
 }
 
+interface CachedKtx2Entry {
+  loader: KTX2Loader;
+  renderer: THREE.WebGLRenderer;
+}
+
+function isRendererContextAlive(renderer: THREE.WebGLRenderer): boolean {
+  try {
+    const gl = typeof renderer.getContext === 'function' ? renderer.getContext() : null;
+    if (gl && typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function getDefaultKtx2Loader(
   renderer?: THREE.WebGLRenderer,
   transcoderPath = './basis/',
 ): KTX2Loader {
   const g = globalThis as Record<string, unknown>;
-  const existing = g.__STAGEBLOCK_KTX2_LOADER__ as KTX2Loader | undefined;
-  if (existing) {
-    return existing;
-  }
-
   const targetRenderer =
     renderer ?? (g.__BENCH_RENDERER__ as THREE.WebGLRenderer | undefined);
+  let cache = g.__STAGEBLOCK_KTX2_LOADERS__ as Map<string, CachedKtx2Entry> | undefined;
+  if (!(cache instanceof Map)) {
+    cache = new Map<string, CachedKtx2Entry>();
+    g.__STAGEBLOCK_KTX2_LOADERS__ = cache;
+  }
+
+  const cached = cache.get(transcoderPath);
+  if (
+    cached &&
+    (!targetRenderer || cached.renderer === targetRenderer) &&
+    isRendererContextAlive(cached.renderer)
+  ) {
+    return cached.loader;
+  }
+  if (cached) {
+    try {
+      cached.loader.dispose();
+    } catch {
+      // Ignore disposal errors on stale context
+    }
+    cache.delete(transcoderPath);
+  }
+
   if (!targetRenderer) {
+    const legacy = g.__STAGEBLOCK_KTX2_LOADER__ as KTX2Loader | undefined;
+    if (legacy && transcoderPath === './basis/') {
+      return legacy;
+    }
     throw new Error(
       '[stageblock/assets] Loading .ktx2 textures requires a KTX2Loader (pass opts.ktx2Loader, opts.renderer, or call createStage()).',
     );
@@ -318,6 +357,7 @@ export function getDefaultKtx2Loader(
   const loader = new KTX2Loader();
   loader.setTranscoderPath(transcoderPath);
   loader.detectSupport(targetRenderer);
+  cache.set(transcoderPath, { loader, renderer: targetRenderer });
   g.__STAGEBLOCK_KTX2_LOADER__ = loader;
   return loader;
 }
@@ -489,7 +529,7 @@ export async function loadPbrMaterial(
       ? THREE.ClampToEdgeWrapping
       : THREE.RepeatWrapping;
 
-  const [diffuse, normal, arm] = await Promise.all([
+  const settled = await Promise.allSettled([
     files.diffuse
       ? loadTextureAuto(
           resolveManifestRelativeUrl(resolvedUrl, files.diffuse),
@@ -518,6 +558,27 @@ export async function loadPbrMaterial(
         )
       : Promise.resolve(undefined),
   ]);
+
+  let firstRejection: unknown = null;
+  let hasRejection = false;
+  for (const r of settled) {
+    if (r.status === 'rejected' && !hasRejection) {
+      hasRejection = true;
+      firstRejection = r.reason;
+    }
+  }
+  if (hasRejection) {
+    for (const r of settled) {
+      if (r.status === 'fulfilled' && r.value) {
+        r.value.dispose();
+      }
+    }
+    throw firstRejection;
+  }
+
+  const diffuse = settled[0].status === 'fulfilled' ? settled[0].value : undefined;
+  const normal = settled[1].status === 'fulfilled' ? settled[1].value : undefined;
+  const arm = settled[2].status === 'fulfilled' ? settled[2].value : undefined;
 
   const useMetalnessMap = Boolean(arm) && opts.useMetalnessMap !== false;
   const normalScaleVec = Array.isArray(opts.normalScale)
@@ -743,13 +804,21 @@ export async function loadModel(
       const disposedTex = new Set<THREE.Texture>();
 
       object.traverse((child) => {
-        const mesh = child as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
-          disposedGeos.add(mesh.geometry);
-          mesh.geometry.dispose();
+        const renderable = child as THREE.Mesh | THREE.Line | THREE.Points;
+        if (
+          !(renderable as THREE.Mesh).isMesh &&
+          !(renderable as THREE.Line).isLine &&
+          !(renderable as THREE.Points).isPoints
+        ) {
+          return;
         }
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        if (renderable.geometry && !disposedGeos.has(renderable.geometry)) {
+          disposedGeos.add(renderable.geometry);
+          renderable.geometry.dispose();
+        }
+        const mats = Array.isArray(renderable.material)
+          ? renderable.material
+          : [renderable.material];
         for (const mat of mats) {
           if (!mat || disposedMats.has(mat)) continue;
           disposedMats.add(mat);

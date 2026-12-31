@@ -180,6 +180,8 @@ export interface TslPbrMaterialOptions {
   rainStreaks?: TslRainStreaksOptions;
   /** Optional upward-facing UV sun-bleaching & salt chalking patina. */
   sunBleach?: TslSunBleachOptions;
+  /** Optional upward-facing FBM rain puddle wetness darkening and glossiness. */
+  puddles?: TslPuddleWetnessOptions;
   /** Optional aerial perspective distance & height mist coupling. */
   aerialMist?: TslAerialMistOptions;
   /** Construct `MeshPhysicalNodeMaterial` instead of `MeshStandardNodeMaterial`. */
@@ -284,6 +286,8 @@ export interface WebGpuRendererLike {
   init?: () => Promise<unknown>;
   setPixelRatio?: (value: number) => void;
   setSize?: (width: number, height: number, updateStyle?: boolean) => void;
+  setRenderTarget?: (target: THREE.WebGLRenderTarget | null) => void;
+  getRenderTarget?: () => THREE.WebGLRenderTarget | null;
   render?: (scene: THREE.Scene, camera: THREE.Camera) => unknown;
   renderAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<void>;
   dispose?: () => void;
@@ -431,6 +435,7 @@ interface TslModuleLike {
   normalize?: (x: unknown) => TslNodeLike;
   fwidth?: (x: unknown) => TslNodeLike;
   mx_noise_float?: (p: unknown) => TslNodeLike;
+  normalMap?: (tex: unknown, scale?: unknown) => TslNodeLike;
   bloom?: TslBloomFnLike;
   pass?: (
     scene: THREE.Scene,
@@ -443,6 +448,7 @@ interface TslModuleLike {
 interface NodeMaterialLike extends THREE.Material {
   colorNode: unknown;
   roughnessNode: unknown;
+  normalNode?: unknown;
   aoNode?: unknown;
   emissiveNode?: unknown;
   map?: THREE.Texture | null;
@@ -736,6 +742,7 @@ export async function createTslPbrMaterial(
   const hasEdgeWear = Boolean(opts.edgeWear);
   const hasRainStreaks = Boolean(opts.rainStreaks);
   const hasSunBleach = Boolean(opts.sunBleach);
+  const hasPuddles = Boolean(opts.puddles);
   const hasAerialMist = Boolean(opts.aerialMist && opts.aerialMist.enabled !== false);
 
   if (hasTriplanar) {
@@ -753,6 +760,7 @@ export async function createTslPbrMaterial(
   if (hasEdgeWear) features.push('edgeWear');
   if (hasRainStreaks) features.push('rainStreaks');
   if (hasSunBleach) features.push('sunBleach');
+  if (hasPuddles) features.push('puddles');
   if (hasAerialMist) features.push('aerialMist');
 
   const uBaseColor = tsl.uniform(baseColor);
@@ -834,6 +842,19 @@ export async function createTslPbrMaterial(
     : null;
   const uBleachRough = opts.sunBleach
     ? tsl.uniform(clampFinite(opts.sunBleach.roughnessBoost, 0.12, 0, 0.45))
+    : null;
+
+  const uPuddleCoverage = opts.puddles
+    ? tsl.uniform(clampFinite(opts.puddles.coverage, 0.42, 0, 1))
+    : null;
+  const uPuddleScale = opts.puddles
+    ? tsl.uniform(Math.max(0.02, opts.puddles.scale ?? 0.28))
+    : null;
+  const uPuddleRough = opts.puddles
+    ? tsl.uniform(clampFinite(opts.puddles.roughness, 0.06, 0.03, 0.25))
+    : null;
+  const uPuddleDarken = opts.puddles
+    ? tsl.uniform(clampFinite(opts.puddles.darkening, 0.55, 0.25, 1.0))
     : null;
 
   const uMistColor = hasAerialMist
@@ -993,6 +1014,21 @@ export async function createTslPbrMaterial(
     return rawMist.mul(uMistMaxOpacity!).clamp(0.0, 1.0);
   };
 
+  const computePuddleMask = (): TslNodeLike => {
+    if (!hasPuddles || !uPuddleCoverage || !uPuddleScale) {
+      return tsl.float(0.0);
+    }
+    const normW = tslNormalize(tsl, tsl.normalWorld);
+    const upMask = tsl.smoothstep(tsl.float(0.55), tsl.float(0.85), normW.y);
+    const puddleNoise = fbm3Fast(tsl.positionWorld.mul(uPuddleScale));
+    const threshLo = tsl.float(1.0).sub(uPuddleCoverage);
+    const threshHi = tsl.float(1.0).sub(uPuddleCoverage.mul(0.55));
+    return tsl
+      .smoothstep(threshLo, threshHi, puddleNoise)
+      .mul(upMask)
+      .clamp(0.0, 1.0);
+  };
+
   const colorNode = tsl.Fn(() => {
     const mask = computeWeatherMask();
     const whiteTint = tsl.color(0xffffff);
@@ -1027,6 +1063,11 @@ export async function createTslPbrMaterial(
       const bandMask = computeHeightBandMask();
       const bandAlbedo = tsl.mix(col.mul(uBandDarken), uBandTint, uBandTintStrength);
       col = tsl.mix(col, bandAlbedo, bandMask);
+    }
+
+    if (hasPuddles && uPuddleDarken) {
+      const puddleMask = computePuddleMask();
+      col = tsl.mix(col, col.mul(uPuddleDarken), puddleMask);
     }
 
     if (hasAerialMist && uMistColor) {
@@ -1069,6 +1110,11 @@ export async function createTslPbrMaterial(
     if (hasHeightBand && uBandRoughness) {
       const bandMask = computeHeightBandMask();
       rough = tsl.mix(rough, uBandRoughness, bandMask).clamp(0.04, 1.0);
+    }
+
+    if (hasPuddles && uPuddleRough) {
+      const puddleMask = computePuddleMask();
+      rough = tsl.mix(rough, uPuddleRough, puddleMask).clamp(0.03, 1.0);
     }
 
     return rough;
@@ -1146,7 +1192,18 @@ export async function createTslPbrMaterial(
   if (emissiveNode) {
     material.emissiveNode = emissiveNode;
   }
-  if (opts.normalMap !== undefined) material.normalMap = opts.normalMap;
+  if (opts.normalMap !== undefined) {
+    if (
+      hasTriplanar &&
+      opts.normalMap &&
+      typeof tsl.texture === 'function' &&
+      typeof tsl.normalMap === 'function'
+    ) {
+      material.normalNode = tsl.normalMap(sampleTextureSmart(opts.normalMap));
+    } else {
+      material.normalMap = opts.normalMap;
+    }
+  }
 
   return {
     material,
@@ -1239,8 +1296,6 @@ export async function createTslPostProcessing(
         ? opts.bloom
         : null;
   const wantBloom = Boolean(bloomCfg && bloomCfg.enabled !== false);
-  const wantExposure = opts.exposure !== undefined;
-  const wantVignette = opts.vignette !== undefined;
   const wantGrading = Boolean(opts.grading);
 
   try {
@@ -1269,17 +1324,12 @@ export async function createTslPostProcessing(
       }
     }
 
-    const needsColorOps =
-      (wantExposure || wantGrading || wantVignette) &&
-      typeof tsl.vec4 === 'function';
-
-    if (needsColorOps) {
+    if (typeof tsl.vec4 === 'function') {
       let rgb: TslNodeLike = composed.rgb;
 
-      if (wantExposure || exposureInit !== 1.0) {
-        rgb = rgb.mul(uExposure);
-        stages.push('exposure');
-      }
+      // Always wire exposure uniform so runtime setExposure() works even when omitted at init
+      rgb = rgb.mul(uExposure);
+      stages.push('exposure');
 
       if (wantGrading && opts.grading) {
         const g = opts.grading;
@@ -1308,8 +1358,8 @@ export async function createTslPostProcessing(
         stages.push('grading');
       }
 
+      // Always wire vignette uniform when screenUV is available so runtime setVignette() works
       if (
-        wantVignette &&
         tsl.screenUV &&
         typeof tsl.length === 'function' &&
         typeof tsl.vec2 === 'function'
@@ -1476,7 +1526,7 @@ export async function createWebGpuStage(
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   if (renderer.shadowMap) {
     renderer.shadowMap.enabled = opts.shadows ?? true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
   }
   renderer.setPixelRatio?.(currentDpr);
   renderer.setSize?.(viewportWidth, viewportHeight, true);
@@ -1509,8 +1559,18 @@ export async function createWebGpuStage(
     try {
       const ppOpts: TslPostProcessingOptions =
         typeof opts.postProcessing === 'object' && opts.postProcessing !== null
-          ? opts.postProcessing
+          ? { ...opts.postProcessing }
           : {};
+      if (ppOpts.bloom === undefined && opts.bloom !== undefined) {
+        ppOpts.bloom = opts.bloom
+          ? {
+              enabled: true,
+              ...(opts.bloomStrength !== undefined ? { strength: opts.bloomStrength } : {}),
+              ...(opts.bloomThreshold !== undefined ? { threshold: opts.bloomThreshold } : {}),
+              ...(opts.bloomRadius !== undefined ? { radius: opts.bloomRadius } : {}),
+            }
+          : false;
+      }
       const ppHandle = await createTslPostProcessing(renderer, scene, camera, ppOpts);
       postProcessing = ppHandle?.postProcessing ?? null;
     } catch {
@@ -1590,42 +1650,84 @@ export async function createWebGpuStage(
     stats.programs = 0;
   }
 
-  function renderHero(): void {
+  function renderHero(
+    target?: THREE.WebGLRenderTarget | null,
+    width?: number,
+    height?: number,
+  ): void {
     if (disposed) return;
     applyCameraOverrideIfActive();
     const t0 = performance.now();
 
-    let usedPostProcessing = false;
-    if (postProcessing) {
-      try {
-        if (typeof postProcessing.render === 'function') {
-          const maybePromise = postProcessing.render();
+    const prevAspect = camera.aspect;
+    const overrideAspect =
+      typeof width === 'number' &&
+      typeof height === 'number' &&
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width > 0 &&
+      height > 0;
+    const hasExplicitTarget = target !== undefined && target !== null;
+    const prevTarget = hasExplicitTarget ? (renderer.getRenderTarget?.() ?? null) : null;
+
+    try {
+      if (overrideAspect) {
+        camera.aspect = width / height;
+        camera.updateProjectionMatrix();
+      }
+
+      if (hasExplicitTarget) {
+        renderer.setRenderTarget?.(target);
+        if (typeof renderer.render === 'function') {
+          const maybePromise = renderer.render(scene, camera);
           if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
             void (maybePromise as Promise<unknown>).catch(() => {});
           }
-          usedPostProcessing = true;
-        } else if (typeof postProcessing.renderAsync === 'function') {
-          void postProcessing.renderAsync().catch(() => {});
-          usedPostProcessing = true;
+        } else if (typeof renderer.renderAsync === 'function') {
+          void renderer.renderAsync(scene, camera).catch(() => {});
         }
-      } catch {
-        postProcessing = null;
-        usedPostProcessing = false;
+        return;
       }
-    }
 
-    if (!usedPostProcessing) {
-      if (typeof renderer.render === 'function') {
-        const maybePromise = renderer.render(scene, camera);
-        if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
-          void (maybePromise as Promise<unknown>).catch(() => {});
+      let usedPostProcessing = false;
+      if (postProcessing) {
+        try {
+          if (typeof postProcessing.render === 'function') {
+            const maybePromise = postProcessing.render();
+            if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+              void (maybePromise as Promise<unknown>).catch(() => {});
+            }
+            usedPostProcessing = true;
+          } else if (typeof postProcessing.renderAsync === 'function') {
+            void postProcessing.renderAsync().catch(() => {});
+            usedPostProcessing = true;
+          }
+        } catch {
+          postProcessing = null;
+          usedPostProcessing = false;
         }
-      } else if (typeof renderer.renderAsync === 'function') {
-        void renderer.renderAsync(scene, camera).catch(() => {});
       }
-    }
 
-    flushStats(performance.now() - t0);
+      if (!usedPostProcessing) {
+        if (typeof renderer.render === 'function') {
+          const maybePromise = renderer.render(scene, camera);
+          if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+            void (maybePromise as Promise<unknown>).catch(() => {});
+          }
+        } else if (typeof renderer.renderAsync === 'function') {
+          void renderer.renderAsync(scene, camera).catch(() => {});
+        }
+      }
+    } finally {
+      if (hasExplicitTarget) {
+        renderer.setRenderTarget?.(prevTarget);
+      }
+      if (overrideAspect && Math.abs(camera.aspect - prevAspect) > 1e-6) {
+        camera.aspect = prevAspect;
+        camera.updateProjectionMatrix();
+      }
+      flushStats(performance.now() - t0);
+    }
   }
 
   function pause(): void {
@@ -1778,7 +1880,9 @@ export async function createWebGpuStage(
     camera,
     stats,
     capability,
-    postProcessing,
+    get postProcessing() {
+      return postProcessing;
+    },
     renderHero,
     renderFrame,
     onTick(fn) {

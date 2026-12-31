@@ -351,10 +351,27 @@ export function scatter(
   const sink = opts.sink ?? 0;
 
   // Spatial hash grid for O(1) Poisson spacing lookup.
+  // Cap dense Int32Array at 1M cells (4 MB) and fall back to a sparse Map on huge terrains.
   const cellSize = minSpacing / Math.SQRT2;
   const cols = Math.max(1, Math.ceil(width / cellSize));
   const rows = Math.max(1, Math.ceil(depth / cellSize));
-  const grid = new Int32Array(cols * rows).fill(-1);
+  const totalCells = cols * rows;
+  const useDenseGrid = totalCells <= 1_048_576;
+  const denseGrid = useDenseGrid ? new Int32Array(totalCells).fill(-1) : null;
+  const useNumericMapKey = !useDenseGrid && totalCells <= Number.MAX_SAFE_INTEGER;
+  const sparseNumGrid = !useDenseGrid && useNumericMapKey ? new Map<number, number>() : null;
+  const sparseStrGrid = !useDenseGrid && !useNumericMapKey ? new Map<string, number>() : null;
+
+  const getCell = (gx: number, gz: number): number => {
+    if (denseGrid) return denseGrid[gz * cols + gx];
+    if (sparseNumGrid) return sparseNumGrid.get(gz * cols + gx) ?? -1;
+    return sparseStrGrid!.get(`${gx},${gz}`) ?? -1;
+  };
+  const setCell = (gx: number, gz: number, index: number): void => {
+    if (denseGrid) denseGrid[gz * cols + gx] = index;
+    else if (sparseNumGrid) sparseNumGrid.set(gz * cols + gx, index);
+    else sparseStrGrid!.set(`${gx},${gz}`, index);
+  };
 
   const samples: PlacementSample[] = [];
   const active: number[] = [];
@@ -371,9 +388,8 @@ export function scatter(
     const c0 = Math.max(0, gx - 2);
     const c1 = Math.min(cols - 1, gx + 2);
     for (let r = r0; r <= r1; r++) {
-      const rowOffset = r * cols;
       for (let c = c0; c <= c1; c++) {
-        const idx = grid[rowOffset + c];
+        const idx = getCell(c, r);
         if (idx === -1) continue;
         const p = samples[idx];
         const dx = p.x - x;
@@ -436,7 +452,7 @@ export function scatter(
 
     const index = samples.length;
     samples.push({ x, y, z, normal, scale, yaw });
-    grid[gz * cols + gx] = index;
+    setCell(gx, gz, index);
     active.push(index);
     return true;
   };

@@ -412,7 +412,7 @@ function createPhysicalSkyMaterial(
           float phi = (vUv.x - 0.5) * 6.28318530718;
           float theta = (vUv.y - 0.5) * 3.14159265359;
           float cosT = cos(theta);
-          dir = normalize(vec3(cosT * sin(phi), sin(theta), cosT * cos(phi)));
+          dir = normalize(vec3(cosT * cos(phi), sin(theta), cosT * sin(phi)));
         } else {
           dir = normalize(vDir);
         }
@@ -615,7 +615,7 @@ function createBakedSkyDomeMaterial(
 
       void main() {
         vec3 dir = normalize(vDir);
-        float u = atan(dir.x, dir.z) * 0.15915494309 + 0.5;
+        float u = atan(dir.z, dir.x) * 0.15915494309 + 0.5;
         float v = asin(clamp(dir.y, -1.0, 1.0)) * 0.31830988618 + 0.5;
         vec4 sampled = texture2D(uSkyMap, vec2(u, v));
         vec3 col = sampled.rgb;

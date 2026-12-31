@@ -206,14 +206,19 @@ function detectHeadlessEnvironment(): boolean {
   return false;
 }
 
-function crossfadeLoopTail(data: Float32Array, fadeSamples: number): void {
-  const n = data.length;
-  const f = Math.min(fadeSamples, Math.floor(n / 4));
+function crossfadeLoopTail(
+  src: Float32Array,
+  dst: Float32Array,
+  length: number,
+  fadeSamples: number,
+): void {
+  const f = Math.min(fadeSamples, Math.floor(length / 4), src.length - length);
+  for (let i = 0; i < length; i++) {
+    dst[i] = src[i];
+  }
   for (let i = 0; i < f; i++) {
     const t = i / f;
-    const head = data[i];
-    const tail = data[n - f + i];
-    data[i] = head * t + tail * (1 - t);
+    dst[i] = src[i] * t + src[length + i] * (1 - t);
   }
 }
 
@@ -222,11 +227,15 @@ function createNoiseBuffers(ctx: AudioContext): SharedNoiseBuffers {
   const durationSec = 4;
   const length = Math.floor(sampleRate * durationSec);
   const fadeSamples = Math.floor(sampleRate * 0.08);
+  const totalLen = length + fadeSamples;
   const rand = mulberry32(0x57a6eb10);
 
   const white = ctx.createBuffer(2, length, sampleRate);
   const pink = ctx.createBuffer(2, length, sampleRate);
   const brown = ctx.createBuffer(2, length, sampleRate);
+  const wTmp = new Float32Array(totalLen);
+  const pTmp = new Float32Array(totalLen);
+  const bTmp = new Float32Array(totalLen);
 
   for (let ch = 0; ch < 2; ch++) {
     const wData = white.getChannelData(ch);
@@ -243,9 +252,9 @@ function createNoiseBuffers(ctx: AudioContext): SharedNoiseBuffers {
     let b6 = 0;
     let brownState = 0;
 
-    for (let i = 0; i < length; i++) {
+    for (let i = 0; i < totalLen; i++) {
       const w = rand() * 2 - 1;
-      wData[i] = w * 0.7;
+      wTmp[i] = w * 0.7;
 
       b0 = 0.99886 * b0 + w * 0.0555179;
       b1 = 0.99332 * b1 + w * 0.0750759;
@@ -255,16 +264,16 @@ function createNoiseBuffers(ctx: AudioContext): SharedNoiseBuffers {
       b5 = -0.7616 * b5 - w * 0.0168980;
       const pSample = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.11;
       b6 = w * 0.115926;
-      pData[i] = clamp(pSample, -1, 1);
+      pTmp[i] = clamp(pSample, -1, 1);
 
       // Leaky integrator for brown noise (naturally prevents DC drift)
       brownState = (brownState + 0.025 * w) / 1.02;
-      bData[i] = clamp(brownState * 3.2, -1, 1);
+      bTmp[i] = clamp(brownState * 3.2, -1, 1);
     }
 
-    crossfadeLoopTail(wData, fadeSamples);
-    crossfadeLoopTail(pData, fadeSamples);
-    crossfadeLoopTail(bData, fadeSamples);
+    crossfadeLoopTail(wTmp, wData, length, fadeSamples);
+    crossfadeLoopTail(pTmp, pData, length, fadeSamples);
+    crossfadeLoopTail(bTmp, bData, length, fadeSamples);
   }
 
   return { white, pink, brown };
@@ -809,7 +818,10 @@ export function createSoundscape(
     };
   }
 
+  let zoneSeq = 0;
+
   function addWaterZone(zoneOpts: WaterAudioZoneOptions): string {
+    const seq = ++zoneSeq;
     const id = zoneOpts.id ?? `water_zone_${nextZoneId++}`;
     if (waterZones.has(id)) {
       removeWaterZone(id);
@@ -822,7 +834,7 @@ export function createSoundscape(
       kind: zoneOpts.kind,
       volume: clamp(zoneOpts.volume ?? 0.55, 0, 2),
       falloff: Math.max(0.25, zoneOpts.falloff ?? 1.25),
-      phase: (nextZoneId * 1.6180339) % (Math.PI * 2),
+      phase: (seq * 1.6180339) % (Math.PI * 2),
     };
     waterZones.set(id, entry);
 
@@ -880,6 +892,7 @@ export function createSoundscape(
     const now = ctx.currentTime;
     const speedMult = clamp(stepOpts.speed ?? 1.0, 0.5, 2.0);
     const vol = clamp(stepOpts.volume ?? 0.35, 0, 1.5) * (0.88 + stepRng() * 0.24);
+    if (vol <= 1e-4) return;
     const pitchJitter = 0.9 + stepRng() * 0.2;
 
     if (surface === 'gravel') {
@@ -896,7 +909,7 @@ export function createSoundscape(
         filter.Q.value = 2.6;
         const env = ctx.createGain();
         env.gain.setValueAtTime(0.0001, t0);
-        env.gain.linearRampToValueAtTime(vol * (0.55 - i * 0.08), t0 + 0.004);
+        env.gain.linearRampToValueAtTime(Math.max(0.0002, vol * (0.55 - i * 0.08)), t0 + 0.004);
         env.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
         src.connect(filter).connect(env).connect(masterGain);
         src.start(t0, stepRng() * Math.max(0.1, buffers.white.duration - 0.1), dur + 0.01);
@@ -925,7 +938,7 @@ export function createSoundscape(
       filter.frequency.value = 1450 * pitchJitter;
       filter.Q.value = 1.9;
       env.gain.setValueAtTime(0.0001, now);
-      env.gain.linearRampToValueAtTime(vol * 0.72, now + 0.004);
+      env.gain.linearRampToValueAtTime(Math.max(0.0002, vol * 0.72), now + 0.004);
       env.gain.exponentialRampToValueAtTime(0.0001, now + dur);
 
       // Subtle low stone heel thud
@@ -934,7 +947,7 @@ export function createSoundscape(
       thud.type = 'sine';
       thud.frequency.setValueAtTime(118 * pitchJitter, now);
       thud.frequency.exponentialRampToValueAtTime(48, now + 0.045);
-      thudGain.gain.setValueAtTime(vol * 0.42, now);
+      thudGain.gain.setValueAtTime(Math.max(0.0002, vol * 0.42), now);
       thudGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
       thud.connect(thudGain).connect(masterGain);
       thud.start(now);
@@ -953,7 +966,7 @@ export function createSoundscape(
       filter.frequency.value = 340 * pitchJitter;
       filter.Q.value = 3.2;
       env.gain.setValueAtTime(0.0001, now);
-      env.gain.linearRampToValueAtTime(vol * 0.9, now + 0.006);
+      env.gain.linearRampToValueAtTime(Math.max(0.0002, vol * 0.9), now + 0.006);
       env.gain.exponentialRampToValueAtTime(0.0001, now + dur);
 
       const knock = ctx.createOscillator();
@@ -961,7 +974,7 @@ export function createSoundscape(
       knock.type = 'triangle';
       knock.frequency.setValueAtTime(210 * pitchJitter, now);
       knock.frequency.exponentialRampToValueAtTime(95, now + 0.065);
-      knockGain.gain.setValueAtTime(vol * 0.38, now);
+      knockGain.gain.setValueAtTime(Math.max(0.0002, vol * 0.38), now);
       knockGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.07);
       knock.connect(knockGain).connect(masterGain);
       knock.start(now);
@@ -980,7 +993,7 @@ export function createSoundscape(
       filter.frequency.value = (2100 + speedMult * 300) * pitchJitter;
       filter.Q.value = 1.1;
       env.gain.setValueAtTime(0.0001, now);
-      env.gain.linearRampToValueAtTime(vol * 0.46, now + 0.022);
+      env.gain.linearRampToValueAtTime(Math.max(0.0002, vol * 0.46), now + 0.022);
       env.gain.exponentialRampToValueAtTime(0.0001, now + dur);
     } else {
       // water splash
@@ -991,7 +1004,7 @@ export function createSoundscape(
       filter.frequency.exponentialRampToValueAtTime(1200 * pitchJitter, now + dur);
       filter.Q.value = 1.0;
       env.gain.setValueAtTime(0.0001, now);
-      env.gain.linearRampToValueAtTime(vol * 0.65, now + 0.014);
+      env.gain.linearRampToValueAtTime(Math.max(0.0002, vol * 0.65), now + 0.014);
       env.gain.exponentialRampToValueAtTime(0.0001, now + dur);
     }
 
@@ -1147,6 +1160,9 @@ export function createSoundscape(
       if (layer.preset === 'forest') {
         const sway = 0.5 + 0.5 * Math.sin(simTime * 0.42 + layer.id);
         layer.nodes.primaryFilter.frequency.setTargetAtTime(760 + sway * 480, now, 0.15);
+        if (layer.nextChirpTime > simTime + 12) {
+          layer.nextChirpTime = simTime + 2.5 + stepRng() * 4.0;
+        }
         if (simTime >= layer.nextChirpTime) {
           layer.nextChirpTime = simTime + 4.5 + stepRng() * 6.5;
           triggerForestBirdChirp(layer.nodes.layerGain);

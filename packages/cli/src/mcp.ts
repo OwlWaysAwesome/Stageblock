@@ -31,6 +31,7 @@ import { composePerceptualCompare } from './perceptualDiff.js';
 import { runPlanWorld } from './planWorld.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
 import { runVerifyScene } from './verifyScene.js';
+import { installExternalBlocks } from './sync.js';
 import {
   addBlocks,
   BLOCK_DEPENDENCIES,
@@ -265,9 +266,17 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           description: 'Quality profile when fetch=true.',
         },
         ktx2: { type: 'boolean', description: 'Compress textures to KTX2 when fetch=true.' },
+        format: { type: 'string', enum: ['webp', 'ktx2'], description: 'Output texture format when fetch=true.' },
+        codec: { type: 'string', enum: ['etc1s', 'uastc'], description: 'KTX2 Basis codec when fetch=true.' },
+        mood: { type: 'string', enum: [...MOOD_PRESETS], description: 'Target mood preset when fetch=true.' },
+        nodeName: { type: 'string', description: 'Optional sub-node name filter when ingesting fetched GLB.' },
+        largestMesh: { type: 'boolean', description: 'Keep only the largest mesh when ingesting fetched GLB.' },
+        unlockBorder: { type: 'boolean', description: 'Allow border vertices to move during Meshopt simplification.' },
         maxTris: { type: 'number', description: 'Triangle decimation budget for 3D models.' },
         height: { type: 'number', description: 'Target real-world height in meters for 3D models.' },
         maxDownloadMb: { type: 'number', description: 'Maximum download size guard in MB.' },
+        timeoutMs: { type: 'number', description: 'Optional HTTP request timeout in ms.' },
+        cacheDir: { type: 'string', description: 'Optional global cache directory override.' },
       },
       required: ['query'],
       additionalProperties: false,
@@ -293,6 +302,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         maxTex: { type: 'number', description: 'Maximum embedded texture dimension in px.' },
         mood: { type: 'string', enum: [...MOOD_PRESETS], description: 'Target Stageblock mood preset.' },
         prompt: { type: 'string', description: 'Optional texture/style guidance prompt.' },
+        nodeName: { type: 'string', description: 'Optional sub-node name filter during ingest.' },
+        largestMesh: { type: 'boolean', description: 'Keep only the largest mesh during ingest.' },
+        unlockBorder: { type: 'boolean', description: 'Allow border vertices to move during Meshopt simplification.' },
         keepRaw: { type: 'boolean', description: 'Persist unoptimized raw provider GLB alongside ingested asset.' },
         pollIntervalMs: { type: 'number', description: 'Provider task poll interval in ms.' },
         timeoutMs: { type: 'number', description: 'Provider generation timeout in ms.' },
@@ -335,6 +347,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         maxKb: { type: 'number', description: 'Target total output byte budget in KB.' },
         decal: { type: 'boolean', description: 'Compile as non-tiling decal.' },
         chromaKey: { type: 'string', description: 'Optional chroma key hex color for decals.' },
+        inferenceMode: { type: 'string', enum: ['auto', 'remote', 'local'], description: 'Delight/normal inference backend mode.' },
+        keepRaw: { type: 'boolean', description: 'Keep raw generated image alongside compiled textures.' },
+        timeoutMs: { type: 'number', description: 'Provider request timeout in ms.' },
         noCache: { type: 'boolean', description: 'Bypass the content-addressed global disk cache.' },
         cacheDir: { type: 'string', description: 'Optional global cache directory override.' },
       },
@@ -361,6 +376,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         alphaPath: { type: 'string', description: 'Optional alpha mask path for decals.' },
         alphaTest: { type: 'number', description: 'Alpha cutout threshold in [0, 1].' },
         chromaKey: { type: 'string', description: 'Chroma key hex color (e.g. #ff00ff) for decals.' },
+        chromaTolerance: { type: 'number', description: 'Chroma key Euclidean RGB tolerance.' },
+        chromaFeather: { type: 'number', description: 'Chroma key alpha feather band width.' },
         outDir: { type: 'string', description: 'Output directory (default: ./assets).' },
         name: { type: 'string', description: 'Output material identifier.' },
         size: { type: 'number', description: 'Output square texture resolution in pixels.' },
@@ -375,6 +392,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         roughnessMax: { type: 'number', description: 'Maximum derived roughness in [0, 1].' },
         metalness: { type: 'number', description: 'Uniform metalness value in [0, 1].' },
         mood: { type: 'string', enum: [...MOOD_PRESETS], description: 'Target mood preset for albedo clamping.' },
+        inferenceUrl: { type: 'string', description: 'Optional remote delight/normal inference URL override.' },
         inferenceMode: {
           type: 'string',
           enum: ['auto', 'remote', 'local'],
@@ -672,6 +690,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         dir: { type: 'string', description: 'Project directory path (default: cwd).' },
         registryDir: { type: 'string', description: 'Optional Stage Kit registry directory override.' },
+        from: { type: 'string', description: 'Optional local directory or https:// URL hosting community <block>.ts files.' },
+        force: { type: 'boolean', description: 'Overwrite existing community block files when installing with from.' },
       },
       additionalProperties: false,
     },
@@ -822,6 +842,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         goldenPath: { type: 'string', description: 'Golden baseline PNG path for SSIM regression comparison.' },
         updateGolden: { type: 'boolean', default: false, description: 'Write/update the golden baseline PNG from the captured hero frame.' },
         outDir: { type: 'string', description: 'Output directory for captures and verify-diff.png.' },
+        size: { type: 'string', description: 'Viewport dimensions WxH (default: 1280x720).' },
+        waitMs: { type: 'number', description: 'Initial settle wait in ms before capture.' },
         minSsim: { type: 'number', description: 'Minimum acceptable SSIM [0..1] (default: 0.92).' },
         minScore: { type: 'number', description: 'Minimum acceptable overall perceptual score [0..100] (default: 85).' },
         maxDrawCalls: { type: 'number', description: 'Maximum allowed draw calls (default: 600).' },
@@ -1358,9 +1380,17 @@ async function executeToolCall(
     const res = getOptEnum<'1k' | '2k'>(args, 'res', ['1k', '2k']);
     const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
     const ktx2 = getOptBool(args, 'ktx2');
+    const format = getOptEnum<AssetTextureFormat>(args, 'format', ['webp', 'ktx2']);
+    const codec = getOptEnum<Ktx2Codec>(args, 'codec', ['etc1s', 'uastc']);
+    const mood = getOptEnum<MoodPreset>(args, 'mood', MOOD_PRESETS);
+    const nodeName = getOptString(args, 'nodeName');
+    const largestMesh = getOptBool(args, 'largestMesh');
+    const unlockBorder = getOptBool(args, 'unlockBorder');
     const maxTris = getOptNumber(args, 'maxTris');
     const height = getOptNumber(args, 'height');
     const maxDownloadMb = getOptNumber(args, 'maxDownloadMb');
+    const timeoutMs = getOptNumber(args, 'timeoutMs');
+    const cacheDir = getOptString(args, 'cacheDir');
     const assetName = getOptString(args, 'name');
     const seed = getOptNumber(args, 'seed');
 
@@ -1370,6 +1400,7 @@ async function executeToolCall(
         query,
         type,
         limit,
+        timeoutMs,
         env,
       });
       return makeToolSuccess(result as unknown as Record<string, unknown>);
@@ -1382,10 +1413,18 @@ async function executeToolCall(
       res,
       outDir,
       profile,
+      format,
       ktx2,
+      codec,
+      mood,
+      nodeName,
+      largestMesh,
+      unlockBorder,
       maxTris,
       height,
       maxDownloadMb,
+      timeoutMs,
+      cacheDir,
       env,
       ...(assetName ? { name: assetName } : {}),
       ...(seed !== undefined ? { seed } : {}),
@@ -1403,6 +1442,9 @@ async function executeToolCall(
     const maxTex = getOptNumber(args, 'maxTex');
     const mood = getOptEnum<MoodPreset>(args, 'mood', MOOD_PRESETS);
     const prompt = getOptString(args, 'prompt');
+    const nodeName = getOptString(args, 'nodeName');
+    const largestMesh = getOptBool(args, 'largestMesh');
+    const unlockBorder = getOptBool(args, 'unlockBorder');
     const keepRaw = getOptBool(args, 'keepRaw');
     const pollIntervalMs = getOptNumber(args, 'pollIntervalMs');
     const timeoutMs = getOptNumber(args, 'timeoutMs');
@@ -1417,6 +1459,9 @@ async function executeToolCall(
       maxTex,
       mood,
       prompt,
+      nodeName,
+      largestMesh,
+      unlockBorder,
       keepRaw,
       pollIntervalMs,
       timeoutMs,
@@ -1446,6 +1491,9 @@ async function executeToolCall(
     const maxKb = getOptNumber(args, 'maxKb');
     const decal = getOptBool(args, 'decal');
     const chromaKey = getOptString(args, 'chromaKey');
+    const inferenceMode = getOptEnum<PbrInferenceMode>(args, 'inferenceMode', ['auto', 'remote', 'local']);
+    const keepRaw = getOptBool(args, 'keepRaw');
+    const timeoutMs = getOptNumber(args, 'timeoutMs');
     const noCache = getOptBool(args, 'noCache');
     const cacheDir = getOptString(args, 'cacheDir');
 
@@ -1470,6 +1518,9 @@ async function executeToolCall(
       maxKb,
       decal,
       chromaKey,
+      inferenceMode,
+      keepRaw,
+      timeoutMs,
       noCache,
       cacheDir,
       env,
@@ -1492,6 +1543,8 @@ async function executeToolCall(
     const alphaPath = getOptString(args, 'alphaPath');
     const alphaTest = getOptNumber(args, 'alphaTest');
     const chromaKey = getOptString(args, 'chromaKey');
+    const chromaTolerance = getOptNumber(args, 'chromaTolerance');
+    const chromaFeather = getOptNumber(args, 'chromaFeather');
     const outDir = getOptString(args, 'outDir') ?? './assets';
     const assetName = getOptString(args, 'name');
     const size = getOptNumber(args, 'size');
@@ -1506,6 +1559,7 @@ async function executeToolCall(
     const roughnessMax = getOptNumber(args, 'roughnessMax');
     const metalness = getOptNumber(args, 'metalness');
     const mood = getOptEnum<MoodPreset>(args, 'mood', MOOD_PRESETS);
+    const inferenceUrl = getOptString(args, 'inferenceUrl');
     const inferenceMode = getOptEnum<PbrInferenceMode>(args, 'inferenceMode', [
       'auto',
       'remote',
@@ -1522,6 +1576,8 @@ async function executeToolCall(
       alphaPath,
       alphaTest,
       chromaKey,
+      chromaTolerance,
+      chromaFeather,
       outDir,
       name: assetName,
       size,
@@ -1537,6 +1593,7 @@ async function executeToolCall(
       roughnessMax,
       metalness,
       mood,
+      inferenceUrl,
       inferenceMode,
       env,
     });
@@ -1801,19 +1858,21 @@ async function executeToolCall(
     const chromePath = getOptString(args, 'chromePath');
     const ffmpegPath = getOptString(args, 'ffmpegPath');
 
-    const result = await recordSceneVideo({
-      url,
-      durationSec,
-      fps,
-      width,
-      height,
-      loopOverlapSec,
-      audioPath,
-      outPath,
-      waitMs,
-      chromePath,
-      ffmpegPath,
-    });
+    const result = await withSerializedBrowserUrl(url, () =>
+      recordSceneVideo({
+        url,
+        durationSec,
+        fps,
+        width,
+        height,
+        loopOverlapSec,
+        audioPath,
+        outPath,
+        waitMs,
+        chromePath,
+        ffmpegPath,
+      }),
+    );
     return makeToolSuccess(result as unknown as Record<string, unknown>);
   }
 
@@ -2022,6 +2081,18 @@ async function executeToolCall(
     const all = getOptBool(args, 'all') ?? false;
     const dir = getOptString(args, 'dir') ?? cwd;
     const registryDir = getOptString(args, 'registryDir');
+    const from = getOptString(args, 'from');
+    const force = getOptBool(args, 'force');
+
+    if (from) {
+      const result = await installExternalBlocks({
+        dir,
+        blocks,
+        from,
+        force,
+      });
+      return makeToolSuccess(result as unknown as Record<string, unknown>);
+    }
 
     const result = await addBlocks({
       blocks,
@@ -2265,8 +2336,9 @@ async function executeToolCall(
   }
 
   if (name === 'auto_fix_scene') {
-    const result = await runFixScene({
-      url: getOptString(args, 'url'),
+    const url = getOptString(args, 'url');
+    const fixOpts = {
+      url,
       specPath: getOptString(args, 'specPath'),
       dir: getOptString(args, 'dir') ?? cwd,
       write: getOptBool(args, 'write'),
@@ -2274,7 +2346,10 @@ async function executeToolCall(
       floatTolerance: getOptNumber(args, 'floatTolerance'),
       overlapTolerance: getOptNumber(args, 'overlapTolerance'),
       chromePath: getOptString(args, 'chromePath'),
-    });
+    };
+    const result = url
+      ? await withSerializedBrowserUrl(url, () => runFixScene(fixOpts))
+      : await runFixScene(fixOpts);
     return makeToolSuccess(result as unknown as Record<string, unknown>);
   }
 
@@ -2293,19 +2368,25 @@ async function executeToolCall(
   }
 
   if (name === 'verify_scene') {
-    const result = await runVerifyScene({
-      url: getOptString(args, 'url'),
+    const url = getOptString(args, 'url');
+    const verifyOpts = {
+      url,
       candidateImage: getOptString(args, 'candidateImage'),
       goldenPath: getOptString(args, 'goldenPath'),
       updateGolden: getOptBool(args, 'updateGolden'),
       outDir: getOptString(args, 'outDir'),
+      size: getOptString(args, 'size'),
+      waitMs: getOptNumber(args, 'waitMs'),
       minSsim: getOptNumber(args, 'minSsim'),
       minScore: getOptNumber(args, 'minScore'),
       maxDrawCalls: getOptNumber(args, 'maxDrawCalls'),
       maxPasses: getOptNumber(args, 'maxPasses'),
       blueprintPath: getOptString(args, 'blueprintPath'),
       chromePath: getOptString(args, 'chromePath'),
-    });
+    };
+    const result = url
+      ? await withSerializedBrowserUrl(url, () => runVerifyScene(verifyOpts))
+      : await runVerifyScene(verifyOpts);
     return makeToolSuccess(result as unknown as Record<string, unknown>);
   }
 

@@ -824,11 +824,14 @@ export function createAreaLight(opts?: AreaLightOptions): AreaLightHandle {
     }
   }
 
+  const tmpWorldPos = new THREE.Vector3();
   const aimAt = (target: THREE.Vector3 | [number, number, number]) => {
     const t = Array.isArray(target) ? new THREE.Vector3(target[0], target[1], target[2]) : target;
     // Object3D.lookAt points local +Z toward target for non-lights; RectAreaLight shines along -Z,
-    // so compute direction away from target so -Z faces target cleanly!
-    const away = group.position.clone().multiplyScalar(2).sub(t);
+    // so compute direction away from target in world space so -Z faces target even when parented.
+    group.updateWorldMatrix(true, false);
+    group.getWorldPosition(tmpWorldPos);
+    const away = tmpWorldPos.clone().multiplyScalar(2).sub(t);
     group.lookAt(away);
   };
 

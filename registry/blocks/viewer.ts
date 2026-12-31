@@ -1,5 +1,9 @@
 import type { StageHandle, StageOptions, StageQualityTier } from './stage';
-import type { LensMode } from './lens';
+import {
+  attachDirectorLens,
+  type DirectorLensHandle,
+  type LensMode,
+} from './lens';
 import {
   buildSceneFromSpec,
   type BuiltSceneHandle,
@@ -7,7 +11,11 @@ import {
   type ScenePatchResult,
   type StageblockSceneSpec,
 } from './scene';
-import { createForwardStage } from './webgpu';
+import {
+  attachWebGpuDirectorApi,
+  createForwardStage,
+  type WebGpuStageHandle,
+} from './webgpu';
 
 export type StageblockViewerRendererMode = 'auto' | 'webgl2' | 'webgpu';
 
@@ -103,6 +111,9 @@ export class StageblockViewerElement extends BaseHTMLElement {
   private _viewport: HTMLDivElement | null = null;
   private _errorEl: HTMLDivElement | null = null;
   private _sceneHandle: BuiltSceneHandle | null = null;
+  private _inlineLens: DirectorLensHandle | null = null;
+  private _lastSpecInput: StageblockSceneSpec | string | null = null;
+  private _disposeWebGpuDirector: (() => void) | null = null;
   private _resizeObserver: ResizeObserver | null = null;
   private _intersectionObserver: IntersectionObserver | null = null;
   private _isVisible = true;
@@ -279,13 +290,18 @@ export class StageblockViewerElement extends BaseHTMLElement {
     const w = Math.max(1, Math.round(rect.width));
     const h = Math.max(1, Math.round(rect.height));
     const { stage } = this._sceneHandle;
+    // Stages created by `createStage` manage their own DPR-aware renderer + composer + pass sizing
+    // via ResizeObserver / window resize; avoid calling composer.setSize directly which fights it.
+    if (stage.composer) {
+      if (typeof window !== 'undefined' && typeof Event === 'function') {
+        window.dispatchEvent(new Event('resize'));
+      }
+      return;
+    }
     stage.camera.aspect = w / h;
     stage.camera.updateProjectionMatrix();
     if (typeof stage.renderer?.setSize === 'function') {
       stage.renderer.setSize(w, h, false);
-    }
-    if (stage.composer && typeof stage.composer.setSize === 'function') {
-      stage.composer.setSize(w, h);
     }
   }
 
@@ -350,11 +366,31 @@ export class StageblockViewerElement extends BaseHTMLElement {
   attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void {
     if (oldValue === newValue || !this._isConnected) return;
 
-    if (name === 'lens' && this._sceneHandle?.lens) {
+    if (name === 'lens' && this._sceneHandle) {
       const mode = parseLensAttribute(newValue);
       if (mode !== undefined) {
-        this._sceneHandle.lens.setLens(mode);
-        return;
+        const activeLens = this._sceneHandle.lens ?? this._inlineLens;
+        if (activeLens) {
+          activeLens.setLens(mode);
+          return;
+        }
+        if (mode !== null) {
+          try {
+            const heroEntity = Array.from(this._sceneHandle.entities.values()).find(
+              (obj) => (obj.userData?.stageblock as { role?: string } | undefined)?.role === 'hero',
+            );
+            this._inlineLens = attachDirectorLens(this._sceneHandle.stage, {
+              heroRoot: heroEntity,
+              defaultMode: mode,
+              sky: this._sceneHandle.sky ?? undefined,
+            });
+            return;
+          } catch {
+            // Fall through to full reload if in-place lens attachment is unsupported
+          }
+        } else {
+          return;
+        }
       }
     }
 
@@ -363,7 +399,10 @@ export class StageblockViewerElement extends BaseHTMLElement {
       if (rawSpec && rawSpec.trim().length > 0) {
         void this.loadSpec(rawSpec);
       } else if (name === 'spec') {
+        this._lastSpecInput = null;
         this.dispose();
+      } else if (this._lastSpecInput !== null) {
+        void this.loadSpec(this._lastSpecInput);
       }
     }
   }
@@ -374,6 +413,7 @@ export class StageblockViewerElement extends BaseHTMLElement {
   async loadSpec(specOrUrl: StageblockSceneSpec | string): Promise<BuiltSceneHandle | null> {
     const gen = ++this._loadGeneration;
     const startedConnected = this._isConnected;
+    this._lastSpecInput = specOrUrl;
     this._clearError();
 
     let parsedSpec: StageblockSceneSpec;
@@ -383,6 +423,7 @@ export class StageblockViewerElement extends BaseHTMLElement {
       if (typeof specOrUrl === 'string') {
         const trimmed = specOrUrl.trim();
         if (!trimmed) {
+          this._lastSpecInput = null;
           this.dispose();
           return null;
         }
@@ -415,6 +456,14 @@ export class StageblockViewerElement extends BaseHTMLElement {
     }
 
     // Dispose any previously mounted scene cleanly before creating the next one
+    if (this._inlineLens) {
+      this._inlineLens.dispose();
+      this._inlineLens = null;
+    }
+    if (this._disposeWebGpuDirector) {
+      this._disposeWebGpuDirector();
+      this._disposeWebGpuDirector = null;
+    }
     if (this._sceneHandle) {
       this._sceneHandle.dispose();
       this._sceneHandle = null;
@@ -431,6 +480,7 @@ export class StageblockViewerElement extends BaseHTMLElement {
       typeof this.getAttribute === 'function' ? this.getAttribute('quality') : null,
     );
 
+    let activeWebGpuStage: WebGpuStageHandle | null = null;
     const createStageFn =
       rendererMode === 'webgpu'
         ? async (stageOpts: StageOptions): Promise<StageHandle> => {
@@ -443,6 +493,7 @@ export class StageblockViewerElement extends BaseHTMLElement {
             if (fwd.stage.webglStage) {
               return fwd.stage.webglStage;
             }
+            activeWebGpuStage = fwd.stage;
             return fwd.stage as unknown as StageHandle;
           }
         : undefined;
@@ -464,6 +515,14 @@ export class StageblockViewerElement extends BaseHTMLElement {
       }
 
       this._sceneHandle = built;
+      if (activeWebGpuStage && !built.lens) {
+        const heroEntity = Array.from(built.entities.values()).find(
+          (obj) => (obj.userData?.stageblock as { role?: string } | undefined)?.role === 'hero',
+        );
+        this._disposeWebGpuDirector = attachWebGpuDirectorApi(activeWebGpuStage, {
+          heroRoot: heroEntity,
+        });
+      }
       this._syncViewportSize();
       if (this._isVisible) {
         built.stage.start();
@@ -488,6 +547,14 @@ export class StageblockViewerElement extends BaseHTMLElement {
   /** Cleanly cancel pending loads and dispose the active scene and WebGL resources. */
   dispose(): void {
     this._loadGeneration++;
+    if (this._inlineLens) {
+      this._inlineLens.dispose();
+      this._inlineLens = null;
+    }
+    if (this._disposeWebGpuDirector) {
+      this._disposeWebGpuDirector();
+      this._disposeWebGpuDirector = null;
+    }
     if (this._sceneHandle) {
       this._sceneHandle.dispose();
       this._sceneHandle = null;

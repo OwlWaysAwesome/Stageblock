@@ -56,6 +56,8 @@ export interface WorldBlueprint {
   }>;
   /** Compatible with `validate_blueprint`. */
   realWorldDimensionsMeters: Record<string, number>;
+  /** Macro scene extent metadata (kept separate from `realWorldDimensionsMeters` so hero bounds remain consistent). */
+  worldExtentMeters?: Record<string, number>;
   /** Compatible with `validate_blueprint`. */
   materials: string[];
   /** Compatible with `validate_blueprint` — explicitly guards against off-vibe assets. */
@@ -85,8 +87,22 @@ export interface PlanWorldResult {
   writtenPath?: string;
 }
 
+const KEYWORD_REGEX_CACHE = new Map<string, RegExp>();
+
+function keywordToRegex(word: string): RegExp {
+  let re = KEYWORD_REGEX_CACHE.get(word);
+  if (!re) {
+    const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    // Match whole word(s) with common English inflections (plurals/participles) without matching unrelated substrings
+    // (e.g. "marsh" won't match "mars", "terrain"/"train" won't match "rain", "mushrooms" won't match "room", "seamless" won't match "sea").
+    re = new RegExp(`(?<![a-z0-9])${escaped}(?:s|es|ed|ing|y|ly)?(?![a-z0-9])`, 'i');
+    KEYWORD_REGEX_CACHE.set(word, re);
+  }
+  return re;
+}
+
 function hasAny(text: string, words: string[]): boolean {
-  return words.some((w) => text.includes(w));
+  return words.some((w) => keywordToRegex(w).test(text));
 }
 
 /**
@@ -108,7 +124,7 @@ export function compileWorldBlueprint(worldPrompt: string): WorldBlueprint {
   const isUrban =
     !isIndoor &&
     !isStudio &&
-    hasAny(lower, ['city', 'alley', 'street', 'plaza', 'cyber', 'tokyo', 'neon', 'town', 'village', 'courtyard', 'station', 'downtown', 'noir', 'medieval street', 'market']);
+    hasAny(lower, ['city', 'alley', 'street', 'plaza', 'cyber', 'cyberpunk', 'tokyo', 'neon', 'town', 'village', 'courtyard', 'station', 'downtown', 'noir', 'medieval street', 'market']);
 
   const environment: WorldEnvironmentType = isStudio
     ? 'studio'
@@ -122,8 +138,8 @@ export function compileWorldBlueprint(worldPrompt: string): WorldBlueprint {
             ? 'urban'
             : 'outdoor';
 
-  const isNeon = hasAny(lower, ['neon', 'cyber', 'synthwave', 'hologram', 'blade runner', 'retrowave']);
-  const isNight = hasAny(lower, ['night', 'midnight', 'moonlit', 'dark', 'noir', 'dusk']);
+  const isNeon = hasAny(lower, ['neon', 'cyber', 'cyberpunk', 'synthwave', 'hologram', 'blade runner', 'retrowave']);
+  const isNight = hasAny(lower, ['night', 'midnight', 'moonlit', 'dark', 'noir']);
   const isTwilight = hasAny(lower, ['twilight', 'sunset', 'dusk', 'sunrise', 'dawn']);
   const isOvercast = hasAny(lower, ['overcast', 'fog', 'mist', 'storm', 'gloomy', 'cloudy', 'rain', 'snow', 'winter']);
   const isNoon = hasAny(lower, ['noon', 'midday', 'bright', 'desert', 'tropical', 'sunny']);
@@ -321,12 +337,21 @@ export function compileWorldBlueprint(worldPrompt: string): WorldBlueprint {
 
   const realWorldDimensionsMeters: Record<string, number> =
     environment === 'studio'
-      ? { heroWidth: 1.2, heroHeight: 0.9, stageRadius: 6 }
+      ? { heroWidth: 1.2, heroHeight: 0.9, heroDepth: 1.2 }
       : environment === 'indoor'
         ? { roomWidth: 12, roomDepth: 14, ceilingHeight: 4.2 }
         : environment === 'urban'
           ? { streetWidth: 10, facadeHeight: 16, blockDepth: 48 }
-          : { heroSpan: 18, sceneRadius: 85, maxElevation: 28 };
+          : { heroWidth: 18, heroHeight: 14, heroDepth: 18 };
+
+  const worldExtentMeters: Record<string, number> =
+    environment === 'studio'
+      ? { stageRadius: 6 }
+      : environment === 'indoor'
+        ? { roomWidth: 12, roomDepth: 14, ceilingHeight: 4.2 }
+        : environment === 'urban'
+          ? { streetWidth: 10, facadeHeight: 16, blockDepth: 48 }
+          : { sceneRadius: 85, maxElevation: 28 };
 
   return {
     version: 2,
@@ -366,6 +391,7 @@ export function compileWorldBlueprint(worldPrompt: string): WorldBlueprint {
       { name: 'reverse', purpose: 'Counter-angle verifying backfaces, lighting continuity, and enclosed boundaries', fov: 44 },
     ],
     realWorldDimensionsMeters,
+    worldExtentMeters,
     materials: pbrPalette.map((p) => p.role),
     doNotHallucinate,
     performanceBudget: {

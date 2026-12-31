@@ -479,16 +479,16 @@ export function createMaterialRecipe(
   });
 
   if (opts.subsurface !== false && (opts.subsurface || base.sss)) {
-    const sssCfg = typeof opts.subsurface === 'object' ? opts.subsurface : base.sss!;
+    const sssCfg = typeof opts.subsurface === 'object' ? opts.subsurface : (base.sss ?? {});
     applySubsurfaceWrap(mat, {
       ...base.sss,
       ...sssCfg,
-      color: sssCfg.color ?? color.clone().offsetHSL(0.01, 0.14, 0.12),
+      color: sssCfg.color ?? base.sss?.color ?? color.clone().offsetHSL(0.01, 0.14, 0.12),
     });
   }
 
   if (opts.sparkle !== false && (opts.sparkle || base.sparkle)) {
-    const spCfg = typeof opts.sparkle === 'object' ? opts.sparkle : base.sparkle!;
+    const spCfg = typeof opts.sparkle === 'object' ? opts.sparkle : (base.sparkle ?? {});
     applySugarSparkle(mat, { ...base.sparkle, ...spCfg });
   }
 
@@ -579,6 +579,37 @@ function pbrTileNoise(u: number, v: number, period: number, seed: number): numbe
   const x1 = pbrWrapInt(ix + 1, period);
   const y0 = pbrWrapInt(iy, period);
   const y1 = pbrWrapInt(iy + 1, period);
+
+  const a = pbrHash2(x0, y0, seed);
+  const b = pbrHash2(x1, y0, seed);
+  const c = pbrHash2(x0, y1, seed);
+  const d = pbrHash2(x1, y1, seed);
+
+  return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
+}
+
+function pbrTileNoiseAniso(
+  u: number,
+  v: number,
+  periodX: number,
+  periodY: number,
+  seed: number,
+): number {
+  const px = Math.max(1, Math.round(periodX));
+  const py = Math.max(1, Math.round(periodY));
+  const gx = u * px;
+  const gy = v * py;
+  const ix = Math.floor(gx);
+  const iy = Math.floor(gy);
+  const fx = gx - ix;
+  const fy = gy - iy;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+
+  const x0 = pbrWrapInt(ix, px);
+  const x1 = pbrWrapInt(ix + 1, px);
+  const y0 = pbrWrapInt(iy, py);
+  const y1 = pbrWrapInt(iy + 1, py);
 
   const a = pbrHash2(x0, y0, seed);
   const b = pbrHash2(x1, y0, seed);
@@ -799,7 +830,9 @@ export function createProceduralPbrMaps(
         case 'brushed': {
           const streak = pbrTileFbm(u, v, scale, Math.min(3, octaves), seed + 29);
           const fine = pbrTileNoise(u, v, Math.min(size / 2, scale * 16), seed + 443);
-          const aniso = pbrTileNoise(u * 0.25, v, Math.max(4, scale * 8), seed + 677);
+          const periodY = Math.max(4, scale * 8);
+          const periodX = Math.max(1, Math.round(periodY * 0.25));
+          const aniso = pbrTileNoiseAniso(u, v, periodX, periodY, seed + 677);
           h = THREE.MathUtils.clamp(0.32 + aniso * 0.45 + fine * 0.15 + streak * 0.08, 0, 1);
           tint = THREE.MathUtils.clamp(0.25 + aniso * 0.5 + streak * 0.25, 0, 1);
           break;
@@ -845,8 +878,8 @@ export function createProceduralPbrMaps(
       const h = heights[idx];
       const t = tintFactor[idx];
 
-      // 1. Albedo (sRGB byte values)
-      tmpColor.copy(colorA).lerp(colorB, t);
+      // 1. Albedo (encode linear THREE.Color to sRGB byte values for SRGBColorSpace DataTexture)
+      tmpColor.copy(colorA).lerp(colorB, t).convertLinearToSRGB();
       albedoData[p4] = Math.round(THREE.MathUtils.clamp(tmpColor.r, 0, 1) * 255);
       albedoData[p4 + 1] = Math.round(THREE.MathUtils.clamp(tmpColor.g, 0, 1) * 255);
       albedoData[p4 + 2] = Math.round(THREE.MathUtils.clamp(tmpColor.b, 0, 1) * 255);

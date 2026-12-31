@@ -86,9 +86,13 @@ export async function runVerifyScene(opts: VerifySceneOptions): Promise<VerifySc
 
   if (opts.url) {
     mode = 'live-cdp';
-    const [wRaw, hRaw] = (opts.size ?? '1280x720').toLowerCase().split('x');
-    const width = Math.max(160, Number(wRaw) || 1280);
-    const height = Math.max(120, Number(hRaw) || 720);
+    const sizeStr = (opts.size ?? '1280x720').trim().toLowerCase();
+    const sizeMatch = /^(\d+)x(\d+)$/.exec(sizeStr);
+    if (!sizeMatch) {
+      throw new Error(`Invalid --size value "${opts.size}". Expected WxH (e.g. "1280x720").`);
+    }
+    const width = Math.max(160, Number(sizeMatch[1]));
+    const height = Math.max(120, Number(sizeMatch[2]));
 
     const inspectRes = await inspectScene({
       url: opts.url,
@@ -99,6 +103,7 @@ export async function runVerifyScene(opts: VerifySceneOptions): Promise<VerifySc
       waitMs: opts.waitMs ?? 1500,
       chromePath: opts.chromePath,
       blueprintPath: opts.blueprintPath,
+      autoZoomDefects: false,
     });
 
     heroPath = inspectRes.captures.find((c) => c.view === 'hero')?.path;
@@ -159,22 +164,43 @@ export async function runVerifyScene(opts: VerifySceneOptions): Promise<VerifySc
         actual: `${passes} pass(es)`,
         message: passes <= maxPasses ? 'Render passes within budget' : `Render pass budget exceeded (${passes} > ${maxPasses})`,
       });
+    } else {
+      checks.push({
+        id: 'audit-bridge',
+        pass: false,
+        expected: 'window.__stageblock.audit() available',
+        actual: 'missing',
+        message: 'window.__stageblock.audit() did not return an audit report (ensure attachDirectorLens() is active and threw no errors).',
+      });
     }
 
-    if (inspectRes.blueprintReport) {
-      checks.push({
-        id: 'blueprint',
-        pass: Boolean(inspectRes.blueprintReport.pass),
-        expected: 'all blueprint assertions pass',
-        actual: inspectRes.blueprintReport.summary,
-        message: inspectRes.blueprintReport.summary,
-      });
+    if (opts.blueprintPath) {
+      if (inspectRes.blueprintReport) {
+        checks.push({
+          id: 'blueprint',
+          pass: Boolean(inspectRes.blueprintReport.pass),
+          expected: 'all blueprint assertions pass',
+          actual: inspectRes.blueprintReport.summary,
+          message: inspectRes.blueprintReport.summary,
+        });
+      } else {
+        checks.push({
+          id: 'blueprint',
+          pass: false,
+          expected: 'window.__stageblock.validateBlueprint() executed',
+          actual: 'unavailable',
+          message: `Blueprint "${opts.blueprintPath}" was requested, but window.__stageblock.validateBlueprint() did not return a report.`,
+        });
+      }
     }
   } else if (opts.candidateImage) {
     mode = 'image-diff';
     heroPath = path.resolve(opts.candidateImage);
     if (!(await pathExists(heroPath))) {
       throw new Error(`Candidate image not found: "${heroPath}".`);
+    }
+    if (!opts.goldenPath) {
+      throw new Error('stageblock verify --candidate <image.png> requires --golden <golden.png>.');
     }
   } else {
     throw new Error('stageblock verify requires either --url <url> or --candidate <image.png>.');

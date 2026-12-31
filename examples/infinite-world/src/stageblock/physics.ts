@@ -85,7 +85,9 @@ export interface PhysicsWorldHandle {
 interface InternalBody extends PhysicsBodyHandle {
   linearDamping: number;
   angularDamping: number;
-  /** Local-space vector from mesh.position pivot to collider center (handles base-anchored GLBs & beveled boxes). */
+  /** World-space orientation quaternion for oriented box colliders & rolling meshes. */
+  quaternion: THREE.Quaternion;
+  /** Local-space vector from mesh world pivot to collider center (handles base-anchored GLBs & beveled boxes). */
   localCenterOffset: THREE.Vector3;
   onCollide?: (other: PhysicsBodyHandle | null, impactSpeed: number) => void;
 }
@@ -94,10 +96,60 @@ function toVec3(v: THREE.Vector3 | [number, number, number]): THREE.Vector3 {
   return Array.isArray(v) ? new THREE.Vector3(v[0], v[1], v[2]) : v.clone();
 }
 
+function syncBodyToMesh(body: InternalBody): void {
+  if (!body.mesh) return;
+  const rotOff = body.localCenterOffset.clone().applyQuaternion(body.quaternion);
+  const targetWorldPos = body.position.clone().sub(rotOff);
+
+  if (body.mesh.parent) {
+    body.mesh.parent.updateMatrixWorld(true);
+    const parentWorldQuat = body.mesh.parent.getWorldQuaternion(new THREE.Quaternion());
+    body.mesh.quaternion.copy(parentWorldQuat.invert().multiply(body.quaternion)).normalize();
+    body.mesh.position.copy(body.mesh.parent.worldToLocal(targetWorldPos));
+  } else {
+    body.mesh.quaternion.copy(body.quaternion);
+    body.mesh.position.copy(targetWorldPos);
+  }
+}
+
+/**
+ * Computes tight local-space bounding box of `mesh` (unrotated) multiplied by world scale,
+ * so a 45°-rotated thin wall keeps thin OBB half-extents instead of becoming an inflated world AABB.
+ */
+function computeLocalBoundsWithWorldScale(
+  mesh: THREE.Object3D,
+): { box: THREE.Box3; worldScale: THREE.Vector3 } {
+  mesh.updateMatrixWorld(true);
+  const worldScale = new THREE.Vector3();
+  mesh.getWorldScale(worldScale);
+  worldScale.set(Math.abs(worldScale.x), Math.abs(worldScale.y), Math.abs(worldScale.z));
+
+  const invRoot = mesh.matrixWorld.clone().invert();
+  const localBox = new THREE.Box3();
+  const childMat = new THREE.Matrix4();
+  const childBox = new THREE.Box3();
+
+  mesh.traverse((node) => {
+    const m = node as THREE.Mesh;
+    if (!m.isMesh || !m.geometry) return;
+    if (!m.geometry.boundingBox) m.geometry.computeBoundingBox();
+    if (!m.geometry.boundingBox || m.geometry.boundingBox.isEmpty()) return;
+    childMat.multiplyMatrices(invRoot, m.matrixWorld);
+    childBox.copy(m.geometry.boundingBox).applyMatrix4(childMat);
+    localBox.union(childBox);
+  });
+
+  if (!localBox.isEmpty()) {
+    localBox.min.multiply(worldScale);
+    localBox.max.multiply(worldScale);
+  }
+  return { box: localBox, worldScale };
+}
+
 /**
  * Zero-WASM deterministic rigid-body impulse physics world supporting dynamic spheres & boxes,
- * static AABB/plane colliders, gravity, stacking, restitution bounce, Coulomb friction,
- * rolling angular velocity, explosions, and automatic `THREE.Object3D` transform sync.
+ * static OBB/AABB/plane colliders, gravity, stacking, restitution bounce, Coulomb friction,
+ * rolling angular velocity, explosions, occluded raycast impulses, and parent-safe `THREE.Object3D` sync.
  */
 export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHandle {
   const gravity = opts?.gravity ? new THREE.Vector3(...opts.gravity) : new THREE.Vector3(0, -9.81, 0);
@@ -106,7 +158,6 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
   const substeps = THREE.MathUtils.clamp(Math.round(opts?.substeps ?? 2), 1, 8);
 
   const bodies: InternalBody[] = [];
-  const byId = new Map<string, InternalBody>();
   let nextId = 1;
   let accumulator = 0;
 
@@ -115,6 +166,8 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
   const tmpTangent = new THREE.Vector3();
   const tmpAxis = new THREE.Vector3();
   const tmpQuat = new THREE.Quaternion();
+  const tmpInvQuat = new THREE.Quaternion();
+  const tmpLocal = new THREE.Vector3();
 
   const resolveContact = (
     a: InternalBody,
@@ -198,19 +251,38 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
     }
 
     if (a.shape === 'sphere' && b.shape === 'box') {
-      const cx = THREE.MathUtils.clamp(a.position.x, b.position.x - b.halfExtents.x, b.position.x + b.halfExtents.x);
-      const cy = THREE.MathUtils.clamp(a.position.y, b.position.y - b.halfExtents.y, b.position.y + b.halfExtents.y);
-      const cz = THREE.MathUtils.clamp(a.position.z, b.position.z - b.halfExtents.z, b.position.z + b.halfExtents.z);
-      tmpNormal.set(a.position.x - cx, a.position.y - cy, a.position.z - cz);
+      // Transform sphere center into box B's oriented local frame (exact OBB sphere collision)
+      tmpInvQuat.copy(b.quaternion).invert();
+      tmpLocal.copy(a.position).sub(b.position).applyQuaternion(tmpInvQuat);
+
+      const cx = THREE.MathUtils.clamp(tmpLocal.x, -b.halfExtents.x, b.halfExtents.x);
+      const cy = THREE.MathUtils.clamp(tmpLocal.y, -b.halfExtents.y, b.halfExtents.y);
+      const cz = THREE.MathUtils.clamp(tmpLocal.z, -b.halfExtents.z, b.halfExtents.z);
+      tmpNormal.set(tmpLocal.x - cx, tmpLocal.y - cy, tmpLocal.z - cz);
       const distSq = tmpNormal.lengthSq();
       if (distSq >= a.radius * a.radius) return;
       const dist = Math.sqrt(distSq);
       if (dist > 1e-6) {
-        tmpNormal.divideScalar(dist);
+        tmpNormal.divideScalar(dist).applyQuaternion(b.quaternion).normalize();
         resolveContact(a, b, tmpNormal, a.radius - dist);
       } else {
-        tmpNormal.set(0, 1, 0);
-        resolveContact(a, b, tmpNormal, a.radius);
+        // Sphere center is inside the box: push out along the closest box face (never hardcode +Y)
+        const dx = b.halfExtents.x - Math.abs(tmpLocal.x);
+        const dy = b.halfExtents.y - Math.abs(tmpLocal.y);
+        const dz = b.halfExtents.z - Math.abs(tmpLocal.z);
+        let facePen: number;
+        if (dx <= dy && dx <= dz) {
+          tmpNormal.set(tmpLocal.x >= 0 ? 1 : -1, 0, 0);
+          facePen = dx;
+        } else if (dy <= dx && dy <= dz) {
+          tmpNormal.set(0, tmpLocal.y >= 0 ? 1 : -1, 0);
+          facePen = dy;
+        } else {
+          tmpNormal.set(0, 0, tmpLocal.z >= 0 ? 1 : -1);
+          facePen = dz;
+        }
+        tmpNormal.applyQuaternion(b.quaternion).normalize();
+        resolveContact(a, b, tmpNormal, facePen + a.radius);
       }
       return;
     }
@@ -220,27 +292,52 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
       return;
     }
 
-    // Box vs Box (AABB minimum translation vector)
-    const dx = a.position.x - b.position.x;
-    const dy = a.position.y - b.position.y;
-    const dz = a.position.z - b.position.z;
-    const ox = a.halfExtents.x + b.halfExtents.x - Math.abs(dx);
-    if (ox <= 0) return;
-    const oy = a.halfExtents.y + b.halfExtents.y - Math.abs(dy);
-    if (oy <= 0) return;
-    const oz = a.halfExtents.z + b.halfExtents.z - Math.abs(dz);
-    if (oz <= 0) return;
+    // Box vs Box: Separating Axis Theorem (6 face normals of OBB A & OBB B)
+    const axesA = [
+      new THREE.Vector3(1, 0, 0).applyQuaternion(a.quaternion),
+      new THREE.Vector3(0, 1, 0).applyQuaternion(a.quaternion),
+      new THREE.Vector3(0, 0, 1).applyQuaternion(a.quaternion),
+    ];
+    const axesB = [
+      new THREE.Vector3(1, 0, 0).applyQuaternion(b.quaternion),
+      new THREE.Vector3(0, 1, 0).applyQuaternion(b.quaternion),
+      new THREE.Vector3(0, 0, 1).applyQuaternion(b.quaternion),
+    ];
+    const dVec = a.position.clone().sub(b.position);
 
-    if (oy <= ox && oy <= oz) {
-      tmpNormal.set(0, dy >= 0 ? 1 : -1, 0);
-      resolveContact(a, b, tmpNormal, oy);
-    } else if (ox <= oz) {
-      tmpNormal.set(dx >= 0 ? 1 : -1, 0, 0);
-      resolveContact(a, b, tmpNormal, ox);
-    } else {
-      tmpNormal.set(0, 0, dz >= 0 ? 1 : -1);
-      resolveContact(a, b, tmpNormal, oz);
+    let minOverlap = Infinity;
+    let bestAxis = axesA[1];
+    let bestSign = 1;
+
+    const testAxis = (axis: THREE.Vector3): boolean => {
+      const projA =
+        a.halfExtents.x * Math.abs(axis.dot(axesA[0])) +
+        a.halfExtents.y * Math.abs(axis.dot(axesA[1])) +
+        a.halfExtents.z * Math.abs(axis.dot(axesA[2]));
+      const projB =
+        b.halfExtents.x * Math.abs(axis.dot(axesB[0])) +
+        b.halfExtents.y * Math.abs(axis.dot(axesB[1])) +
+        b.halfExtents.z * Math.abs(axis.dot(axesB[2]));
+      const distOnAxis = dVec.dot(axis);
+      const overlap = projA + projB - Math.abs(distOnAxis);
+      if (overlap <= 0) return false;
+      if (overlap < minOverlap) {
+        minOverlap = overlap;
+        bestAxis = axis;
+        bestSign = distOnAxis >= 0 ? 1 : -1;
+      }
+      return true;
+    };
+
+    for (let k = 0; k < 3; k++) {
+      if (!testAxis(axesA[k])) return;
     }
+    for (let k = 0; k < 3; k++) {
+      if (!testAxis(axesB[k])) return;
+    }
+
+    tmpNormal.copy(bestAxis).multiplyScalar(bestSign).normalize();
+    resolveContact(a, b, tmpNormal, minOverlap);
   };
 
   const stepFixed = (dt: number) => {
@@ -257,11 +354,22 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
         b.position.addScaledVector(b.velocity, subDt);
       }
 
-      // 2. Floor plane contacts
+      // 2. Floor plane contacts (using oriented world Y half-extent for rotated boxes)
       if (floorY !== null) {
         for (const b of bodies) {
           if (b.isStatic) continue;
-          const bottomOffset = b.shape === 'sphere' ? b.radius : b.halfExtents.y;
+          let bottomOffset: number;
+          if (b.shape === 'sphere') {
+            bottomOffset = b.radius;
+          } else {
+            const axX = new THREE.Vector3(1, 0, 0).applyQuaternion(b.quaternion);
+            const axY = new THREE.Vector3(0, 1, 0).applyQuaternion(b.quaternion);
+            const axZ = new THREE.Vector3(0, 0, 1).applyQuaternion(b.quaternion);
+            bottomOffset =
+              b.halfExtents.x * Math.abs(axX.y) +
+              b.halfExtents.y * Math.abs(axY.y) +
+              b.halfExtents.z * Math.abs(axZ.y);
+          }
           const pen = floorY - (b.position.y - bottomOffset);
           if (pen > 0) {
             tmpNormal.set(0, 1, 0);
@@ -278,18 +386,16 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
       }
     }
 
-    // 4. Sync transforms to Three.js meshes (respecting base-anchored localCenterOffset)
-    const rotatedOffset = new THREE.Vector3();
+    // 4. Sync world transforms back to Three.js meshes (parent-safe & base-anchored)
     for (const b of bodies) {
-      if (!b.mesh || b.isStatic) continue;
+      if (b.isStatic) continue;
       const angSpeed = b.angularVelocity.length();
       if (angSpeed > 1e-4) {
         tmpAxis.copy(b.angularVelocity).divideScalar(angSpeed);
         tmpQuat.setFromAxisAngle(tmpAxis, angSpeed * dt);
-        b.mesh.quaternion.premultiply(tmpQuat).normalize();
+        b.quaternion.premultiply(tmpQuat).normalize();
       }
-      rotatedOffset.copy(b.localCenterOffset).applyQuaternion(b.mesh.quaternion);
-      b.mesh.position.copy(b.position).sub(rotatedOffset);
+      syncBodyToMesh(b);
     }
   };
 
@@ -303,20 +409,20 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
     const halfExtents = bOpts?.halfExtents
       ? new THREE.Vector3(...bOpts.halfExtents)
       : new THREE.Vector3(0.5, 0.5, 0.5);
-    const position = mesh ? mesh.position.clone() : new THREE.Vector3();
+    const position = new THREE.Vector3();
+    const quaternion = new THREE.Quaternion();
     const localCenterOffset = new THREE.Vector3();
 
     if (mesh) {
       mesh.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(mesh);
-      if (!box.isEmpty()) {
-        const size = box.getSize(new THREE.Vector3());
-        const worldCenter = box.getCenter(new THREE.Vector3());
-        const worldPos = mesh.getWorldPosition(new THREE.Vector3());
-        const worldOffset = worldCenter.sub(worldPos);
-        const invQuat = mesh.quaternion.clone().invert();
-        localCenterOffset.copy(worldOffset).applyQuaternion(invQuat);
-        position.copy(mesh.position).add(worldOffset);
+      mesh.getWorldPosition(position);
+      mesh.getWorldQuaternion(quaternion);
+      const { box: localBox } = computeLocalBoundsWithWorldScale(mesh);
+      if (!localBox.isEmpty()) {
+        const size = localBox.getSize(new THREE.Vector3());
+        localBox.getCenter(localCenterOffset);
+        const worldOffset = localCenterOffset.clone().applyQuaternion(quaternion);
+        position.add(worldOffset);
 
         if (bOpts?.halfExtents === undefined) {
           halfExtents.set(
@@ -344,6 +450,7 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
       invMass: isStatic ? 0 : 1 / mass,
       isStatic,
       position,
+      quaternion,
       velocity,
       angularVelocity,
       localCenterOffset,
@@ -363,15 +470,11 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
       },
       setPosition(p) {
         body.position.copy(toVec3(p));
-        if (body.mesh) {
-          const rotOff = body.localCenterOffset.clone().applyQuaternion(body.mesh.quaternion);
-          body.mesh.position.copy(body.position).sub(rotOff);
-        }
+        syncBodyToMesh(body);
       },
     };
 
     bodies.push(body);
-    byId.set(id, body);
     return body;
   };
 
@@ -392,11 +495,12 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
       return body;
     },
     removeBody(bodyOrId) {
-      const id = typeof bodyOrId === 'string' ? bodyOrId : bodyOrId.id;
-      const idx = bodies.findIndex((b) => b.id === id);
+      const idx =
+        typeof bodyOrId === 'string'
+          ? bodies.findIndex((b) => b.id === bodyOrId)
+          : bodies.findIndex((b) => b === bodyOrId || b.id === bodyOrId.id);
       if (idx === -1) return false;
       bodies.splice(idx, 1);
-      byId.delete(id);
       return true;
     },
     applyExplosion(originRaw, radius, strength) {
@@ -424,21 +528,30 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
 
       let closestBody: InternalBody | null = null;
       let closestDist = maxDistance;
-      const ray = new THREE.Ray(origin, dir);
+      const worldRay = new THREE.Ray(origin, dir);
+      const localRay = new THREE.Ray();
       const hitPt = new THREE.Vector3();
       const sphere = new THREE.Sphere();
-      const box = new THREE.Box3();
+      const localBox = new THREE.Box3();
       const bestPoint = new THREE.Vector3();
+      const invQ = new THREE.Quaternion();
 
+      // Test ALL bodies including static walls so rays cannot blast dynamic objects through solid occluders
       for (const b of bodies) {
-        if (b.isStatic) continue;
         let hit: THREE.Vector3 | null = null;
         if (b.shape === 'sphere') {
           sphere.set(b.position, b.radius);
-          hit = ray.intersectSphere(sphere, hitPt);
+          hit = worldRay.intersectSphere(sphere, hitPt);
         } else {
-          box.setFromCenterAndSize(b.position, b.halfExtents.clone().multiplyScalar(2));
-          hit = ray.intersectBox(box, hitPt);
+          invQ.copy(b.quaternion).invert();
+          localRay.origin.copy(origin).sub(b.position).applyQuaternion(invQ);
+          localRay.direction.copy(dir).applyQuaternion(invQ).normalize();
+          localBox.min.copy(b.halfExtents).negate();
+          localBox.max.copy(b.halfExtents);
+          hit = localRay.intersectBox(localBox, hitPt);
+          if (hit) {
+            hit.applyQuaternion(b.quaternion).add(b.position);
+          }
         }
         if (!hit) continue;
         const d = origin.distanceTo(hit);
@@ -449,7 +562,8 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
         }
       }
 
-      if (!closestBody) return null;
+      // Blocked by static wall/floor or missed all bodies
+      if (!closestBody || closestBody.isStatic) return null;
       closestBody.applyImpulse(dir.clone().multiplyScalar(force));
       return { body: closestBody, distance: closestDist, point: bestPoint };
     },
@@ -462,11 +576,14 @@ export function createPhysicsWorld(opts?: PhysicsWorldOptions): PhysicsWorldHand
         accumulator -= fixedDt;
         guard++;
       }
+      // Drop excess backlog if substep guard hit so slow frames never accumulate unbounded debt
+      if (guard >= 6 && accumulator > fixedDt) {
+        accumulator = 0;
+      }
     },
     getBodies: () => [...bodies],
     dispose() {
       bodies.length = 0;
-      byId.clear();
     },
   };
 }
