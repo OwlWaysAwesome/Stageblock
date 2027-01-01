@@ -38,7 +38,7 @@ describe('stageblock doctor', () => {
       ]);
       const res = JSON.parse(stdout) as DoctorResult;
       assert.equal(res.status, 'OK');
-      assert.equal(res.cliVersion, '3.0.0');
+      assert.equal(res.cliVersion, '3.2.0');
       assert.equal(res.assets.exists, false);
       assert.equal(res.assets.count, 0);
       assert.equal(res.assets.totalBytes, 0);
@@ -256,7 +256,7 @@ describe('stageblock doctor', () => {
       // Run API runDoctor({ dir, fix: true })
       const after = await runDoctor({ dir: projectDir, fix: true });
       assert.equal(after.status, 'OK');
-      assert.equal(after.cliVersion, '3.0.0');
+      assert.equal(after.cliVersion, '3.2.0');
       assert.ok(after.checks.every((c) => c.status === 'pass'));
       assert.equal(await fs.readFile(stageBlockPath, 'utf8'), originalStage);
       const patchedVite = await fs.readFile(path.join(projectDir, 'vite.config.js'), 'utf8');
@@ -264,7 +264,7 @@ describe('stageblock doctor', () => {
       const updatedCfg = JSON.parse(
         await fs.readFile(path.join(projectDir, 'stageblock.json'), 'utf8'),
       ) as { version: string };
-      assert.equal(updatedCfg.version, '3.0.0');
+      assert.equal(updatedCfg.version, '3.2.0');
       await fs.access(path.join(projectDir, 'public', 'basis', 'basis_transcoder.wasm'));
 
       // Also verify CLI `stageblock doctor --fix --json` works cleanly

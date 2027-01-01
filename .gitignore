@@ -4,10 +4,12 @@ dist-test/
 .DS_Store
 **/.stagecraft/cache/
 **/.stageblock/cache/
+**/.stageblock/refs/
 apps/showcase/public/demos/
 packages/cli/registry/
 packages/cli/skills/
 packages/cli/vendor/
 packages/cli/LICENSE
+packages/cli/THIRD_PARTY_NOTICES.md
 packages/layout/LICENSE
 *.log

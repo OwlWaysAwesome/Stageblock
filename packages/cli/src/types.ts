@@ -421,6 +421,15 @@ export interface InspectViewCapture {
   bytes: number;
 }
 
+export interface InspectMotionCapture {
+  frame: number;
+  view: `motion-${number}`;
+  path: string;
+  width: number;
+  height: number;
+  bytes: number;
+}
+
 export interface InspectDefectCapture {
   entity: string;
   reason: 'floating' | 'overlap' | 'untextured';
@@ -487,6 +496,8 @@ export interface InspectResult {
   consoleErrors: string[];
   pageErrors: string[];
   rubric: ReadonlyArray<{ id: string; label: string; targetScore: number }>;
+  visualCheck?: VisualCheckSummary;
+  motionCaptures?: InspectMotionCapture[];
   warnings?: string[];
 }
 
@@ -724,3 +735,118 @@ export interface CacheClearResult {
   namespace?: string;
 }
 
+export interface WorldDials {
+  /** 1 = flat toon/stylized, 10 = photographic materials & light (default 6). */
+  realism: number;
+  /** 1 = sparse/minimal props, 10 = lush, layered, packed with detail (default 7). */
+  density: number;
+  /** 1 = static diorama, 10 = wind, water, birds, agents, everything alive (default 6). */
+  life: number;
+}
+
+export type CameraFramingPreset = 'ground-level' | 'eye-level' | 'low-drone';
+
+export interface ArtDirectionPreset {
+  id: string;
+  name: string;
+  environment: 'indoor' | 'outdoor' | 'urban' | 'underwater' | 'space' | 'studio';
+  lightingMood: 'golden' | 'noon' | 'overcast' | 'twilight' | 'night' | 'studio' | 'neon' | 'underwater';
+  keywords: readonly string[];
+  sun: {
+    elevationDeg: number | null;
+    azimuthDeg: number;
+    color: string;
+    intensity: number;
+  };
+  fill: {
+    skyColor: string;
+    groundColor: string;
+    intensity: number;
+  };
+  fog: {
+    sunColor: string;
+    awayColor: string;
+    density: number;
+    valleyDensity?: number;
+  };
+  exposure: number;
+  palette: readonly string[];
+  signature: string;
+  referenceQueries: Readonly<Record<string, readonly string[]>>;
+  killsIt: readonly string[];
+}
+
+export interface FetchRefsImageEntry {
+  shot: string;
+  file: string;
+  path: string;
+  title: string;
+  author: string;
+  license: string;
+  sourceUrl: string;
+  query: string;
+  bytes: number;
+  mimeType: string;
+}
+
+export interface FetchRefsShotResult {
+  shot: string;
+  queries: string[];
+  saved: FetchRefsImageEntry[];
+  skippedRejected: number;
+  skippedLicense: number;
+}
+
+export interface FetchRefsResult {
+  status: 'OK' | 'WARN';
+  outDir: string;
+  creditsPath: string;
+  observationsPath: string;
+  totalSaved: number;
+  shots: FetchRefsShotResult[];
+  warnings?: string[];
+}
+
+export interface VisualFrameMetrics {
+  width: number;
+  height: number;
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  clippedPct: number;
+  crushedPct: number;
+  greenPct: number;
+  greenHueSpread: number | null;
+  greenLightSpread: number | null;
+  topVsBottom: number;
+  bottomFlatness: number;
+  bottomLikeSky: boolean;
+}
+
+export interface VisualCheckShotSummary {
+  view: string;
+  path: string;
+  metrics: VisualFrameMetrics;
+}
+
+export interface VisualCheckRefSummary {
+  name: string;
+  path: string;
+  shot?: string;
+  metrics: VisualFrameMetrics;
+}
+
+export interface VisualCheckSummary {
+  shots: VisualCheckShotSummary[];
+  references: VisualCheckRefSummary[];
+  referenceAverage: {
+    brightness: number;
+    contrast: number;
+    saturation: number;
+  } | null;
+  motionDiffs?: number[];
+  hardFlags: string[];
+  warnFlags: string[];
+  contactSheetPath?: string;
+  reportPath?: string;
+}

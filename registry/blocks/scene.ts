@@ -25,6 +25,7 @@ import {
   createPhysicalSky,
   type PhysicalSkyHandle,
   type PhysicalSkyOptions,
+  type SkyArtDirectionInput,
   type SkyCloudsOptions,
 } from './sky';
 import {
@@ -173,6 +174,13 @@ export interface SceneSkySpec {
   mistMaxOpacity?: number;
   mistHeightFalloff?: number;
   mistBaseY?: number;
+  mistAwayColor?: string;
+  valleyMistDensity?: number;
+  valleyMistFalloff?: number;
+  valleyMistBaseY?: number;
+  sunlineY?: number | null;
+  sunlineSoftness?: number;
+  artDirection?: SkyArtDirectionInput;
   turbidity?: number;
   clouds?:
     | boolean
@@ -230,6 +238,7 @@ export interface SceneTerrainSpec {
   cliffSlopeThreshold?: number;
   highAltitudeHeight?: number;
   noiseBlend?: number;
+  sunlitGround?: boolean | { specularScale?: number; sunLift?: number; glow?: number };
   layers?: Array<{
     color?: string;
     roughness?: number;
@@ -500,6 +509,9 @@ export interface ScenePatch {
     time?: number;
     immediateIbl?: boolean;
     clouds?: boolean | Partial<SkyCloudsOptions>;
+    sunlineY?: number | null;
+    sunlineSoftness?: number;
+    artDirection?: SkyArtDirectionInput;
   };
   rig?: {
     sunAzimuthDeg?: number;
@@ -567,6 +579,9 @@ interface InternalSceneState {
   dof?: SceneStageSpec['dof'];
   gtao?: boolean;
   skyClouds?: SceneSkySpec['clouds'];
+  skySunlineY?: number | null;
+  skySunlineSoftness?: number;
+  skyArtDirection?: SkyArtDirectionInput;
   entityMaterialRefs: Map<string, string>;
 }
 
@@ -919,6 +934,7 @@ function createHeadlessSkyProxy(
   };
   const mistUniforms: Record<string, THREE.IUniform<unknown>> = {
     uSbMistColor: { value: new THREE.Color('#dba680') },
+    uSbMistAwayColor: { value: new THREE.Color(opts.mistAwayColor ?? '#4f6492') },
     uSbMistSunColor: { value: new THREE.Color('#ffa858') },
     uSbMistSunDir: { value: sunDirection.clone() },
     uSbMistStart: { value: opts.mistStartDist ?? 100 },
@@ -926,7 +942,17 @@ function createHeadlessSkyProxy(
     uSbMistMaxOpacity: { value: opts.mistMaxOpacity ?? 0.52 },
     uSbMistBaseY: { value: opts.mistBaseY ?? 0 },
     uSbMistHeightFalloff: { value: opts.mistHeightFalloff ?? 28 },
+    uSbMistValleyDensity: { value: Math.max(0, opts.valleyMistDensity ?? 0) },
+    uSbMistValleyFalloff: { value: Math.max(0.001, opts.valleyMistFalloff ?? 0.045) },
+    uSbMistValleyBaseY: { value: opts.valleyMistBaseY ?? 0 },
+    uSbSunlineEnabled: {
+      value: opts.sunlineY !== undefined && opts.sunlineY !== null ? 1.0 : 0.0,
+    },
+    uSbSunlineY: { value: opts.sunlineY ?? 0 },
+    uSbSunlineSoft: { value: Math.max(0.5, opts.sunlineSoftness ?? 24) },
   };
+  let curElevDeg = 9.5;
+  let curAzDeg = 66 + azOffset;
 
   function refreshWebGpuSkyEnv(t: number): void {
     if (!enableWebGpuEnv) return;
@@ -946,10 +972,10 @@ function createHeadlessSkyProxy(
 
   function updateSunFromTime(t: number): void {
     time = THREE.MathUtils.clamp(t, 0, 1);
-    const elevDeg = Math.sin(time * Math.PI) * 58 + 6;
-    const azDeg = THREE.MathUtils.lerp(-72, 118, time) + azOffset;
-    const az = THREE.MathUtils.degToRad(azDeg);
-    const el = THREE.MathUtils.degToRad(elevDeg);
+    curElevDeg = Math.sin(time * Math.PI) * 58 + 6;
+    curAzDeg = THREE.MathUtils.lerp(-72, 118, time) + azOffset;
+    const az = THREE.MathUtils.degToRad(curAzDeg);
+    const el = THREE.MathUtils.degToRad(curElevDeg);
     sunDirection
       .set(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el))
       .normalize();
@@ -989,6 +1015,98 @@ function createHeadlessSkyProxy(
         if (c.enabled !== undefined) cloudUniforms.uCloudEnabled.value = c.enabled ? 1.0 : 0.0;
         if (c.coverage !== undefined) cloudUniforms.uCloudCoverage.value = c.coverage;
       }
+    },
+    setSunline(y, softness) {
+      if (y === null || !Number.isFinite(y)) {
+        mistUniforms.uSbSunlineEnabled.value = 0.0;
+        return;
+      }
+      mistUniforms.uSbSunlineEnabled.value = 1.0;
+      mistUniforms.uSbSunlineY.value = y;
+      if (softness !== undefined && Number.isFinite(softness)) {
+        mistUniforms.uSbSunlineSoft.value = Math.max(0.5, softness);
+      }
+    },
+    applyArtDirection(preset) {
+      if (preset.sun) {
+        if (
+          (preset.sun.elevationDeg !== undefined && preset.sun.elevationDeg !== null) ||
+          preset.sun.azimuthDeg !== undefined
+        ) {
+          if (preset.sun.elevationDeg !== undefined && preset.sun.elevationDeg !== null) {
+            curElevDeg = preset.sun.elevationDeg;
+          }
+          if (preset.sun.azimuthDeg !== undefined) {
+            curAzDeg = preset.sun.azimuthDeg + azOffset;
+          }
+          const az = THREE.MathUtils.degToRad(curAzDeg);
+          const el = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(curElevDeg, -5, 89.5));
+          sunDirection
+            .set(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el))
+            .normalize();
+          sunLight.position.copy(sunDirection).multiplyScalar(110);
+          (mistUniforms.uSbMistSunDir.value as THREE.Vector3).copy(sunDirection);
+        }
+        if (preset.sun.color !== undefined) {
+          sunLight.color.set(preset.sun.color);
+          (mistUniforms.uSbMistSunColor.value as THREE.Color).set(preset.sun.color);
+        }
+        if (preset.sun.intensity !== undefined && Number.isFinite(preset.sun.intensity)) {
+          sunLight.intensity = preset.sun.intensity;
+        }
+      }
+      if (preset.fill) {
+        if (preset.fill.skyColor !== undefined) hemiLight.color.set(preset.fill.skyColor);
+        if (preset.fill.groundColor !== undefined) hemiLight.groundColor.set(preset.fill.groundColor);
+        if (preset.fill.intensity !== undefined && Number.isFinite(preset.fill.intensity)) {
+          hemiLight.intensity = preset.fill.intensity;
+        }
+      }
+      if (preset.fog) {
+        if (preset.fog.sunColor !== undefined) {
+          (mistUniforms.uSbMistColor.value as THREE.Color).set(preset.fog.sunColor);
+        }
+        if (preset.fog.awayColor !== undefined) {
+          (mistUniforms.uSbMistAwayColor.value as THREE.Color).set(preset.fog.awayColor);
+        }
+        if (preset.fog.maxOpacity !== undefined && Number.isFinite(preset.fog.maxOpacity)) {
+          mistUniforms.uSbMistMaxOpacity.value = THREE.MathUtils.clamp(preset.fog.maxOpacity, 0, 1);
+        } else if (preset.fog.density !== undefined && Number.isFinite(preset.fog.density)) {
+          const d = Math.max(0, preset.fog.density);
+          if (d === 0) {
+            mistUniforms.uSbMistMaxOpacity.value = 0;
+          } else if (d <= 0.1) {
+            mistUniforms.uSbMistMaxOpacity.value = THREE.MathUtils.clamp(
+              1 - Math.exp(-d * 120),
+              0.15,
+              0.88,
+            );
+            mistUniforms.uSbMistStart.value = THREE.MathUtils.clamp(0.45 / d, 15, 160);
+            mistUniforms.uSbMistEnd.value = THREE.MathUtils.clamp(1.35 / d, 65, 420);
+          } else {
+            mistUniforms.uSbMistMaxOpacity.value = THREE.MathUtils.clamp(d, 0, 1);
+          }
+        }
+        if (preset.fog.valleyDensity !== undefined && Number.isFinite(preset.fog.valleyDensity)) {
+          mistUniforms.uSbMistValleyDensity.value = Math.max(0, preset.fog.valleyDensity);
+        }
+      }
+      bounceLight.position.set(
+        -sunDirection.x * 80,
+        Math.max(0.32, sunDirection.y * 0.55 + 0.34) * 80,
+        -sunDirection.z * 80,
+      );
+      if (preset.fill?.skyColor !== undefined) {
+        bounceLight.color.set(preset.fill.skyColor).multiplyScalar(0.65);
+        if (preset.fog?.sunColor !== undefined || preset.sun?.color !== undefined) {
+          bounceLight.color.lerp(
+            new THREE.Color(preset.fog?.sunColor ?? preset.sun!.color!),
+            0.25,
+          );
+        }
+      }
+      bounceLight.intensity = hemiLight.intensity * 0.8;
+      refreshWebGpuSkyEnv(time);
     },
     bakeIbl() {
       refreshWebGpuSkyEnv(time);
@@ -1463,8 +1581,11 @@ export async function buildSceneFromSpec(
   let rigElevationDeg = baseSpec.rig?.sunElevationDeg ?? 18;
 
   if (baseSpec.sky) {
-    const skyOpts: PhysicalSkyOptions = { ...baseSpec.sky };
-    sky = isRealGL ? createPhysicalSky(stage, skyOpts) : createHeadlessSkyProxy(stage, skyOpts, isWebGpu);
+    const { artDirection, ...skyOpts } = baseSpec.sky;
+    sky = isRealGL ? createPhysicalSky(stage, skyOpts as PhysicalSkyOptions) : createHeadlessSkyProxy(stage, skyOpts as PhysicalSkyOptions, isWebGpu);
+    if (artDirection) {
+      sky.applyArtDirection(artDirection);
+    }
     unsubTicks.push(
       stage.onTick((dt, elapsed) => {
         sky?.update(dt, elapsed);
@@ -1491,6 +1612,13 @@ export async function buildSceneFromSpec(
         ])
       : undefined;
     const carves: TerrainSplineCarveSpec[] | undefined = tSpec.carves?.map((c) => ({ ...c }));
+    const sunlitGround =
+      tSpec.sunlitGround && sky
+        ? {
+            ...(typeof tSpec.sunlitGround === 'object' ? tSpec.sunlitGround : {}),
+            sky,
+          }
+        : tSpec.sunlitGround;
     terrain = createTerrain({
       name: tSpec.name ?? 'terrain',
       size: tSpec.size,
@@ -1504,6 +1632,7 @@ export async function buildSceneFromSpec(
       cliffSlopeThreshold: tSpec.cliffSlopeThreshold,
       highAltitudeHeight: tSpec.highAltitudeHeight,
       noiseBlend: tSpec.noiseBlend,
+      ...(sunlitGround !== undefined ? { sunlitGround } : {}),
       layers,
       carves,
       castShadow: tSpec.castShadow,
@@ -2498,6 +2627,11 @@ export async function buildSceneFromSpec(
     lutIntensity: initialLutIntensity,
     rigAzimuthDeg,
     rigElevationDeg,
+    ...(baseSpec.sky?.sunlineY !== undefined ? { skySunlineY: baseSpec.sky.sunlineY } : {}),
+    ...(baseSpec.sky?.sunlineSoftness !== undefined
+      ? { skySunlineSoftness: baseSpec.sky.sunlineSoftness }
+      : {}),
+    ...(baseSpec.sky?.artDirection ? { skyArtDirection: cloneJson(baseSpec.sky.artDirection) } : {}),
     entityMaterialRefs: new Map<string, string>(),
   });
 
@@ -2762,6 +2896,34 @@ export function applyScenePatch(
         }
         applied.push('sky.clouds');
       }
+      if (patch.sky.sunlineY !== undefined) {
+        handle.sky.setSunline(patch.sky.sunlineY, patch.sky.sunlineSoftness);
+        if (state) {
+          state.skySunlineY = patch.sky.sunlineY;
+          if (patch.sky.sunlineSoftness !== undefined && Number.isFinite(patch.sky.sunlineSoftness)) {
+            state.skySunlineSoftness = Math.max(0.5, patch.sky.sunlineSoftness);
+          }
+        }
+        applied.push('sky.sunline');
+      }
+      if (patch.sky.artDirection) {
+        handle.sky.applyArtDirection(patch.sky.artDirection);
+        if (state) {
+          const prev = state.skyArtDirection ?? {};
+          state.skyArtDirection = {
+            ...(prev.sun || patch.sky.artDirection.sun
+              ? { sun: { ...(prev.sun ?? {}), ...(patch.sky.artDirection.sun ?? {}) } }
+              : {}),
+            ...(prev.fill || patch.sky.artDirection.fill
+              ? { fill: { ...(prev.fill ?? {}), ...(patch.sky.artDirection.fill ?? {}) } }
+              : {}),
+            ...(prev.fog || patch.sky.artDirection.fog
+              ? { fog: { ...(prev.fog ?? {}), ...(patch.sky.artDirection.fog ?? {}) } }
+              : {}),
+          };
+        }
+        applied.push('sky.artDirection');
+      }
     }
   }
 
@@ -2997,6 +3159,13 @@ export function serializeSceneSpec(handle: BuiltSceneHandle): StageblockSceneSpe
       ...(out.sky ?? {}),
       time: round4(handle.sky.getTime()),
       ...(state?.skyClouds !== undefined ? { clouds: cloneJson(state.skyClouds) } : {}),
+      ...(state?.skySunlineY !== undefined ? { sunlineY: state.skySunlineY } : {}),
+      ...(state?.skySunlineSoftness !== undefined
+        ? { sunlineSoftness: state.skySunlineSoftness }
+        : {}),
+      ...(state?.skyArtDirection !== undefined
+        ? { artDirection: cloneJson(state.skyArtDirection) }
+        : {}),
     };
   } else if (handle.rig && state) {
     out.rig = {

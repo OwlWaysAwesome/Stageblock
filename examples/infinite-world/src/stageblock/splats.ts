@@ -202,6 +202,8 @@ function resolveRelativeUrl(baseUrl: string, relPath: string): string {
   return new URL(relPath, resolvedBase).href;
 }
 
+const MAX_SPZ_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
+
 async function gunzipBytes(input: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error(
@@ -211,8 +213,33 @@ async function gunzipBytes(input: Uint8Array): Promise<Uint8Array> {
   const stream = new Blob([input as unknown as BlobPart])
     .stream()
     .pipeThrough(new DecompressionStream('gzip'));
-  const ab = await new Response(stream).arrayBuffer();
-  return new Uint8Array(ab);
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_SPZ_DECOMPRESSED_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(
+          `Decompressed .spz payload exceeds maximum allowed size of ${MAX_SPZ_DECOMPRESSED_BYTES} bytes.`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 function shDimForDegree(degree: number): number {
@@ -246,7 +273,12 @@ export async function decodeSpzBuffer(input: Uint8Array): Promise<ParsedSplatDat
   const count = dv.getUint32(8, true);
   const shDegree = dv.getUint8(12);
   const fractionalBits = dv.getUint8(13);
-  const scaleInv = 1 / (1 << fractionalBits);
+  if (fractionalBits > 24) {
+    throw new Error(
+      `Invalid .spz fractionalBits ${fractionalBits} (must be between 0 and 24).`,
+    );
+  }
+  const scaleInv = Math.pow(2, -fractionalBits);
   const rotBytesPerPoint = version === 2 ? 3 : 4;
   const shDim = shDimForDegree(shDegree);
 

@@ -1,6 +1,7 @@
 import { openCdpSession, type CdpSessionAdapter } from './cdp.js';
 
 export const DEFAULT_WARM_IDLE_TTL_MS = 120_000;
+export const DEFAULT_MAX_WARM_SESSIONS = 4;
 const LIVENESS_TIMEOUT_MS = 3_000;
 
 export interface WarmSessionOptions {
@@ -13,6 +14,8 @@ export interface WarmSessionOptions {
   reuse?: boolean;
   /** Idle TTL in ms before an unused pooled session is evicted and closed (default: 120_000). */
   idleTtlMs?: number;
+  /** Maximum number of warm sessions kept in the pool (default: STAGEBLOCK_CDP_POOL_MAX or 4). */
+  maxSessions?: number;
   /** Injectable CDP opener for tests; defaults to `openCdpSession`. */
   openSessionImpl?: typeof openCdpSession;
 }
@@ -170,6 +173,15 @@ export async function acquireWarmSession(opts: WarmSessionOptions): Promise<Warm
   const perfDpr = Math.max(1, Math.min(3, opts.perfDpr ?? 2));
   const reuse = opts.reuse !== false;
   const idleTtlMs = opts.idleTtlMs ?? DEFAULT_WARM_IDLE_TTL_MS;
+  const envMaxRaw = process.env.STAGEBLOCK_CDP_POOL_MAX?.trim();
+  const envMaxParsed = envMaxRaw ? Number(envMaxRaw) : NaN;
+  const rawMaxSessions =
+    opts.maxSessions !== undefined
+      ? opts.maxSessions
+      : Number.isFinite(envMaxParsed) && envMaxParsed > 0
+        ? envMaxParsed
+        : DEFAULT_MAX_WARM_SESSIONS;
+  const maxSessions = Math.max(1, Math.floor(rawMaxSessions));
   const openImpl = opts.openSessionImpl ?? openCdpSession;
   const key = buildWarmSessionKey({
     url: opts.url,
@@ -268,6 +280,21 @@ export async function acquireWarmSession(opts: WarmSessionOptions): Promise<Warm
           superseded.closed = true;
           wakeAllWaiters(superseded);
           void superseded.session.close().catch(() => {});
+        }
+        while (pool.size >= maxSessions) {
+          let oldestIdle: PooledEntry | null = null;
+          for (const candidate of pool.values()) {
+            if (candidate.inUse || candidate.closed || candidate.key === key) continue;
+            if (!oldestIdle || candidate.lastUsedAt < oldestIdle.lastUsedAt) {
+              oldestIdle = candidate;
+            }
+          }
+          if (!oldestIdle) break;
+          pool.delete(oldestIdle.key);
+          clearIdleTimer(oldestIdle);
+          oldestIdle.closed = true;
+          wakeAllWaiters(oldestIdle);
+          void oldestIdle.session.close().catch(() => {});
         }
         pool.set(key, entry);
       }

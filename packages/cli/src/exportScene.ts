@@ -19,6 +19,7 @@ import { MeshoptEncoder } from 'meshoptimizer';
 import * as THREE from 'three';
 import { runDoctor } from './doctor.js';
 import { countDocumentTriangles, createConfiguredIO } from './ingest.js';
+import { assertContainedPath } from './security.js';
 import type {
   AssetManifest,
   ExportManifestAssetEntry,
@@ -146,6 +147,7 @@ async function copyDirectoryRecursive(srcDir: string, dstDir: string): Promise<v
   await fs.mkdir(dstDir, { recursive: true });
   const entries = await fs.readdir(srcDir, { withFileTypes: true });
   for (const entry of entries) {
+    if (entry.name === '.stageblock' || entry.isSymbolicLink()) continue;
     const srcPath = path.join(srcDir, entry.name);
     const dstPath = path.join(dstDir, entry.name);
     if (entry.isDirectory()) {
@@ -867,8 +869,13 @@ async function exportHtmlFormat(
       if (!/\brel=["']stylesheet["']/i.test(tag)) continue;
       const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(tag);
       if (!hrefMatch) continue;
-      const href = hrefMatch[1].replace(/^\.\//, '').replace(/^\//, '');
-      const assetPath = path.join(distDir, href);
+      const rawHref = hrefMatch[1].trim();
+      if (/^(?:https?:|data:|\/\/)/i.test(rawHref)) continue;
+      const href = rawHref.replace(/^\.\//, '').replace(/^\//, '');
+      const assetPath = await assertContainedPath(distDir, path.resolve(distDir, href), {
+        allowEqual: false,
+        label: 'Export HTML stylesheet asset',
+      });
       if (await pathExists(assetPath)) {
         const css = (await fs.readFile(assetPath, 'utf8')).replace(/<\/style>/gi, '<\\/style>');
         // Replacer function avoids String.prototype.replace interpreting $& / $' / $$ in minified bundles
@@ -879,8 +886,13 @@ async function exportHtmlFormat(
     const scriptRe = /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*><\/script>/gi;
     const scriptMatches = [...raw.matchAll(scriptRe)];
     for (const m of scriptMatches) {
-      const src = m[1].replace(/^\.\//, '').replace(/^\//, '');
-      const assetPath = path.join(distDir, src);
+      const rawSrc = m[1].trim();
+      if (/^(?:https?:|data:|\/\/)/i.test(rawSrc)) continue;
+      const src = rawSrc.replace(/^\.\//, '').replace(/^\//, '');
+      const assetPath = await assertContainedPath(distDir, path.resolve(distDir, src), {
+        allowEqual: false,
+        label: 'Export HTML script asset',
+      });
       if (await pathExists(assetPath)) {
         const js = (await fs.readFile(assetPath, 'utf8')).replace(/<\/script>/gi, '<\\/script>');
         // Replacer function avoids String.prototype.replace expanding `$&` in minified Rollup/Vite bundles

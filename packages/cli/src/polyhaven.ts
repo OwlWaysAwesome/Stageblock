@@ -10,6 +10,7 @@ import {
   maybeEnsureBasisTranscoderForOutDir,
   packArmToKtx2File,
 } from './ktx2.js';
+import { assertContainedPath, assertSafeRemoteUrl } from './security.js';
 import { CLI_VERSION } from './version.js';
 import type {
   AssetFetcherAdapter,
@@ -733,6 +734,14 @@ export async function downloadBuffer(
     headers,
     signal: AbortSignal.timeout(timeoutMs),
   });
+  if (res.url) {
+    assertSafeRemoteUrl(res.url, {
+      requireHttps: false,
+      allowLoopback: true,
+      allowPrivate: false,
+      label: 'Asset download redirect URL',
+    });
+  }
   if (!res.ok) {
     let body: string | undefined;
     try {
@@ -757,6 +766,28 @@ export async function downloadBuffer(
         throw new DownloadTooLargeError(contentLen, maxBytes, url);
       }
     }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (maxBytes !== undefined && maxBytes > 0 && totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new DownloadTooLargeError(totalBytes, maxBytes, url);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, totalBytes);
   }
 
   const arrBuf = await res.arrayBuffer();
@@ -1475,19 +1506,47 @@ export async function fetchAsset(options: FetchOptions): Promise<FetchResult> {
   );
 
   const modelCacheDir = path.join(cacheDir, 'downloads', id, pickedRes.res);
+  const allowedPolyHavenHosts = options.fetchImpl
+    ? undefined
+    : ['dl.polyhaven.org', 'cdn.polyhaven.org'];
+  assertSafeRemoteUrl(gltfRef.url, {
+    requireHttps: true,
+    allowLoopback: Boolean(options.fetchImpl),
+    allowPrivate: false,
+    allowedHosts: allowedPolyHavenHosts,
+    label: 'Poly Haven glTF URL',
+  });
   const gltfBasename = path.basename(new URL(gltfRef.url).pathname) || `${id}.gltf`;
+  const gltfDest = await assertContainedPath(
+    modelCacheDir,
+    path.resolve(modelCacheDir, gltfBasename),
+    { allowEqual: false, label: 'Poly Haven glTF path' },
+  );
   const cachedGltfPath = await downloadToCache(
     gltfRef.url,
-    path.join(modelCacheDir, gltfBasename),
+    gltfDest,
     timeoutMs,
-    { fetchImpl },
+    { fetchImpl, maxBytes: maxDownloadBytes },
   );
 
   await Promise.all(
     includeEntries.map(async ([relPath, incRef]) => {
+      assertSafeRemoteUrl(incRef.url, {
+        requireHttps: true,
+        allowLoopback: Boolean(options.fetchImpl),
+        allowPrivate: false,
+        allowedHosts: allowedPolyHavenHosts,
+        label: 'Poly Haven include URL',
+      });
       const safeRel = relPath.replace(/^\/+/, '');
-      await downloadToCache(incRef.url, path.join(modelCacheDir, safeRel), timeoutMs, {
+      const destPath = await assertContainedPath(
+        modelCacheDir,
+        path.resolve(modelCacheDir, safeRel),
+        { allowEqual: false, label: 'Poly Haven include path' },
+      );
+      await downloadToCache(incRef.url, destPath, timeoutMs, {
         fetchImpl,
+        maxBytes: maxDownloadBytes,
       });
     }),
   );

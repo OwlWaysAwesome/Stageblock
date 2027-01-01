@@ -3,6 +3,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ensureBasisTranscoder } from './ktx2.js';
 import {
+  assertContainedPath,
+  assertSafeRemoteUrl,
+  readResponseBufferWithLimit,
+} from './security.js';
+import {
   BLOCK_DEPENDENCIES,
   discoverBlocks,
   resolveRegistryDir,
@@ -94,7 +99,11 @@ export async function syncBlocks(options: SyncBlocksOptions = {}): Promise<SyncB
   }
 
   const configuredBlocksRel = parsedConfig.blocksDir || 'src/stageblock';
-  const blocksDir = path.resolve(projectDir, configuredBlocksRel);
+  const blocksDir = await assertContainedPath(
+    projectDir,
+    path.resolve(projectDir, configuredBlocksRel),
+    { label: 'blocksDir' },
+  );
   const prevHashes: Record<string, string> =
     parsedConfig.blockHashes && typeof parsedConfig.blockHashes === 'object'
       ? { ...parsedConfig.blockHashes }
@@ -354,6 +363,8 @@ export interface InstallExternalBlockOptions {
   /** Local directory path or `https://` registry base URL hosting `<block>.ts` files. */
   from: string;
   force?: boolean;
+  /** Optional map of block name -> expected SHA-256 hex digest for integrity verification. */
+  expectedSha256?: Record<string, string>;
 }
 
 export interface InstallExternalBlockResult {
@@ -386,7 +397,11 @@ export async function installExternalBlocks(
     typeof parsedConfig.blocksDir === 'string' && parsedConfig.blocksDir.trim()
       ? parsedConfig.blocksDir
       : 'src/stageblock';
-  const blocksDir = path.resolve(projectDir, blocksRel);
+  const blocksDir = await assertContainedPath(
+    projectDir,
+    path.resolve(projectDir, blocksRel),
+    { label: 'blocksDir' },
+  );
   await fs.mkdir(blocksDir, { recursive: true });
 
   const isUrl = /^https?:\/\//i.test(opts.from.trim());
@@ -408,7 +423,10 @@ export async function installExternalBlocks(
 
   for (const cleanName of validNames) {
     const filename = `${cleanName}.ts`;
-    const destPath = path.join(blocksDir, filename);
+    const destPath = await assertContainedPath(blocksDir, path.join(blocksDir, filename), {
+      allowEqual: false,
+      label: 'Block destination',
+    });
 
     if (!opts.force && (await pathExists(destPath))) {
       throw new Error(`Block "${cleanName}" already exists at "${destPath}". Pass --force to overwrite.`);
@@ -416,19 +434,44 @@ export async function installExternalBlocks(
 
     let content: string;
     if (isUrl) {
-      const baseUrl = opts.from.replace(/\/+$/, '');
+      const baseUrl = opts.from.trim().replace(/\/+$/, '');
       const url = `${baseUrl}/${filename}`;
-      const res = await fetch(url);
+      assertSafeRemoteUrl(url, {
+        requireHttps: true,
+        allowLoopback: false,
+        allowPrivate: false,
+        label: 'Community block URL',
+      });
+      const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+      if (res.url) {
+        assertSafeRemoteUrl(res.url, {
+          requireHttps: true,
+          allowLoopback: false,
+          allowPrivate: false,
+          label: 'Community block redirect URL',
+        });
+      }
       if (!res.ok) {
         throw new Error(`Failed to fetch community block "${cleanName}" from ${url} (HTTP ${res.status}).`);
       }
-      content = await res.text();
+      const buf = await readResponseBufferWithLimit(res, 512 * 1024, 'Community block');
+      content = buf.toString('utf8');
     } else {
-      const srcPath = path.resolve(opts.from, filename);
+      const srcRoot = path.resolve(opts.from);
+      const srcPath = await assertContainedPath(srcRoot, path.resolve(srcRoot, filename), {
+        allowEqual: false,
+        label: 'Community block source',
+      });
       content = await fs.readFile(srcPath, 'utf8');
     }
 
     const hash = sha256Text(content);
+    const expectedHash = opts.expectedSha256?.[cleanName]?.trim().toLowerCase();
+    if (expectedHash && hash.toLowerCase() !== expectedHash) {
+      throw new Error(
+        `SHA-256 mismatch for community block "${cleanName}": expected ${expectedHash}, got ${hash}.`,
+      );
+    }
     await fs.writeFile(destPath, content, 'utf8');
     customBlocks[cleanName] = { source: opts.from, sha256: hash };
     installed.push({ name: cleanName, destPath, sha256: hash });

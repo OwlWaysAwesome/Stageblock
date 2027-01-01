@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { validateKtx2File } from './ktx2.js';
+import { assertContainedPath } from './security.js';
 import {
   DEFAULT_VITE_CONFIG,
   discoverBlocks,
@@ -160,7 +161,22 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
         profile?: string;
       };
       if (cfg.blocksDir) {
-        configuredBlocksDir = path.resolve(projectDir, cfg.blocksDir);
+        try {
+          configuredBlocksDir = await assertContainedPath(
+            projectDir,
+            path.resolve(projectDir, cfg.blocksDir),
+            { label: 'blocksDir' },
+          );
+        } catch (err) {
+          checks.push({
+            id: 'stageblock-config',
+            status: 'fail',
+            message:
+              err instanceof Error
+                ? err.message
+                : `blocksDir "${cfg.blocksDir}" escapes project directory.`,
+          });
+        }
       }
       if (cfg.profile && (QUALITY_PROFILES as readonly string[]).includes(cfg.profile)) {
         configuredProfile = cfg.profile as QualityProfile;
@@ -482,6 +498,90 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
         id: 'asset-budget',
         status: 'pass',
         message: `Asset payload is ${totalMB.toFixed(2)} MB / ${budgetMB.toFixed(1)} MB budget (${manifests.length} manifest(s)).`,
+      });
+    }
+  }
+
+  const leaks: string[] = [];
+  const scanForRefLeaks = async (rootDir: string): Promise<void> => {
+    if (!(await exists(rootDir))) return;
+    const walk = async (curDir: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await fs.readdir(curDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const full = path.join(curDir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === '.stageblock') {
+            leaks.push(path.relative(projectDir, full));
+            continue;
+          }
+          await walk(full);
+        } else if (entry.isFile()) {
+          if (entry.name === 'CREDITS.md') {
+            try {
+              const text = await fs.readFile(full, 'utf8');
+              if (text.includes('# Reference Photo Credits') && text.includes('.stageblock/refs/')) {
+                leaks.push(path.relative(projectDir, full));
+              }
+            } catch {
+              // ignore unreadable file
+            }
+          } else if (entry.name === 'OBSERVATIONS.md') {
+            try {
+              const text = await fs.readFile(full, 'utf8');
+              if (text.includes('# Reference Photo Observations')) {
+                leaks.push(path.relative(projectDir, full));
+              }
+            } catch {
+              // ignore unreadable file
+            }
+          }
+        }
+      }
+    };
+    await walk(rootDir);
+  };
+
+  await scanForRefLeaks(path.join(projectDir, 'public'));
+  await scanForRefLeaks(path.join(projectDir, 'dist'));
+
+  if (leaks.length > 0) {
+    leaks.sort();
+    checks.push({
+      id: 'refs-hygiene',
+      status: 'fail',
+      message: `Reference-photo files leaked into shippable output: ${leaks.join(', ')}. Keep references strictly inside .stageblock/refs/.`,
+    });
+  } else if (await exists(path.join(projectDir, '.stageblock', 'refs'))) {
+    const gitignorePath = path.join(projectDir, '.gitignore');
+    let ignored = false;
+    if (await exists(gitignorePath)) {
+      try {
+        const gi = await fs.readFile(gitignorePath, 'utf8');
+        ignored =
+          /^\s*(?:\*\*\/)?\.stageblock(?:\/refs)?\/?\s*$/m.test(gi) ||
+          /\.stageblock\/refs/.test(gi);
+      } catch {
+        ignored = false;
+      }
+    }
+    if (!ignored) {
+      checks.push({
+        id: 'refs-hygiene',
+        status: 'warn',
+        message:
+          '.stageblock/refs exists but is not ignored in .gitignore. Add ".stageblock/refs/" so reference photos are never committed.',
+      });
+    } else {
+      checks.push({
+        id: 'refs-hygiene',
+        status: 'pass',
+        message: 'Reference photos are confined to .stageblock/refs/ and ignored in .gitignore.',
       });
     }
   }

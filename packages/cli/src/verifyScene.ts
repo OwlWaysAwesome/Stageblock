@@ -14,6 +14,8 @@ export interface VerifySceneOptions {
   goldenPath?: string;
   /** When true, writes/updates `goldenPath` with the captured hero PNG and passes if audits pass. */
   updateGolden?: boolean;
+  /** When true alongside `updateGolden`, overwrites `goldenPath` even if live audits fail (default `false`). */
+  forceGolden?: boolean;
   /** Output directory for captures and diff heatmap (default `.stageblock/verify`). */
   outDir?: string;
   /** Minimum acceptable SSIM `[0..1]` against golden baseline (default `0.92`). */
@@ -32,6 +34,12 @@ export interface VerifySceneOptions {
   chromePath?: string;
   /** Initial settle wait in ms (default `800`). */
   waitMs?: number;
+  /** Optional `.stageblock/refs` directory forwarded to `inspectScene`. */
+  refsDir?: string;
+  /** When true in live-CDP mode, fail verification if `visualCheck.hardFlags` is non-empty. */
+  strictVisual?: boolean;
+  /** Suppress bottom-third flatness hard flag for intentional studio cyclorama scenes. */
+  isStudioScene?: boolean;
 }
 
 export interface VerifyCheckEntry {
@@ -103,7 +111,9 @@ export async function runVerifyScene(opts: VerifySceneOptions): Promise<VerifySc
       waitMs: opts.waitMs ?? 1500,
       chromePath: opts.chromePath,
       blueprintPath: opts.blueprintPath,
+      refsDir: opts.refsDir,
       autoZoomDefects: false,
+      ...(opts.isStudioScene !== undefined ? { isStudioScene: opts.isStudioScene } : {}),
     });
 
     heroPath = inspectRes.captures.find((c) => c.view === 'hero')?.path;
@@ -174,6 +184,20 @@ export async function runVerifyScene(opts: VerifySceneOptions): Promise<VerifySc
       });
     }
 
+    if (opts.strictVisual) {
+      const hardFlags = inspectRes.visualCheck?.hardFlags ?? [];
+      checks.push({
+        id: 'visual-slop',
+        pass: hardFlags.length === 0,
+        expected: '0 visual hard flags',
+        actual: `${hardFlags.length} hard flag(s)`,
+        message:
+          hardFlags.length === 0
+            ? 'Zero hard anti-slop visual flags'
+            : hardFlags.slice(0, 3).join('; '),
+      });
+    }
+
     if (opts.blueprintPath) {
       if (inspectRes.blueprintReport) {
         checks.push({
@@ -213,16 +237,27 @@ export async function runVerifyScene(opts: VerifySceneOptions): Promise<VerifySc
 
   if (goldenPath && heroPath) {
     if (opts.updateGolden) {
-      await fs.mkdir(path.dirname(goldenPath), { recursive: true });
-      await fs.copyFile(heroPath, goldenPath);
-      goldenUpdated = true;
-      checks.push({
-        id: 'golden-baseline',
-        pass: true,
-        expected: 'baseline written',
-        actual: goldenPath,
-        message: `Updated golden baseline at ${goldenPath}`,
-      });
+      const preGoldenAuditsPassed = checks.every((c) => c.pass);
+      if (!preGoldenAuditsPassed && !opts.forceGolden) {
+        checks.push({
+          id: 'golden-baseline',
+          pass: false,
+          expected: 'pre-golden audits pass before updating baseline',
+          actual: 'blocked (audits failed)',
+          message: `Refused to overwrite golden baseline at ${goldenPath} because pre-golden checks failed. Fix failures or pass --force-golden.`,
+        });
+      } else {
+        await fs.mkdir(path.dirname(goldenPath), { recursive: true });
+        await fs.copyFile(heroPath, goldenPath);
+        goldenUpdated = true;
+        checks.push({
+          id: 'golden-baseline',
+          pass: true,
+          expected: 'baseline written',
+          actual: goldenPath,
+          message: `Updated golden baseline at ${goldenPath}`,
+        });
+      }
     } else if (!(await pathExists(goldenPath))) {
       checks.push({
         id: 'golden-baseline',

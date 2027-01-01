@@ -9,6 +9,11 @@ import {
 } from './cache.js';
 import { sanitizeId } from './ingest.js';
 import { packPbr, type PackPbrOptions } from './packPbr.js';
+import {
+  assertSafeRemoteUrl,
+  readResponseBufferWithLimit,
+  shouldAttachEnvToken,
+} from './security.js';
 import type {
   AssetManifest,
   AssetTextureFormat,
@@ -439,8 +444,8 @@ async function requestNanoBananaImage(opts: {
   try {
     const isImagen = opts.model.toLowerCase().startsWith('imagen');
     const url = isImagen
-      ? `${opts.apiBaseUrl}/models/${encodeURIComponent(opts.model)}:predict?key=${encodeURIComponent(opts.apiKey)}`
-      : `${opts.apiBaseUrl}/models/${encodeURIComponent(opts.model)}:generateContent?key=${encodeURIComponent(opts.apiKey)}`;
+      ? `${opts.apiBaseUrl}/models/${encodeURIComponent(opts.model)}:predict`
+      : `${opts.apiBaseUrl}/models/${encodeURIComponent(opts.model)}:generateContent`;
 
     const body = isImagen
       ? {
@@ -456,7 +461,10 @@ async function requestNanoBananaImage(opts: {
 
     const res = await opts.fetchImpl(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': opts.apiKey,
+      },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -542,13 +550,27 @@ async function requestOpenAiImage(opts: {
       };
     }
     if (first?.url) {
+      assertSafeRemoteUrl(first.url, {
+        requireHttps: true,
+        allowLoopback: false,
+        allowPrivate: false,
+        label: 'OpenAI image URL',
+      });
       const imgRes = await opts.fetchImpl(first.url, { signal: controller.signal });
+      if (imgRes.url) {
+        assertSafeRemoteUrl(imgRes.url, {
+          requireHttps: true,
+          allowLoopback: false,
+          allowPrivate: false,
+          label: 'OpenAI image redirect URL',
+        });
+      }
       if (!imgRes.ok) {
         throw new Error(`Failed to fetch OpenAI generated image URL (HTTP ${imgRes.status}).`);
       }
       const ct = imgRes.headers.get('content-type') || 'image/png';
       return {
-        bytes: Buffer.from(await imgRes.arrayBuffer()),
+        bytes: await readResponseBufferWithLimit(imgRes, 50 * 1024 * 1024, 'OpenAI generated image'),
         mimeType: ct,
       };
     }
@@ -606,12 +628,12 @@ async function requestCustomHttpImage(opts: {
       contentType.startsWith('image/jpg') ||
       contentType.startsWith('image/webp')
     ) {
-      const arr = await res.arrayBuffer();
-      if (arr.byteLength === 0) {
+      const bytes = await readResponseBufferWithLimit(res, 50 * 1024 * 1024, 'HTTP image endpoint');
+      if (bytes.byteLength === 0) {
         throw new Error('HTTP image endpoint returned empty image payload.');
       }
       return {
-        bytes: Buffer.from(arr),
+        bytes,
         mimeType: contentType.split(';')[0].trim(),
       };
     }
@@ -700,9 +722,21 @@ export async function generatePbr(options: GeneratePbrOptions): Promise<Generate
     env.STAGEBLOCK_IMAGE_URL ??
     ''
   ).trim();
+  if (httpEndpoint) {
+    assertSafeRemoteUrl(httpEndpoint, {
+      requireHttps: false,
+      allowLoopback: true,
+      allowPrivate: true,
+      label: 'HTTP image endpoint',
+    });
+  }
+  const explicitHttpKey = requestedProvider === 'http' ? options.apiKey : undefined;
+  const allowEnvHttpToken = Boolean(
+    httpEndpoint && shouldAttachEnvToken(httpEndpoint, env.STAGEBLOCK_IMAGE_URL),
+  );
   const httpToken = (
-    (requestedProvider === 'http' ? options.apiKey : undefined) ??
-    env.STAGEBLOCK_IMAGE_TOKEN ??
+    explicitHttpKey ??
+    (allowEnvHttpToken ? env.STAGEBLOCK_IMAGE_TOKEN : undefined) ??
     ''
   ).trim();
 

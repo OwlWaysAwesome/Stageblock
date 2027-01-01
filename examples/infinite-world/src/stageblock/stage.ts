@@ -208,6 +208,10 @@ export interface StageHandle {
   renderHero(target?: THREE.WebGLRenderTarget | null, width?: number, height?: number): void;
   /** Deterministically step simulation & render a single frame at exact `timeSec` (pauses live `rAF` cleanly for headless cinema capture). */
   renderFrame(timeSec: number): void;
+  /** Scale live simulation playback speed in `[0, 4]` (e.g. `0.25` for slow-motion verification; default `1.0`). */
+  setTimeScale?(scale: number): void;
+  /** Return current live simulation playback scale (default `1.0`). */
+  getTimeScale?(): number;
   /** Register per-frame update callback; returns unsubscribe function. */
   onTick(fn: (dt: number, elapsed: number) => void): () => void;
   /** Override the main render hook (used by lens.ts when ?lens=sheet/clay/ortho is active). Pass null to restore default renderHero(). */
@@ -3216,6 +3220,18 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     }
   }
 
+  let timeScale = 1.0;
+  let simElapsedSec = 0;
+
+  function setTimeScale(scale: number): void {
+    if (!Number.isFinite(scale)) return;
+    timeScale = THREE.MathUtils.clamp(scale, 0, 4);
+  }
+
+  function getTimeScale(): number {
+    return timeScale;
+  }
+
   function tick(now: number): void {
     if (disposed) return;
     rafId = window.requestAnimationFrame(tick);
@@ -3229,8 +3245,10 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     lastTimestamp = now;
     recordFrameTiming(rawMs);
 
-    const dt = Math.min(Math.max(rawMs / 1000, 0), 0.1);
-    const elapsed = (now - startTimestamp) / 1000;
+    const rawDt = Math.min(Math.max(rawMs / 1000, 0), 0.1);
+    const dt = rawDt * timeScale;
+    simElapsedSec += dt;
+    const elapsed = simElapsedSec;
 
     if (opticalPass) {
       opticalPass.uniforms.uTime.value = elapsed;
@@ -3481,16 +3499,19 @@ export function createStage(opts: StageOptions = {}): StageHandle {
   if (!stageWindow.__stageblock) {
     stageWindow.__stageblock = {
       renderFrame,
+      setTimeScale,
       getStats: () => ({ ...stats }),
     };
   } else {
     stageWindow.__stageblock.renderFrame = renderFrame;
+    stageWindow.__stageblock.setTimeScale = setTimeScale;
   }
 
   function start(): void {
     if (disposed || rafId !== null) return;
     lastTimestamp = 0;
     startTimestamp = 0;
+    simElapsedSec = 0;
     lastManualTimeSec = null;
     recordedFrames = 0;
     frameWindowMs.length = 0;
@@ -3607,6 +3628,8 @@ export function createStage(opts: StageOptions = {}): StageHandle {
     setLutIntensity,
     renderHero,
     renderFrame,
+    setTimeScale,
+    getTimeScale,
     onTick,
     setRenderOverride,
     setCameraOverride,

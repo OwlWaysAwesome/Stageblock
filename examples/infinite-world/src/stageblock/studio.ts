@@ -404,7 +404,9 @@ export function attachDirectorStudio(
       head.style.cssText = 'display:flex;justify-content:space-between;margin-bottom:2px;font-size:11px;color:#cbd5e1;';
       const valSpan = document.createElement('span');
       valSpan.textContent = String(round3(initial));
-      head.innerHTML = `<span>${label}</span>`;
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = label;
+      head.appendChild(labelSpan);
       head.appendChild(valSpan);
       const input = document.createElement('input');
       input.type = 'range';

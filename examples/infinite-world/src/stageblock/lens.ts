@@ -284,6 +284,7 @@ export interface StageblockGlobalAPI {
   resetView?: () => void;
   getSceneBounds?: () => SceneBoundsSummary;
   renderFrame?: (timeSec: number) => void;
+  setTimeScale?: (scale: number) => void;
   // v3.0 live bridge methods
   getSceneGraph?: () => SceneGraphSummary;
   patch?: (delta: StageblockLivePatch) => PatchApplyResult;
@@ -2459,23 +2460,49 @@ export function attachDirectorLens(
     const s = stage.stats;
     const perfWarnings = computePerfWarnings(s);
     const auditColor = cachedFloatCount === 0 && cachedOverlapCount === 0 ? '#4ade80' : '#fbbf24';
-    const perfWarnHtml =
-      perfWarnings.length > 0
-        ? ` <span style="opacity:0.45">|</span> <span style="color:#fbbf24" title="${perfWarnings.join(' ; ')}">${perfWarnings.length} perf warn</span>`
-        : '';
-    const gpuHtml =
-      s.gpuRenderMs !== null
-        ? ` <span style="opacity:0.45">|</span> GPU ${s.gpuRenderMs.toFixed(1)}ms`
-        : '';
-    hudMetricsSpan.innerHTML =
-      `<span>${s.avgFps.toFixed(1)} FPS</span>` +
-      ` <span style="opacity:0.45">|</span> rAF ${s.rafFrameMs.toFixed(1)}ms` +
-      ` <span style="opacity:0.45">|</span> CPU ${s.cpuRenderMs.toFixed(1)}ms` +
-      gpuHtml +
-      ` <span style="opacity:0.45">|</span> ${s.drawCalls} calls (${s.passes} passes)` +
-      ` <span style="opacity:0.45">|</span> ${formatTris(s.triangles)} tris` +
-      ` <span style="opacity:0.45">|</span> <span style="color:${auditColor}">Audit: ${cachedFloatCount} float, ${cachedOverlapCount} overlap</span>` +
-      perfWarnHtml;
+    const metricsEl = hudMetricsSpan;
+    if (typeof metricsEl.replaceChildren === 'function') {
+      metricsEl.replaceChildren();
+    } else {
+      metricsEl.textContent = '';
+    }
+    const appendSpan = (text: string, css?: string, title?: string): void => {
+      const span = document.createElement('span');
+      span.textContent = text;
+      if (css) span.style.cssText = css;
+      if (title !== undefined) span.setAttribute('title', title);
+      metricsEl.appendChild(span);
+    };
+    const appendSep = (): void => {
+      appendSpan(' | ', 'opacity:0.45');
+    };
+
+    appendSpan(`${s.avgFps.toFixed(1)} FPS`);
+    appendSep();
+    appendSpan(`rAF ${s.rafFrameMs.toFixed(1)}ms`);
+    appendSep();
+    appendSpan(`CPU ${s.cpuRenderMs.toFixed(1)}ms`);
+    if (s.gpuRenderMs !== null) {
+      appendSep();
+      appendSpan(`GPU ${s.gpuRenderMs.toFixed(1)}ms`);
+    }
+    appendSep();
+    appendSpan(`${s.drawCalls} calls (${s.passes} passes)`);
+    appendSep();
+    appendSpan(`${formatTris(s.triangles)} tris`);
+    appendSep();
+    appendSpan(
+      `Audit: ${cachedFloatCount} float, ${cachedOverlapCount} overlap`,
+      `color:${auditColor}`,
+    );
+    if (perfWarnings.length > 0) {
+      appendSep();
+      appendSpan(
+        `${perfWarnings.length} perf warn`,
+        'color:#fbbf24',
+        perfWarnings.join(' ; '),
+      );
+    }
 
     if (activeMode) {
       const sectionSuffix =
@@ -4891,6 +4918,7 @@ export function attachDirectorLens(
     resetView,
     getSceneBounds,
     renderFrame: (timeSec: number) => stage.renderFrame(timeSec),
+    setTimeScale: (scale: number) => stage.setTimeScale?.(scale),
     getSceneGraph,
     patch,
     pick,

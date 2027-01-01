@@ -5,9 +5,11 @@ import { ensureBasisTranscoder } from './ktx2.js';
 import { runPlanWorld } from './planWorld.js';
 import { CLI_VERSION, LAYOUT_SEMVER_RANGE } from './version.js';
 import type {
+  CameraFramingPreset,
   CreateProjectResult,
   CreateTemplate,
   QualityProfile,
+  WorldDials,
 } from './types.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -91,6 +93,12 @@ export interface CreateProjectOptions {
   profile?: QualityProfile;
   /** Explicit world theme/kind requested by the user. When provided, predefined starter meshes are omitted unless `includeStarterMeshes: true` is explicitly passed. */
   world?: string;
+  /** Optional art-direction preset ID passed to `stageblock plan` when `world` is provided. */
+  direction?: string;
+  /** Optional expressive dials (`realism`, `density`, `life` in 1..10) passed to `stageblock plan`. */
+  dials?: Partial<WorldDials>;
+  /** Optional camera framing preset passed to `stageblock plan`. */
+  cameraFraming?: CameraFramingPreset;
   /** Whether to populate `src/main.ts` with predefined starter meshes. Defaults to `false` when `world` is provided or `template === 'blank'`, and `true` otherwise. */
   includeStarterMeshes?: boolean;
   installSkill?: boolean;
@@ -851,6 +859,18 @@ export async function createProject(options: CreateProjectOptions): Promise<Crea
     },
   };
 
+  const gitignorePath = path.join(projectDir, '.gitignore');
+  const writeGitignore = force || !(await exists(gitignorePath));
+  const defaultGitignore = [
+    'node_modules/',
+    'dist/',
+    '.stageblock/refs/',
+    '.stageblock/inspect/',
+    '.stageblock/verify/',
+    '*.local',
+    '',
+  ].join('\n');
+
   await Promise.all([
     fs.writeFile(pkgPath, JSON.stringify(pkgJson, null, 2) + '\n', 'utf8'),
     fs.writeFile(path.join(projectDir, 'tsconfig.json'), STARTER_TSCONFIG, 'utf8'),
@@ -861,6 +881,7 @@ export async function createProject(options: CreateProjectOptions): Promise<Crea
       'utf8',
     ),
     fs.writeFile(path.join(projectDir, 'vite.config.ts'), DEFAULT_VITE_CONFIG, 'utf8'),
+    ...(writeGitignore ? [fs.writeFile(gitignorePath, defaultGitignore, 'utf8')] : []),
   ]);
 
   const initRes = await initProject({
@@ -882,7 +903,14 @@ export async function createProject(options: CreateProjectOptions): Promise<Crea
 
   let blueprintPath: string | undefined;
   if (world) {
-    const planRes = await runPlanWorld({ world, dir: projectDir, write: true });
+    const planRes = await runPlanWorld({
+      world,
+      dir: projectDir,
+      write: true,
+      direction: options.direction,
+      dials: options.dials,
+      cameraFraming: options.cameraFraming,
+    });
     blueprintPath = planRes.writtenPath;
   }
 

@@ -3,6 +3,11 @@ import {
   MODEL_PROVIDERS,
   type ModelProviderName,
 } from './types.js';
+import {
+  assertSafeRemoteUrl,
+  readResponseBufferWithLimit,
+  stripUrlQuery,
+} from './security.js';
 import { CLI_VERSION } from './version.js';
 
 export type { ModelProviderName };
@@ -181,6 +186,13 @@ async function downloadPreSignedModel(
   runtime: ModelProviderRuntime,
   fallbackExt: '.glb' | '.gltf' = '.glb',
 ): Promise<{ buffer: Buffer; modelExt: '.glb' | '.gltf' }> {
+  assertSafeRemoteUrl(url, {
+    requireHttps: true,
+    allowLoopback: true,
+    allowPrivate: false,
+    label: 'Pre-signed model URL',
+  });
+  const safeUrl = stripUrlQuery(url);
   // Never attach Authorization headers when downloading pre-signed CDN model URLs.
   const res = await fetchWithTimeout(
     runtime.fetchImpl,
@@ -199,14 +211,13 @@ async function downloadPreSignedModel(
   if (!res.ok) {
     const detail = await readResponseErrorText(res);
     throw new Error(
-      `Provider "${provider}" failed to download model from ${url} (${res.status}): ${detail}`,
+      `Provider "${provider}" failed to download model from ${safeUrl} (${res.status}): ${detail}`,
     );
   }
 
-  const arrBuf = await res.arrayBuffer();
-  const buffer = Buffer.from(arrBuf);
+  const buffer = await readResponseBufferWithLimit(res, 250 * 1024 * 1024, 'model download');
   if (buffer.length === 0) {
-    throw new Error(`Provider "${provider}" downloaded an empty model buffer from ${url}.`);
+    throw new Error(`Provider "${provider}" downloaded an empty model buffer from ${safeUrl}.`);
   }
 
   const modelExt = inferModelExtension(url, buffer, fallbackExt);

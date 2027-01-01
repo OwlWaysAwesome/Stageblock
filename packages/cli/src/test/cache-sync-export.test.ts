@@ -518,7 +518,7 @@ describe('exportProject()', () => {
       );
       await fs.writeFile(
         path.join(projectDir, 'stageblock.json'),
-        JSON.stringify({ version: '3.0.0', blocksDir: 'src/stageblock', profile: 'web' }, null, 2),
+        JSON.stringify({ version: '3.2.0', blocksDir: 'src/stageblock', profile: 'web' }, null, 2),
         'utf8',
       );
 

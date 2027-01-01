@@ -1,4 +1,5 @@
 import sharp from 'sharp';
+import { assertSafeRemoteUrl, shouldAttachEnvToken } from './security.js';
 import type { PbrInferenceMode } from './types.js';
 
 export type PbrInferenceSource = 'remote' | 'local-fallback';
@@ -500,8 +501,23 @@ function resolveInferenceConfig(ctx: PbrInferenceContext = {}): {
 
   const rawUrl = (ctx.inferenceUrl ?? env.STAGEBLOCK_PBR_INFERENCE_URL ?? '').trim();
   const endpoint = rawUrl ? rawUrl.replace(/\/+$/, '') : undefined;
+  if (endpoint) {
+    assertSafeRemoteUrl(endpoint, {
+      requireHttps: false,
+      allowLoopback: true,
+      allowPrivate: true,
+      label: 'PBR inference URL',
+    });
+  }
 
-  const rawToken = (ctx.token ?? env.STAGEBLOCK_PBR_INFERENCE_TOKEN ?? '').trim();
+  const allowEnvToken = Boolean(
+    endpoint && shouldAttachEnvToken(endpoint, env.STAGEBLOCK_PBR_INFERENCE_URL),
+  );
+  const rawToken = (
+    ctx.token ??
+    (allowEnvToken ? env.STAGEBLOCK_PBR_INFERENCE_TOKEN : undefined) ??
+    ''
+  ).trim();
   const token = rawToken || undefined;
 
   let timeoutMs = DEFAULT_INFERENCE_TIMEOUT_MS;

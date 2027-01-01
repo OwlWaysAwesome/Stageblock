@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
+import { assertContainedPath, isLoopbackHostname } from './security.js';
 
 export interface PreviewServerOptions {
   /** Target `.stageblock.json`, `.glb`/`.gltf`, built `dist/` folder, or Stageblock project dir. */
@@ -43,7 +44,12 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 function buildAutoViewerHtml(kind: 'scene-spec' | 'glb-model', filename: string): string {
-  const safeName = filename.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const safeName = filename
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -373,6 +379,25 @@ export async function startPreviewServer(opts: PreviewServerOptions): Promise<Pr
   };
 
   const server = http.createServer(async (req, res) => {
+    if (isLoopbackHostname(host)) {
+      const rawHostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+      if (rawHostHeader) {
+        let reqHostname = rawHostHeader;
+        if (reqHostname.startsWith('[')) {
+          const closeIdx = reqHostname.indexOf(']');
+          reqHostname = closeIdx !== -1 ? reqHostname.slice(0, closeIdx + 1) : reqHostname;
+        } else {
+          const colonIdx = reqHostname.indexOf(':');
+          if (colonIdx !== -1) reqHostname = reqHostname.slice(0, colonIdx);
+        }
+        if (!isLoopbackHostname(reqHostname)) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Forbidden: Host header must be a loopback address.');
+          return;
+        }
+      }
+    }
+
     let pathname: string;
     try {
       const urlObj = new URL(req.url ?? '/', `http://${host}`);
@@ -385,19 +410,26 @@ export async function startPreviewServer(opts: PreviewServerOptions): Promise<Pr
 
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
     const isPatchEndpoint = pathname === '/__stageblock/patch';
+    const isEventsEndpoint = pathname === '/__stageblock/events';
 
-    if (isPatchEndpoint) {
+    if (isPatchEndpoint || isEventsEndpoint) {
       if (origin && !isLoopbackOrigin(origin)) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 'ERROR', error: 'Cross-origin patch requests are restricted to loopback origins.' }));
+        res.end(
+          JSON.stringify({
+            status: 'ERROR',
+            error: 'Cross-origin requests are restricted to loopback origins.',
+          }),
+        );
         return;
       }
       if (origin) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
       }
-    } else {
-      res.setHeader('Access-Control-Allow-Origin', '*');
+    } else if (origin && isLoopbackOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
@@ -408,7 +440,7 @@ export async function startPreviewServer(opts: PreviewServerOptions): Promise<Pr
     }
 
     // Zero-reload SSE hot-patch stream for human + AI agent real-time co-editing
-    if (req.method === 'GET' && pathname === '/__stageblock/events') {
+    if (req.method === 'GET' && isEventsEndpoint) {
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
@@ -484,9 +516,27 @@ export async function startPreviewServer(opts: PreviewServerOptions): Promise<Pr
       return;
     }
 
+    let safeResolved: string;
     try {
-      const data = await fs.readFile(resolved);
-      const ext = path.extname(resolved).toLowerCase();
+      safeResolved = await assertContainedPath(rootResolved, resolved, {
+        allowEqual: false,
+        label: 'Preview asset',
+      });
+    } catch {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+
+    try {
+      const st = await fs.stat(safeResolved);
+      if (!st.isFile()) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      const data = await fs.readFile(safeResolved);
+      const ext = path.extname(safeResolved).toLowerCase();
       res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream' });
       res.end(data);
     } catch {

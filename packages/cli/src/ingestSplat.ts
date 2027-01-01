@@ -81,11 +81,15 @@ function shDimForDegree(degree: number): number {
   return 0;
 }
 
+const MAX_SPZ_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
+
 /**
  * Decodes a Niantic open-standard `.spz` (v2 or v3, gzipped or raw) buffer into `SplatCloudData`.
  */
 export function parseSpzBuffer(input: Uint8Array): SplatCloudData {
-  const raw = isGzipped(input) ? new Uint8Array(zlib.gunzipSync(input)) : input;
+  const raw = isGzipped(input)
+    ? new Uint8Array(zlib.gunzipSync(input, { maxOutputLength: MAX_SPZ_DECOMPRESSED_BYTES }))
+    : input;
   if (raw.byteLength < 16) {
     throw new Error(`Invalid .spz buffer: truncated header (${raw.byteLength} bytes).`);
   }
@@ -104,7 +108,10 @@ export function parseSpzBuffer(input: Uint8Array): SplatCloudData {
   const count = dv.getUint32(8, true);
   const shDegree = dv.getUint8(12);
   const fractionalBits = dv.getUint8(13);
-  const scaleInv = 1 / (1 << fractionalBits);
+  if (fractionalBits > 24) {
+    throw new Error(`Invalid .spz fractionalBits ${fractionalBits} (expected 0..24).`);
+  }
+  const scaleInv = Math.pow(2, -fractionalBits);
 
   const rotBytesPerPoint = version === 2 ? 3 : 4;
   const shDim = shDimForDegree(shDegree);

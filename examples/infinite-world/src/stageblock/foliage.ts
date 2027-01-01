@@ -38,9 +38,21 @@ export interface FoliageCardOptions {
   translucency?: number;
   /** Coupled sun direction vector for backlit leaf translucency. */
   sunDirection?: THREE.Vector3;
+  /** Optional `PhysicalSkyHandle` (or compatible object) whose `sunDirection` is bound live. */
+  sky?: { sunDirection: THREE.Vector3; sunLight?: { color: THREE.Color } };
   /** Coupled sun tint for backlit leaf translucency (default `'#ffdfa8'`). */
   sunColor?: THREE.ColorRepresentation;
+  /** Route backlit translucency through shadow-attenuated `RE_Direct` so shadows kill phantom glow (default `true`). */
+  shadowMaskedTranslucency?: boolean;
+  /** Multiplier for indirect sky specular sheen on matte foliage (`[0..1]`, default `0.22`). */
+  skySheen?: number;
 }
+
+const DEFAULT_SKY_SUN_DIR = new THREE.Vector3(
+  Math.sin(THREE.MathUtils.degToRad(66)) * Math.cos(THREE.MathUtils.degToRad(9.5)),
+  Math.sin(THREE.MathUtils.degToRad(9.5)),
+  Math.cos(THREE.MathUtils.degToRad(66)) * Math.cos(THREE.MathUtils.degToRad(9.5)),
+).normalize();
 
 export interface FoliageCardHandle {
   mesh: THREE.Mesh | THREE.InstancedMesh;
@@ -156,13 +168,16 @@ function attachWindSwayShader(
     uSbTranslucency?: { value: number };
     uSbSunDir?: { value: THREE.Vector3 };
     uSbSunColor?: { value: THREE.Color };
+    uSbSkySheen?: { value: number };
   },
   height: number,
   tag: string,
   preserveBackfaceHemisphereNormal: boolean,
+  shadowMaskedTranslucency = true,
 ): void {
   const invHeight = 1.0 / Math.max(0.1, height);
-  appendShaderHook(mat, `sb_foliage_wind_v3_${tag}`, (shader) => {
+  const modeTag = shadowMaskedTranslucency ? 'sm' : 'em';
+  appendShaderHook(mat, `sb_foliage_wind_v32_${modeTag}_${tag}`, (shader) => {
     shader.uniforms.uSbWindTime = uniforms.uSbWindTime;
     shader.uniforms.uSbWindStrength = uniforms.uSbWindStrength;
     shader.uniforms.uSbWindSpeed = uniforms.uSbWindSpeed;
@@ -171,6 +186,7 @@ function attachWindSwayShader(
     if (uniforms.uSbTranslucency) shader.uniforms.uSbTranslucency = uniforms.uSbTranslucency;
     if (uniforms.uSbSunDir) shader.uniforms.uSbSunDir = uniforms.uSbSunDir;
     if (uniforms.uSbSunColor) shader.uniforms.uSbSunColor = uniforms.uSbSunColor;
+    if (uniforms.uSbSkySheen) shader.uniforms.uSbSkySheen = uniforms.uSbSkySheen;
 
     const needWorldPos = Boolean(uniforms.uSbTranslucency);
 
@@ -226,6 +242,7 @@ function attachWindSwayShader(
           varying float vSbCardHeightT;
           ${needWorldPos ? 'varying vec3 vSbCardWorldPos;' : ''}
           ${uniforms.uSbRootAo ? 'uniform float uSbRootAo;' : ''}
+          ${uniforms.uSbSkySheen ? 'uniform float uSbSkySheen;' : ''}
           ${
             uniforms.uSbTranslucency
               ? 'uniform float uSbTranslucency;\nuniform vec3 uSbSunDir;\nuniform vec3 uSbSunColor;'
@@ -250,16 +267,44 @@ function attachWindSwayShader(
       }
 
       if (uniforms.uSbTranslucency) {
+        if (shadowMaskedTranslucency) {
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <lights_physical_pars_fragment>',
+            `#include <lights_physical_pars_fragment>
+            void sbRE_Direct_Card( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+              RE_Direct_Physical( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+              if ( uSbTranslucency > 0.001 ) {
+                vec3 sbSunW = normalize( uSbSunDir );
+                vec3 sbSunV = normalize( ( viewMatrix * vec4( sbSunW, 0.0 ) ).xyz );
+                float sbIsSun = smoothstep( 0.80, 0.96, dot( directLight.direction, sbSunV ) );
+                float sbSunUp = smoothstep( -0.04, 0.20, sbSunW.y );
+                float sbBack = pow( clamp( dot( geometryViewDir, -directLight.direction ), 0.0, 1.0 ), 3.2 ) * ( 0.3 + 0.7 * vSbCardHeightT );
+                reflectedLight.directDiffuse += material.diffuseColor * directLight.color * ( 0.318309886 * sbBack * uSbTranslucency * sbSunUp * sbIsSun );
+              }
+            }
+            #undef RE_Direct
+            #define RE_Direct sbRE_Direct_Card`,
+          );
+        } else {
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <emissivemap_fragment>',
+            `#include <emissivemap_fragment>
+            if (uSbTranslucency > 0.001) {
+              vec3 sbV = normalize(cameraPosition - vSbCardWorldPos);
+              vec3 sbL = normalize(uSbSunDir);
+              float sbSunUp = smoothstep(-0.04, 0.20, sbL.y);
+              float sbBack = pow(clamp(dot(-sbV, sbL), 0.0, 1.0), 3.2) * (0.3 + 0.7 * vSbCardHeightT);
+              totalEmissiveRadiance += diffuseColor.rgb * uSbSunColor * sbBack * uSbTranslucency * sbSunUp;
+            }`,
+          );
+        }
+      }
+
+      if (uniforms.uSbSkySheen) {
         shader.fragmentShader = shader.fragmentShader.replace(
-          '#include <emissivemap_fragment>',
-          `#include <emissivemap_fragment>
-          if (uSbTranslucency > 0.001) {
-            vec3 sbV = normalize(cameraPosition - vSbCardWorldPos);
-            vec3 sbL = normalize(uSbSunDir);
-            float sbSunUp = smoothstep(-0.04, 0.20, sbL.y);
-            float sbBack = pow(clamp(dot(-sbV, sbL), 0.0, 1.0), 3.2) * (0.3 + 0.7 * vSbCardHeightT);
-            totalEmissiveRadiance += diffuseColor.rgb * uSbSunColor * sbBack * uSbTranslucency * sbSunUp;
-          }`,
+          '#include <lights_fragment_end>',
+          `#include <lights_fragment_end>
+          reflectedLight.indirectSpecular *= uSbSkySheen;`,
         );
       }
     }
@@ -322,6 +367,7 @@ export function createFoliageCards(options: FoliageCardOptions): FoliageCardHand
   const geometry = mergeSimpleBufferGeometries(parts);
   for (const p of parts) p.dispose();
 
+  const shadowMasked = options.shadowMaskedTranslucency !== false;
   const windUniforms = {
     uSbWindTime: { value: 0 },
     uSbWindStrength: { value: Math.max(0, options.windStrength ?? 0.04) },
@@ -329,9 +375,17 @@ export function createFoliageCards(options: FoliageCardOptions): FoliageCardHand
     uSbRootAo: { value: THREE.MathUtils.clamp(options.rootAo ?? 0.52, 0, 0.85) },
     uSbTranslucency: { value: THREE.MathUtils.clamp(options.translucency ?? 0.36, 0, 2) },
     uSbSunDir: {
-      value: (options.sunDirection ?? new THREE.Vector3(0.5, 0.35, 0.75)).clone().normalize(),
+      value: options.sky?.sunDirection ?? options.sunDirection ?? DEFAULT_SKY_SUN_DIR.clone(),
     },
-    uSbSunColor: { value: new THREE.Color(options.sunColor ?? '#ffdfa8') },
+    uSbSunColor: {
+      value:
+        options.sunColor !== undefined
+          ? new THREE.Color(options.sunColor)
+          : options.sky?.sunLight?.color
+            ? options.sky.sunLight.color.clone()
+            : new THREE.Color('#ffdfa8'),
+    },
+    uSbSkySheen: { value: THREE.MathUtils.clamp(options.skySheen ?? 0.22, 0, 1) },
   };
 
   const material = new THREE.MeshStandardMaterial({
@@ -343,7 +397,7 @@ export function createFoliageCards(options: FoliageCardOptions): FoliageCardHand
     metalness: 0.0,
     transparent: false,
   });
-  attachWindSwayShader(material, windUniforms, height, 'std', true);
+  attachWindSwayShader(material, windUniforms, height, 'std', true, shadowMasked);
 
   const customDepthMaterial = new THREE.MeshDepthMaterial({
     depthPacking: THREE.RGBADepthPacking,
@@ -351,7 +405,7 @@ export function createFoliageCards(options: FoliageCardOptions): FoliageCardHand
     alphaTest,
     side: THREE.DoubleSide,
   });
-  attachWindSwayShader(customDepthMaterial, windUniforms, height, 'depth', false);
+  attachWindSwayShader(customDepthMaterial, windUniforms, height, 'depth', false, shadowMasked);
 
   const castShadow = options.castShadow ?? false;
   const receiveShadow = options.receiveShadow ?? true;
@@ -389,8 +443,9 @@ export function createFoliageCards(options: FoliageCardOptions): FoliageCardHand
     update(dt: number, elapsed?: number) {
       simTime = elapsed !== undefined && elapsed > 0 ? elapsed : simTime + dt;
       windUniforms.uSbWindTime.value = simTime;
-      if (options.sunDirection) {
-        windUniforms.uSbSunDir.value.copy(options.sunDirection).normalize();
+      const srcSun = options.sky?.sunDirection ?? options.sunDirection;
+      if (srcSun && windUniforms.uSbSunDir.value !== srcSun) {
+        windUniforms.uSbSunDir.value.copy(srcSun).normalize();
       }
     },
     dispose() {
@@ -434,6 +489,8 @@ export interface ProceduralGrassFieldOptions {
   sunSpecular?: number;
   /** Coupled sun direction vector for golden backlit rim glow. */
   sunDirection?: THREE.Vector3;
+  /** Optional `PhysicalSkyHandle` (or compatible object) whose `sunDirection` is bound live. */
+  sky?: { sunDirection: THREE.Vector3; sunLight?: { color: THREE.Color } };
   /** Coupled sun color for backlit translucency (default `'#ffc978'`). */
   sunColor?: THREE.ColorRepresentation;
   /** Traveling wind gust sway amplitude in meters (default `0.06`). */
@@ -450,6 +507,12 @@ export interface ProceduralGrassFieldOptions {
   castShadow?: boolean;
   /** Receive scene shadows (default `true`). */
   receiveShadow?: boolean;
+  /** Route backlit translucency & grazing sheen through shadow-attenuated `RE_Direct` (default `true`). */
+  shadowMaskedTranslucency?: boolean;
+  /** Multiplier for indirect sky specular sheen on grass blades (`[0..1]`, default `0.22`). */
+  skySheen?: number;
+  /** Tip-to-root self-shadow attenuation of direct sunlight near blade roots (`[0..0.8]`, default `0.28`). */
+  cropDepthFade?: number;
   name?: string;
 }
 
@@ -578,6 +641,7 @@ export function createProceduralGrassField(
     seed,
   );
 
+  const shadowMasked = options.shadowMaskedTranslucency !== false;
   const grassUniforms = {
     uSbGrassTime: { value: 0 },
     uSbGrassWindStrength: { value: Math.max(0, options.windStrength ?? 0.06) },
@@ -589,9 +653,18 @@ export function createProceduralGrassField(
     uSbGrassSpecular: { value: THREE.MathUtils.clamp(options.sunSpecular ?? 0.48, 0, 2.0) },
     uSbGrassMaxDist: { value: Math.max(12.0, options.maxDist ?? 72.0) },
     uSbGrassSunDir: {
-      value: (options.sunDirection ?? new THREE.Vector3(0.5, 0.35, 0.75)).clone().normalize(),
+      value: options.sky?.sunDirection ?? options.sunDirection ?? DEFAULT_SKY_SUN_DIR.clone(),
     },
-    uSbGrassSunColor: { value: new THREE.Color(options.sunColor ?? '#ffc978') },
+    uSbGrassSunColor: {
+      value:
+        options.sunColor !== undefined
+          ? new THREE.Color(options.sunColor)
+          : options.sky?.sunLight?.color
+            ? options.sky.sunLight.color.clone()
+            : new THREE.Color('#ffc978'),
+    },
+    uSbGrassSkySheen: { value: THREE.MathUtils.clamp(options.skySheen ?? 0.22, 0, 1) },
+    uSbGrassDepthFade: { value: THREE.MathUtils.clamp(options.cropDepthFade ?? 0.28, 0, 0.8) },
   };
 
   const material = new THREE.MeshStandardMaterial({
@@ -602,7 +675,7 @@ export function createProceduralGrassField(
     side: THREE.DoubleSide,
   });
 
-  appendShaderHook(material, 'sb_3d_grass_field_v1', (shader) => {
+  appendShaderHook(material, `sb_3d_grass_field_v32_${shadowMasked ? 'sm' : 'em'}`, (shader) => {
     Object.assign(shader.uniforms, grassUniforms);
 
     shader.vertexShader = shader.vertexShader
@@ -665,6 +738,8 @@ export function createProceduralGrassField(
         uniform float uSbGrassSpecular;
         uniform vec3 uSbGrassSunDir;
         uniform vec3 uSbGrassSunColor;
+        uniform float uSbGrassSkySheen;
+        uniform float uSbGrassDepthFade;
         varying float vSbBladeT;
         varying float vSbBladeEdge;
         varying float vSbBladeDetailW;
@@ -689,8 +764,38 @@ export function createProceduralGrassField(
         #if defined( DOUBLE_SIDED ) && !defined( FLAT_SHADED )
           normal = normalize( vNormal );
         #endif`,
-      )
-      .replace(
+      );
+
+    if (shadowMasked) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <lights_physical_pars_fragment>',
+        `#include <lights_physical_pars_fragment>
+        void sbRE_Direct_Grass( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+          RE_Direct_Physical( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+          if ( uSbGrassTranslucency > 0.001 || uSbGrassSpecular > 0.001 ) {
+            vec3 sbSunW = normalize( uSbGrassSunDir );
+            vec3 sbSunViewDir = normalize( ( viewMatrix * vec4( sbSunW, 0.0 ) ).xyz );
+            float sbIsSun = smoothstep( 0.80, 0.96, dot( directLight.direction, sbSunViewDir ) );
+            if ( sbIsSun > 0.001 ) {
+              float sbSunUp = smoothstep( -0.04, 0.18, sbSunW.y );
+              float sbThrough = pow( clamp( dot( geometryViewDir, -directLight.direction ), 0.0, 1.0 ), 3.0 );
+              float sbBack = clamp( dot( geometryNormal, directLight.direction ) * -0.7 + 0.3, 0.0, 1.0 );
+              float sbRim = pow( vSbBladeT, 1.35 );
+              float sbDepth = mix( 1.0 - uSbGrassDepthFade, 1.0, vSbBladeT );
+              vec3 sbLightArriving = directLight.color * ( 0.318309886 * sbIsSun * sbSunUp * sbDepth );
+              reflectedLight.directDiffuse += material.diffuseColor * sbLightArriving * ( sbThrough * 1.25 + sbBack * 0.22 ) * sbRim * uSbGrassTranslucency;
+              vec3 sbH = normalize( directLight.direction + geometryViewDir );
+              vec3 sbUpView = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz );
+              float sbSpecSheen = pow( clamp( dot( sbUpView, sbH ), 0.0, 1.0 ), 10.0 ) * pow( vSbBladeT, 1.6 );
+              reflectedLight.directDiffuse += sbLightArriving * ( sbSpecSheen * 0.65 ) * uSbGrassSpecular;
+            }
+          }
+        }
+        #undef RE_Direct
+        #define RE_Direct sbRE_Direct_Grass`,
+      );
+    } else {
+      shader.fragmentShader = shader.fragmentShader.replace(
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
         if (uSbGrassTranslucency > 0.001 || uSbGrassSpecular > 0.001) {
@@ -706,6 +811,13 @@ export function createProceduralGrassField(
           totalEmissiveRadiance += uSbGrassSunColor * (sbSpecSheen * 0.65) * uSbGrassSpecular * sbSunUp;
         }`,
       );
+    }
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <lights_fragment_end>',
+      `#include <lights_fragment_end>
+      reflectedLight.indirectSpecular *= uSbGrassSkySheen;`,
+    );
   });
 
   const count = Math.max(1, options.instances.length);
@@ -741,11 +853,15 @@ export function createProceduralGrassField(
     update(dt: number, elapsed?: number) {
       simTime = elapsed !== undefined && elapsed > 0 ? elapsed : simTime + dt;
       grassUniforms.uSbGrassTime.value = simTime;
-      if (options.sunDirection) {
-        grassUniforms.uSbGrassSunDir.value.copy(options.sunDirection).normalize();
+      const srcSun = options.sky?.sunDirection ?? options.sunDirection;
+      if (srcSun && grassUniforms.uSbGrassSunDir.value !== srcSun) {
+        grassUniforms.uSbGrassSunDir.value.copy(srcSun).normalize();
       }
     },
     setSunDirection(dir: THREE.Vector3, color?: THREE.ColorRepresentation) {
+      if (grassUniforms.uSbGrassSunDir.value === options.sky?.sunDirection || grassUniforms.uSbGrassSunDir.value === options.sunDirection) {
+        grassUniforms.uSbGrassSunDir.value = new THREE.Vector3();
+      }
       grassUniforms.uSbGrassSunDir.value.copy(dir).normalize();
       if (color !== undefined) {
         grassUniforms.uSbGrassSunColor.value.set(color);
@@ -787,6 +903,8 @@ export interface VolumetricFoliageOptions {
   translucency?: number;
   /** Coupled sun direction vector (e.g. `rig.sunDirection` or `sky.sunDirection`). */
   sunDirection?: THREE.Vector3;
+  /** Optional `PhysicalSkyHandle` (or compatible object) whose `sunDirection` is bound live. */
+  sky?: { sunDirection: THREE.Vector3; sunLight?: { color: THREE.Color } };
   /** Coupled sunlight tint for backlit foliage glow (default `#ffe6b3`). */
   sunColor?: THREE.ColorRepresentation;
   /** Tip wind sway amplitude in meters (`0` disables sway; default `0.06`). */
@@ -803,6 +921,10 @@ export interface VolumetricFoliageOptions {
   seed?: number;
   castShadow?: boolean;
   receiveShadow?: boolean;
+  /** Route backlit translucency through shadow-attenuated `RE_Direct` (default `true`). */
+  shadowMaskedTranslucency?: boolean;
+  /** Multiplier for indirect sky specular sheen on volumetric foliage (`[0..1]`, default `0.22`). */
+  skySheen?: number;
   textureLoader?: THREE.TextureLoader;
 }
 
@@ -1010,16 +1132,25 @@ export function createVolumetricFoliage(
       ? buildVolumetricCypressGeometry(height, radius, seed)
       : buildVolumetricBroadleafGeometry(height, radius, seed);
 
+  const shadowMasked = options.shadowMaskedTranslucency !== false;
   const volUniforms = {
     uSbVolTime: { value: 0 },
     uSbVolWindStrength: { value: Math.max(0, options.windStrength ?? 0.06) },
     uSbVolWindSpeed: { value: Math.max(0.1, options.windSpeed ?? 1.35) },
     uSbVolTriScale: { value: triplanarScale },
     uSbVolSunDir: {
-      value: (options.sunDirection ?? new THREE.Vector3(0.5, 0.45, 0.7)).clone().normalize(),
+      value: options.sky?.sunDirection ?? options.sunDirection ?? DEFAULT_SKY_SUN_DIR.clone(),
     },
-    uSbVolSunColor: { value: new THREE.Color(options.sunColor ?? '#ffe6b3') },
+    uSbVolSunColor: {
+      value:
+        options.sunColor !== undefined
+          ? new THREE.Color(options.sunColor)
+          : options.sky?.sunLight?.color
+            ? options.sky.sunLight.color.clone()
+            : new THREE.Color('#ffe6b3'),
+    },
     uSbVolTranslucency: { value: translucency },
+    uSbVolSkySheen: { value: THREE.MathUtils.clamp(options.skySheen ?? 0.22, 0, 1) },
   };
 
   const material = new THREE.MeshStandardMaterial({
@@ -1036,7 +1167,7 @@ export function createVolumetricFoliage(
   });
 
   const invHeight = 1.0 / Math.max(0.25, height);
-  appendShaderHook(material, `sb_vol_foliage_v1_${preset}`, (shader) => {
+  appendShaderHook(material, `sb_vol_foliage_v32_${shadowMasked ? 'sm' : 'em'}_${preset}`, (shader) => {
     Object.assign(shader.uniforms, volUniforms);
     shader.uniforms.uSbInvHeight = { value: invHeight };
 
@@ -1093,6 +1224,7 @@ export function createVolumetricFoliage(
         uniform vec3 uSbVolSunDir;
         uniform vec3 uSbVolSunColor;
         uniform float uSbVolTranslucency;
+        uniform float uSbVolSkySheen;
         varying vec3 vSbVolWorldPos;
         varying vec3 vSbVolWorldN;
         vec3 sbVolTriW(vec3 wn) {
@@ -1160,8 +1292,31 @@ export function createVolumetricFoliage(
           normal = normalize((viewMatrix * vec4(sbWorldPert, 0.0)).xyz);
         }
         #endif`,
-      )
-      .replace(
+      );
+
+    if (shadowMasked) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <lights_physical_pars_fragment>',
+        `#include <lights_physical_pars_fragment>
+        void sbRE_Direct_Vol( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+          RE_Direct_Physical( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+          if ( uSbVolTranslucency > 0.001 ) {
+            vec3 sbSunW = normalize( uSbVolSunDir );
+            vec3 sbSunV = normalize( ( viewMatrix * vec4( sbSunW, 0.0 ) ).xyz );
+            float sbIsSun = smoothstep( 0.80, 0.96, dot( directLight.direction, sbSunV ) );
+            if ( sbIsSun > 0.001 ) {
+              float sbSunUp = smoothstep( -0.04, 0.25, sbSunW.y );
+              float sbBack = pow( clamp( dot( geometryViewDir, -normalize( directLight.direction + geometryNormal * 0.32 ) ), 0.0, 1.0 ), 3.0 );
+              float sbRim = pow( 1.0 - clamp( abs( dot( geometryNormal, geometryViewDir ) ), 0.0, 1.0 ), 2.0 ) * max( dot( geometryNormal, directLight.direction ) * 0.5 + 0.5, 0.0 );
+              reflectedLight.directDiffuse += material.diffuseColor * directLight.color * ( 0.318309886 * ( sbBack * 0.85 + sbRim * 0.25 ) * uSbVolTranslucency * sbSunUp * sbIsSun );
+            }
+          }
+        }
+        #undef RE_Direct
+        #define RE_Direct sbRE_Direct_Vol`,
+      );
+    } else {
+      shader.fragmentShader = shader.fragmentShader.replace(
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
         if (uSbVolTranslucency > 0.001) {
@@ -1174,6 +1329,13 @@ export function createVolumetricFoliage(
           totalEmissiveRadiance += diffuseColor.rgb * uSbVolSunColor * (sbBack * 0.85 + sbRim * 0.25) * uSbVolTranslucency * sbSunUp;
         }`,
       );
+    }
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <lights_fragment_end>',
+      `#include <lights_fragment_end>
+      reflectedLight.indirectSpecular *= uSbVolSkySheen;`,
+    );
   });
 
   let mesh: THREE.Mesh | THREE.InstancedMesh;
@@ -1233,11 +1395,15 @@ export function createVolumetricFoliage(
     update(dt: number, elapsed?: number) {
       simTime = elapsed !== undefined && elapsed > 0 ? elapsed : simTime + dt;
       volUniforms.uSbVolTime.value = simTime;
-      if (options.sunDirection) {
-        volUniforms.uSbVolSunDir.value.copy(options.sunDirection).normalize();
+      const srcSun = options.sky?.sunDirection ?? options.sunDirection;
+      if (srcSun && volUniforms.uSbVolSunDir.value !== srcSun) {
+        volUniforms.uSbVolSunDir.value.copy(srcSun).normalize();
       }
     },
     setSunDirection(dir: THREE.Vector3, color?: THREE.ColorRepresentation) {
+      if (volUniforms.uSbVolSunDir.value === options.sky?.sunDirection || volUniforms.uSbVolSunDir.value === options.sunDirection) {
+        volUniforms.uSbVolSunDir.value = new THREE.Vector3();
+      }
       volUniforms.uSbVolSunDir.value.copy(dir).normalize();
       if (color !== undefined) {
         volUniforms.uSbVolSunColor.value.set(color);
@@ -1338,6 +1504,8 @@ export interface SunlitCanopyTreeOptions {
   leafColor?: THREE.ColorRepresentation;
   /** Coupled sun direction for warm backlit foliage glow passing through leaves. */
   sunDirection?: THREE.Vector3;
+  /** Optional `PhysicalSkyHandle` (or compatible object) whose `sunDirection` is bound live. */
+  sky?: { sunDirection: THREE.Vector3; sunLight?: { color: THREE.Color } };
   /** Coupled sun tint (default `'#ffd99a'`). */
   sunColor?: THREE.ColorRepresentation;
   /** Backlit subsurface translucency intensity (default `0.78`). */
@@ -1356,6 +1524,10 @@ export interface SunlitCanopyTreeOptions {
   castShadow?: boolean;
   /** Receive scene shadows (default `true`). */
   receiveShadow?: boolean;
+  /** Route backlit translucency & cuticle glint through shadow-attenuated `RE_Direct` (default `true`). */
+  shadowMaskedTranslucency?: boolean;
+  /** Multiplier for indirect sky specular sheen on tree leaves (`[0..1]`, default `0.22`). */
+  skySheen?: number;
   name?: string;
 }
 
@@ -1551,15 +1723,24 @@ export function createSunlitCanopyTree(options: SunlitCanopyTreeOptions): Sunlit
       metalness: 0.0,
     });
 
+  const shadowMasked = options.shadowMaskedTranslucency !== false;
   const leafUniforms = {
     uSbTreeTime: { value: 0 },
     uSbTreeWindStr: { value: Math.max(0, options.windStrength ?? 0.055) },
     uSbTreeWindSpd: { value: Math.max(0.1, options.windSpeed ?? 1.3) },
     uSbTreeSunDir: {
-      value: (options.sunDirection ?? new THREE.Vector3(0.45, 0.32, 0.8)).clone().normalize(),
+      value: options.sky?.sunDirection ?? options.sunDirection ?? DEFAULT_SKY_SUN_DIR.clone(),
     },
-    uSbTreeSunColor: { value: new THREE.Color(options.sunColor ?? '#ffd99a') },
+    uSbTreeSunColor: {
+      value:
+        options.sunColor !== undefined
+          ? new THREE.Color(options.sunColor)
+          : options.sky?.sunLight?.color
+            ? options.sky.sunLight.color.clone()
+            : new THREE.Color('#ffd99a'),
+    },
     uSbTreeTranslucency: { value: THREE.MathUtils.clamp(options.translucency ?? 0.78, 0, 2.5) },
+    uSbTreeSkySheen: { value: THREE.MathUtils.clamp(options.skySheen ?? 0.22, 0, 1) },
   };
 
   const leafMaterial = new THREE.MeshStandardMaterial({
@@ -1582,122 +1763,173 @@ export function createSunlitCanopyTree(options: SunlitCanopyTreeOptions): Sunlit
 
   const invH = 1.0 / Math.max(0.5, height);
   const attachTreeLeafShader = (mat: THREE.Material, isColor: boolean): void => {
-    appendShaderHook(mat, `sb_branching_tree_leaves_v1_${isColor ? 'std' : 'depth'}`, (shader) => {
-      Object.assign(shader.uniforms, leafUniforms);
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-          uniform float uSbTreeTime;
-          uniform float uSbTreeWindStr;
-          uniform float uSbTreeWindSpd;
-          varying float vSbLeafHeightT;
-          ${isColor ? 'varying vec3 vSbLeafWorldPos;\nvarying vec3 vSbLeafWorldN;' : ''}`,
-        )
-        .replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-          float sbLeafHt = clamp(position.y * ${invH.toFixed(4)}, 0.0, 1.0);
-          vSbLeafHeightT = sbLeafHt;
-          if (uSbTreeWindStr > 0.0001) {
-            float sbInstPhase = 0.0;
-            #ifdef USE_INSTANCING
-              sbInstPhase = instanceMatrix[3].x * 0.41 + instanceMatrix[3].z * 0.63;
-            #endif
-            float sbFlut = sin(uSbTreeTime * uSbTreeWindSpd + sbInstPhase + position.x * 1.9 + position.z * 1.4) * 0.68
-              + sin(uSbTreeTime * (uSbTreeWindSpd * 2.3) + position.y * 3.1 + sbInstPhase) * 0.32;
-            float sbDisp = sbFlut * uSbTreeWindStr * (0.25 + 0.75 * sbLeafHt);
-            transformed.x += sbDisp;
-            transformed.z += sbDisp * 0.55;
-            transformed.y += sbDisp * 0.20;
-          }`,
-        );
-
-      if (isColor) {
-        shader.vertexShader = shader.vertexShader.replace(
-          '#include <worldpos_vertex>',
-          `#include <worldpos_vertex>
-          {
-            vec4 sbLw = vec4(transformed, 1.0);
-            #ifdef USE_INSTANCING
-              sbLw = instanceMatrix * sbLw;
-            #endif
-            sbLw = modelMatrix * sbLw;
-            vSbLeafWorldPos = sbLw.xyz;
-            vec3 sbLn = objectNormal;
-            #ifdef USE_INSTANCING
-              sbLn = mat3(instanceMatrix) * sbLn;
-            #endif
-            vSbLeafWorldN = normalize(mat3(modelMatrix) * sbLn);
-          }`,
-        );
-        shader.fragmentShader = shader.fragmentShader
+    appendShaderHook(
+      mat,
+      `sb_branching_tree_leaves_v32_${shadowMasked ? 'sm' : 'em'}_${isColor ? 'std' : 'depth'}`,
+      (shader) => {
+        Object.assign(shader.uniforms, leafUniforms);
+        shader.vertexShader = shader.vertexShader
           .replace(
             '#include <common>',
             `#include <common>
-            uniform vec3 uSbTreeSunDir;
-            uniform vec3 uSbTreeSunColor;
-            uniform float uSbTreeTranslucency;
+            uniform float uSbTreeTime;
+            uniform float uSbTreeWindStr;
+            uniform float uSbTreeWindSpd;
             varying float vSbLeafHeightT;
-            varying vec3 vSbLeafWorldPos;
-            varying vec3 vSbLeafWorldN;`,
+            ${isColor ? 'varying vec3 vSbLeafWorldPos;\nvarying vec3 vSbLeafWorldN;' : ''}`,
           )
           .replace(
-            '#include <normal_fragment_begin>',
-            `#include <normal_fragment_begin>
-            #if defined( DOUBLE_SIDED ) && !defined( FLAT_SHADED )
-              normal = normalize( vNormal );
-            #endif`,
-          )
-          .replace(
-            '#include <alphatest_fragment>',
-            `// Mip-sharpened alpha coverage keeps tree crowns lush & full at mid/far distance (from grassworks-meadow!)
-            float sbAlphaBoost = 1.0 + clamp(length(fwidth(vMapUv)) * 16.0, 0.0, 0.55);
-            if (diffuseColor.a * sbAlphaBoost < alphaTest) discard;`,
-          )
-          .replace(
-            '#include <color_fragment>',
-            `#include <color_fragment>
-            // Soft canopy height gradient + close-range per-leaf chlorophyll variation (zero extra texture taps!)
-            float sbLeafDist = length(cameraPosition - vSbLeafWorldPos);
-            float sbCloseLeaf = 1.0 - smoothstep(10.0, 26.0, sbLeafDist);
-            float sbChloroWave = sin(vMapUv.x * 29.0 + sin(vMapUv.y * 23.0) * 1.4) * cos(vMapUv.y * 31.0 - vMapUv.x * 17.0);
-            vec3 sbLeafTintVar = mix(vec3(0.93, 1.02, 0.95), vec3(1.09, 1.03, 0.87), 0.5 + 0.5 * sbChloroWave);
-            diffuseColor.rgb *= mix(vec3(1.0), sbLeafTintVar, sbCloseLeaf * 0.65);
-            diffuseColor.rgb *= mix(0.68, 1.12, smoothstep(0.28, 0.94, vSbLeafHeightT));`,
-          )
-          .replace(
-            '#include <emissivemap_fragment>',
-            `#include <emissivemap_fragment>
-            if (uSbTreeTranslucency > 0.001) {
-              vec3 sbV = normalize(cameraPosition - vSbLeafWorldPos);
-              vec3 sbL = normalize(uSbTreeSunDir);
-              vec3 sbN = normalize(vSbLeafWorldN);
-              float sbSunUp = smoothstep(-0.04, 0.22, sbL.y);
-              // Chlorophyll-preserving warm golden-emerald backlit transmission (NaN-safe integer powers!)
-              float sbWrapSss = clamp(dot(sbV, normalize(-sbL + sbN * 0.42)), 0.0, 1.0);
-              float sbVNegL = clamp(dot(sbV, -sbL), 0.0, 1.0);
-              float sbWrap3 = sbWrapSss * sbWrapSss * sbWrapSss;
-              float sbVn2 = sbVNegL * sbVNegL;
-              float sbVn4 = sbVn2 * sbVn2;
-              float sbSssPhase = sbWrap3 * 0.52 + (sbVn4 * sbVn4) * 0.42;
-              vec3 sbChloroTint = mix(diffuseColor.rgb * vec3(1.14, 1.42, 0.52), vec3(1.0, 0.92, 0.58), 0.18);
-              float sbWrap = max(dot(sbN, sbL) * 0.5 + 0.5, 0.0);
-              totalEmissiveRadiance += sbChloroTint * uSbTreeSunColor * (sbSssPhase * 1.25 + sbWrap * 0.15) * uSbTreeTranslucency * sbSunUp;
-              // Close-range waxy cuticle specular sunlight glint
-              float sbLeafD = length(cameraPosition - vSbLeafWorldPos);
-              float sbCloseSpec = 1.0 - smoothstep(10.0, 26.0, sbLeafD);
-              if (sbCloseSpec > 0.005) {
-                vec3 sbH = normalize(sbL + sbV);
-                float sbNH = max(dot(sbN, sbH), 0.0);
-                float sbNH2 = sbNH * sbNH;
-                float sbNH8 = (sbNH2 * sbNH2) * (sbNH2 * sbNH2);
-                totalEmissiveRadiance += mix(uSbTreeSunColor, vec3(1.0, 0.98, 0.92), 0.28) * (sbNH8 * sbNH8) * 0.35 * sbCloseSpec * sbSunUp;
-              }
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            float sbLeafHt = clamp(position.y * ${invH.toFixed(4)}, 0.0, 1.0);
+            vSbLeafHeightT = sbLeafHt;
+            if (uSbTreeWindStr > 0.0001) {
+              float sbInstPhase = 0.0;
+              #ifdef USE_INSTANCING
+                sbInstPhase = instanceMatrix[3].x * 0.41 + instanceMatrix[3].z * 0.63;
+              #endif
+              float sbFlut = sin(uSbTreeTime * uSbTreeWindSpd + sbInstPhase + position.x * 1.9 + position.z * 1.4) * 0.68
+                + sin(uSbTreeTime * (uSbTreeWindSpd * 2.3) + position.y * 3.1 + sbInstPhase) * 0.32;
+              float sbDisp = sbFlut * uSbTreeWindStr * (0.25 + 0.75 * sbLeafHt);
+              transformed.x += sbDisp;
+              transformed.z += sbDisp * 0.55;
+              transformed.y += sbDisp * 0.20;
             }`,
           );
-      }
-    });
+
+        if (isColor) {
+          shader.vertexShader = shader.vertexShader.replace(
+            '#include <worldpos_vertex>',
+            `#include <worldpos_vertex>
+            {
+              vec4 sbLw = vec4(transformed, 1.0);
+              #ifdef USE_INSTANCING
+                sbLw = instanceMatrix * sbLw;
+              #endif
+              sbLw = modelMatrix * sbLw;
+              vSbLeafWorldPos = sbLw.xyz;
+              vec3 sbLn = objectNormal;
+              #ifdef USE_INSTANCING
+                sbLn = mat3(instanceMatrix) * sbLn;
+              #endif
+              vSbLeafWorldN = normalize(mat3(modelMatrix) * sbLn);
+            }`,
+          );
+          shader.fragmentShader = shader.fragmentShader
+            .replace(
+              '#include <common>',
+              `#include <common>
+              uniform vec3 uSbTreeSunDir;
+              uniform vec3 uSbTreeSunColor;
+              uniform float uSbTreeTranslucency;
+              uniform float uSbTreeSkySheen;
+              varying float vSbLeafHeightT;
+              varying vec3 vSbLeafWorldPos;
+              varying vec3 vSbLeafWorldN;`,
+            )
+            .replace(
+              '#include <normal_fragment_begin>',
+              `#include <normal_fragment_begin>
+              #if defined( DOUBLE_SIDED ) && !defined( FLAT_SHADED )
+                normal = normalize( vNormal );
+              #endif`,
+            )
+            .replace(
+              '#include <alphatest_fragment>',
+              `// Mip-sharpened alpha coverage keeps tree crowns lush & full at mid/far distance (from grassworks-meadow!)
+              float sbAlphaBoost = 1.0 + clamp(length(fwidth(vMapUv)) * 16.0, 0.0, 0.55);
+              if (diffuseColor.a * sbAlphaBoost < alphaTest) discard;`,
+            )
+            .replace(
+              '#include <color_fragment>',
+              `#include <color_fragment>
+              // Soft canopy height gradient + close-range per-leaf chlorophyll variation (zero extra texture taps!)
+              float sbLeafDist = length(cameraPosition - vSbLeafWorldPos);
+              float sbCloseLeaf = 1.0 - smoothstep(10.0, 26.0, sbLeafDist);
+              float sbChloroWave = sin(vMapUv.x * 29.0 + sin(vMapUv.y * 23.0) * 1.4) * cos(vMapUv.y * 31.0 - vMapUv.x * 17.0);
+              vec3 sbLeafTintVar = mix(vec3(0.93, 1.02, 0.95), vec3(1.09, 1.03, 0.87), 0.5 + 0.5 * sbChloroWave);
+              diffuseColor.rgb *= mix(vec3(1.0), sbLeafTintVar, sbCloseLeaf * 0.65);
+              diffuseColor.rgb *= mix(0.68, 1.12, smoothstep(0.28, 0.94, vSbLeafHeightT));`,
+            );
+
+          if (shadowMasked) {
+            shader.fragmentShader = shader.fragmentShader.replace(
+              '#include <lights_physical_pars_fragment>',
+              `#include <lights_physical_pars_fragment>
+              void sbRE_Direct_TreeLeaf( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+                RE_Direct_Physical( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+                if ( uSbTreeTranslucency > 0.001 ) {
+                  vec3 sbSunW = normalize( uSbTreeSunDir );
+                  vec3 sbSunV = normalize( ( viewMatrix * vec4( sbSunW, 0.0 ) ).xyz );
+                  float sbIsSun = smoothstep( 0.80, 0.96, dot( directLight.direction, sbSunV ) );
+                  if ( sbIsSun > 0.001 ) {
+                    float sbSunUp = smoothstep( -0.04, 0.22, sbSunW.y );
+                    vec3 sbLightArriving = directLight.color * ( 0.318309886 * sbIsSun * sbSunUp );
+                    float sbWrapSss = clamp( dot( geometryViewDir, normalize( -directLight.direction + geometryNormal * 0.42 ) ), 0.0, 1.0 );
+                    float sbVNegL = clamp( dot( geometryViewDir, -directLight.direction ), 0.0, 1.0 );
+                    float sbWrap3 = sbWrapSss * sbWrapSss * sbWrapSss;
+                    float sbVn2 = sbVNegL * sbVNegL;
+                    float sbVn4 = sbVn2 * sbVn2;
+                    float sbSssPhase = sbWrap3 * 0.52 + ( sbVn4 * sbVn4 ) * 0.42;
+                    vec3 sbChloroTint = mix( material.diffuseColor * vec3( 1.14, 1.42, 0.52 ), vec3( 1.0, 0.92, 0.58 ), 0.18 );
+                    float sbWrap = max( dot( geometryNormal, directLight.direction ) * 0.5 + 0.5, 0.0 );
+                    reflectedLight.directDiffuse += sbChloroTint * sbLightArriving * ( sbSssPhase * 1.25 + sbWrap * 0.15 ) * uSbTreeTranslucency;
+                    float sbLeafD = length( cameraPosition - vSbLeafWorldPos );
+                    float sbCloseSpec = 1.0 - smoothstep( 10.0, 26.0, sbLeafD );
+                    if ( sbCloseSpec > 0.005 ) {
+                      vec3 sbH = normalize( directLight.direction + geometryViewDir );
+                      float sbNH = max( dot( geometryNormal, sbH ), 0.0 );
+                      float sbNH2 = sbNH * sbNH;
+                      float sbNH8 = ( sbNH2 * sbNH2 ) * ( sbNH2 * sbNH2 );
+                      reflectedLight.directDiffuse += sbLightArriving * ( sbNH8 * sbNH8 ) * 0.35 * sbCloseSpec;
+                    }
+                  }
+                }
+              }
+              #undef RE_Direct
+              #define RE_Direct sbRE_Direct_TreeLeaf`,
+            );
+          } else {
+            shader.fragmentShader = shader.fragmentShader.replace(
+              '#include <emissivemap_fragment>',
+              `#include <emissivemap_fragment>
+              if (uSbTreeTranslucency > 0.001) {
+                vec3 sbV = normalize(cameraPosition - vSbLeafWorldPos);
+                vec3 sbL = normalize(uSbTreeSunDir);
+                vec3 sbN = normalize(vSbLeafWorldN);
+                float sbSunUp = smoothstep(-0.04, 0.22, sbL.y);
+                // Chlorophyll-preserving warm golden-emerald backlit transmission (NaN-safe integer powers!)
+                float sbWrapSss = clamp(dot(sbV, normalize(-sbL + sbN * 0.42)), 0.0, 1.0);
+                float sbVNegL = clamp(dot(sbV, -sbL), 0.0, 1.0);
+                float sbWrap3 = sbWrapSss * sbWrapSss * sbWrapSss;
+                float sbVn2 = sbVNegL * sbVNegL;
+                float sbVn4 = sbVn2 * sbVn2;
+                float sbSssPhase = sbWrap3 * 0.52 + (sbVn4 * sbVn4) * 0.42;
+                vec3 sbChloroTint = mix(diffuseColor.rgb * vec3(1.14, 1.42, 0.52), vec3(1.0, 0.92, 0.58), 0.18);
+                float sbWrap = max(dot(sbN, sbL) * 0.5 + 0.5, 0.0);
+                totalEmissiveRadiance += sbChloroTint * uSbTreeSunColor * (sbSssPhase * 1.25 + sbWrap * 0.15) * uSbTreeTranslucency * sbSunUp;
+                // Close-range waxy cuticle specular sunlight glint
+                float sbLeafD = length(cameraPosition - vSbLeafWorldPos);
+                float sbCloseSpec = 1.0 - smoothstep(10.0, 26.0, sbLeafD);
+                if (sbCloseSpec > 0.005) {
+                  vec3 sbH = normalize(sbL + sbV);
+                  float sbNH = max(dot(sbN, sbH), 0.0);
+                  float sbNH2 = sbNH * sbNH;
+                  float sbNH8 = (sbNH2 * sbNH2) * (sbNH2 * sbNH2);
+                  totalEmissiveRadiance += mix(uSbTreeSunColor, vec3(1.0, 0.98, 0.92), 0.28) * (sbNH8 * sbNH8) * 0.35 * sbCloseSpec * sbSunUp;
+                }
+              }`,
+            );
+          }
+
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <lights_fragment_end>',
+            `#include <lights_fragment_end>
+            reflectedLight.indirectSpecular *= uSbTreeSkySheen;`,
+          );
+        }
+      },
+    );
   };
 
   attachTreeLeafShader(leafMaterial, true);
@@ -1770,11 +2002,15 @@ export function createSunlitCanopyTree(options: SunlitCanopyTreeOptions): Sunlit
     update(dt: number, elapsed?: number) {
       simTime = elapsed !== undefined && elapsed > 0 ? elapsed : simTime + dt;
       leafUniforms.uSbTreeTime.value = simTime;
-      if (options.sunDirection) {
-        leafUniforms.uSbTreeSunDir.value.copy(options.sunDirection).normalize();
+      const srcSun = options.sky?.sunDirection ?? options.sunDirection;
+      if (srcSun && leafUniforms.uSbTreeSunDir.value !== srcSun) {
+        leafUniforms.uSbTreeSunDir.value.copy(srcSun).normalize();
       }
     },
     setSunDirection(dir: THREE.Vector3, color?: THREE.ColorRepresentation) {
+      if (leafUniforms.uSbTreeSunDir.value === options.sky?.sunDirection || leafUniforms.uSbTreeSunDir.value === options.sunDirection) {
+        leafUniforms.uSbTreeSunDir.value = new THREE.Vector3();
+      }
       leafUniforms.uSbTreeSunDir.value.copy(dir).normalize();
       if (color !== undefined) {
         leafUniforms.uSbTreeSunColor.value.set(color);
@@ -1797,6 +2033,8 @@ export function createSunlitCanopyTree(options: SunlitCanopyTreeOptions): Sunlit
 export interface UpgradeTreeMaterialsOptions {
   /** Sun light direction (pointing toward sun) for backlit leaf transmission & cuticle glint. */
   sunDirection?: THREE.Vector3;
+  /** Optional `PhysicalSkyHandle` (or compatible object) whose `sunDirection` is bound live. */
+  sky?: { sunDirection: THREE.Vector3; sunLight?: { color: THREE.Color } };
   /** Sun light color for backlit leaf glow. */
   sunColor?: THREE.ColorRepresentation;
   /** Warm chlorophyll-preserving backlit leaf translucency (default 0.92). */
@@ -1819,6 +2057,10 @@ export interface UpgradeTreeMaterialsOptions {
   castShadow?: boolean;
   /** Enable receiveShadow on trunks and leaves (default true). */
   receiveShadow?: boolean;
+  /** Route backlit translucency & cuticle glint through shadow-attenuated `RE_Direct` (default `true`). */
+  shadowMaskedTranslucency?: boolean;
+  /** Multiplier for indirect sky specular sheen on tree leaves (`[0..1]`, default `0.22`). */
+  skySheen?: number;
   /** Optional aerial mist hook (e.g. `(m) => sky.applyAerialMist(m)`). */
   applyAerialMist?: (mat: THREE.MeshStandardMaterial) => void;
 }
@@ -1876,11 +2118,14 @@ function attachBotanicalLeafShader(
     uSbTreeSunDir: { value: THREE.Vector3 };
     uSbTreeSunColor: { value: THREE.Color };
     uSbTreeTranslucency: { value: number };
+    uSbTreeSkySheen: { value: number };
   },
   invHeight: number,
   isColor: boolean,
+  shadowMaskedTranslucency = true,
 ): void {
-  appendShaderHook(mat, `sb_eztree_leaf_v1_${isColor ? 'c' : 'd'}`, (shader) => {
+  const modeTag = shadowMaskedTranslucency ? 'sm' : 'em';
+  appendShaderHook(mat, `sb_eztree_leaf_v32_${modeTag}_${isColor ? 'c' : 'd'}`, (shader) => {
     Object.assign(shader.uniforms, uniforms);
     shader.uniforms.uSbInvHeight = { value: invHeight };
 
@@ -1939,6 +2184,7 @@ function attachBotanicalLeafShader(
           uniform vec3 uSbTreeSunDir;
           uniform vec3 uSbTreeSunColor;
           uniform float uSbTreeTranslucency;
+          uniform float uSbTreeSkySheen;
           varying float vSbLeafHeightT;
           varying vec3 vSbLeafWorldPos;
           varying vec3 vSbLeafWorldN;`,
@@ -1971,8 +2217,47 @@ function attachBotanicalLeafShader(
             diffuseColor.rgb *= mix(vec3(1.0), sbLeafTintVar, sbCloseLeaf * 0.65);
           #endif
           diffuseColor.rgb *= mix(0.70, 1.12, smoothstep(0.22, 0.94, vSbLeafHeightT));`,
-        )
-        .replace(
+        );
+
+      if (shadowMaskedTranslucency) {
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <lights_physical_pars_fragment>',
+          `#include <lights_physical_pars_fragment>
+          void sbRE_Direct_EzTreeLeaf( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+            RE_Direct_Physical( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+            if ( uSbTreeTranslucency > 0.001 ) {
+              vec3 sbSunW = normalize( uSbTreeSunDir );
+              vec3 sbSunV = normalize( ( viewMatrix * vec4( sbSunW, 0.0 ) ).xyz );
+              float sbIsSun = smoothstep( 0.80, 0.96, dot( directLight.direction, sbSunV ) );
+              if ( sbIsSun > 0.001 ) {
+                float sbSunUp = smoothstep( -0.04, 0.22, sbSunW.y );
+                vec3 sbLightArriving = directLight.color * ( 0.318309886 * sbIsSun * sbSunUp );
+                float sbWrapSss = clamp( dot( geometryViewDir, normalize( -directLight.direction + geometryNormal * 0.42 ) ), 0.0, 1.0 );
+                float sbVNegL = clamp( dot( geometryViewDir, -directLight.direction ), 0.0, 1.0 );
+                float sbWrap3 = sbWrapSss * sbWrapSss * sbWrapSss;
+                float sbVn2 = sbVNegL * sbVNegL;
+                float sbVn4 = sbVn2 * sbVn2;
+                float sbSssPhase = sbWrap3 * 0.52 + ( sbVn4 * sbVn4 ) * 0.42;
+                vec3 sbChloroTint = mix( material.diffuseColor * vec3( 1.14, 1.42, 0.52 ), vec3( 1.0, 0.92, 0.58 ), 0.18 );
+                float sbWrap = max( dot( geometryNormal, directLight.direction ) * 0.5 + 0.5, 0.0 );
+                reflectedLight.directDiffuse += sbChloroTint * sbLightArriving * ( sbSssPhase * 1.25 + sbWrap * 0.15 ) * uSbTreeTranslucency;
+                float sbLeafD = length( cameraPosition - vSbLeafWorldPos );
+                float sbCloseSpec = 1.0 - smoothstep( 10.0, 26.0, sbLeafD );
+                if ( sbCloseSpec > 0.005 ) {
+                  vec3 sbH = normalize( directLight.direction + geometryViewDir );
+                  float sbNH = max( dot( geometryNormal, sbH ), 0.0 );
+                  float sbNH2 = sbNH * sbNH;
+                  float sbNH8 = ( sbNH2 * sbNH2 ) * ( sbNH2 * sbNH2 );
+                  reflectedLight.directDiffuse += sbLightArriving * ( sbNH8 * sbNH8 ) * 0.35 * sbCloseSpec;
+                }
+              }
+            }
+          }
+          #undef RE_Direct
+          #define RE_Direct sbRE_Direct_EzTreeLeaf`,
+        );
+      } else {
+        shader.fragmentShader = shader.fragmentShader.replace(
           '#include <emissivemap_fragment>',
           `#include <emissivemap_fragment>
           if (uSbTreeTranslucency > 0.001) {
@@ -2000,6 +2285,13 @@ function attachBotanicalLeafShader(
             }
           }`,
         );
+      }
+
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        reflectedLight.indirectSpecular *= uSbTreeSkySheen;`,
+      );
     }
   });
 }
@@ -2018,17 +2310,24 @@ export function upgradeTreeMaterials(
   const treeHeight = Math.max(0.5, box.isEmpty() ? 8.0 : box.max.y - box.min.y);
   const invHeight = 1 / treeHeight;
 
+  const shadowMasked = options.shadowMaskedTranslucency !== false;
   const uniforms = {
     uSbTreeTime: { value: 0 },
     uSbTreeWindStr: { value: Math.max(0, options.windStrength ?? 0.045) },
     uSbTreeWindSpd: { value: Math.max(0.1, options.windSpeed ?? 1.35) },
     uSbTreeSunDir: {
-      value: options.sunDirection
-        ? options.sunDirection.clone().normalize()
-        : new THREE.Vector3(0.45, 0.65, 0.55).normalize(),
+      value: options.sky?.sunDirection ?? options.sunDirection ?? DEFAULT_SKY_SUN_DIR.clone(),
     },
-    uSbTreeSunColor: { value: new THREE.Color(options.sunColor ?? '#ffbe70') },
+    uSbTreeSunColor: {
+      value:
+        options.sunColor !== undefined
+          ? new THREE.Color(options.sunColor)
+          : options.sky?.sunLight?.color
+            ? options.sky.sunLight.color.clone()
+            : new THREE.Color('#ffbe70'),
+    },
     uSbTreeTranslucency: { value: Math.max(0, options.translucency ?? 0.92) },
+    uSbTreeSkySheen: { value: THREE.MathUtils.clamp(options.skySheen ?? 0.22, 0, 1) },
   };
 
   const castShadow = options.castShadow ?? true;
@@ -2063,7 +2362,7 @@ export function upgradeTreeMaterials(
           if (mat.map) {
             mat.map.anisotropy = Math.max(mat.map.anisotropy || 1, 4);
           }
-          attachBotanicalLeafShader(mat, uniforms, invHeight, true);
+          attachBotanicalLeafShader(mat, uniforms, invHeight, true, shadowMasked);
           options.applyAerialMist?.(mat);
           leafMaterials.push(mat);
 
@@ -2073,7 +2372,7 @@ export function upgradeTreeMaterials(
             alphaTest: mat.alphaTest,
             side: THREE.DoubleSide,
           });
-          attachBotanicalLeafShader(depthMat, uniforms, invHeight, false);
+          attachBotanicalLeafShader(depthMat, uniforms, invHeight, false, shadowMasked);
           depthMaterials.push(depthMat);
           processedMats.set(mat, depthMat);
         } else {
@@ -2114,11 +2413,15 @@ export function upgradeTreeMaterials(
     update(dt: number, elapsed?: number) {
       simTime = elapsed !== undefined && elapsed > 0 ? elapsed : simTime + dt;
       uniforms.uSbTreeTime.value = simTime;
-      if (options.sunDirection) {
-        uniforms.uSbTreeSunDir.value.copy(options.sunDirection).normalize();
+      const srcSun = options.sky?.sunDirection ?? options.sunDirection;
+      if (srcSun && uniforms.uSbTreeSunDir.value !== srcSun) {
+        uniforms.uSbTreeSunDir.value.copy(srcSun).normalize();
       }
     },
     setSunDirection(dir: THREE.Vector3, color?: THREE.ColorRepresentation) {
+      if (uniforms.uSbTreeSunDir.value === options.sky?.sunDirection || uniforms.uSbTreeSunDir.value === options.sunDirection) {
+        uniforms.uSbTreeSunDir.value = new THREE.Vector3();
+      }
       uniforms.uSbTreeSunDir.value.copy(dir).normalize();
       if (color !== undefined) {
         uniforms.uSbTreeSunColor.value.set(color);

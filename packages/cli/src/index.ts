@@ -15,10 +15,11 @@ import {
   searchAssets,
 } from './fetchers/index.js';
 import { runFetchGeoCommand } from './fetchGeo.js';
+import { fetchReferencePhotos } from './fetchRefs.js';
+import { runFixScene } from './fixScene.js';
 import { generateModel } from './generateModel.js';
 import { generatePbr } from './generatePbr.js';
 import { ingestAsset } from './ingest.js';
-import { runFixScene } from './fixScene.js';
 import { ingestSplat } from './ingestSplat.js';
 import { inspectScene, parseInspectViews } from './inspect.js';
 import { compressKtx2 } from './ktx2.js';
@@ -38,6 +39,7 @@ import {
   QUALITY_PROFILES,
   type AssetTextureFormat,
   type AssetType,
+  type CameraFramingPreset,
   type CreateTemplate,
   type ExportSceneFormat,
   type FetchSource,
@@ -58,7 +60,9 @@ const HELP_TEXT = `stageblock v${VERSION} — AI-native live 3D world engine + C
 
 Usage:
   stageblock create <dir> [--template blank|minimal|stylized|architectural]
-                          [--world <kind>] [--blank] [--no-starter-meshes]
+                          [--world <kind>] [--direction <id>] [--realism <1-10>]
+                          [--density <1-10>] [--life <1-10>] [--camera ground-level|eye-level|low-drone]
+                          [--blank] [--no-starter-meshes]
                           [--profile web|showcase|cinema] [--no-skill] [--force] [--json]
   stageblock search <query> [--source polyhaven|ambientcg|sketchfab|smithsonian|eztree]
                             [--type hdri|texture|model] [--limit <n>] [--timeout-ms <n>] [--json]
@@ -115,9 +119,15 @@ Usage:
   stageblock init [--dir <path>] [--profile web|showcase|cinema] [--install-skill] [--registry <dir>] [--json]
   stageblock add <blocks...> [--dir <path>] [--all] [--from <dir|url>] [--force] [--registry <dir>] [--json]
   stageblock sync [--dir <path>] [--dry-run] [--force] [--blocks <csv>] [--add-missing] [--registry <dir>] [--json]
-  stageblock plan --world <prompt> [--dir <path>] [--out <path>] [--no-write] [--json]
+  stageblock plan --world <prompt> [--direction <id>] [--realism <1-10>] [--density <1-10>]
+                  [--life <1-10>] [--camera ground-level|eye-level|low-drone]
+                  [--dir <path>] [--out <path>] [--no-write] [--json]
+  stageblock fetch-refs [--from-blueprint <path> | --plan <path> | --shot <name> <query...>]
+                        [--out .stageblock/refs] [--per 3] [--width 1600]
+                        [--reject <path>] [--timeout-ms <n>] [--json]
   stageblock fix [--url <url> | --spec <path>] [--dir <path>] [--write] [--out <patch.json>] [--json]
-  stageblock verify (--url <url> | --candidate <png>) [--golden <png>] [--update-golden]
+  stageblock verify (--url <url> | --candidate <png>) [--golden <png>] [--update-golden] [--force-golden]
+                    [--refs-dir <dir>] [--strict-visual] [--studio]
                     [--min-ssim 0.92] [--min-score 85] [--max-draw-calls 600] [--max-passes 12]
                     [--blueprint <path>] [--out <dir>] [--chrome <path>] [--json]
   stageblock preview <file|dir> [--port 4180] [--host 127.0.0.1] [--json]
@@ -126,7 +136,8 @@ Usage:
   stageblock cache <status|clear> [--cache-dir <dir>] [--namespace <name>] [--json]
   stageblock inspect --url <url> [--out <dir>] [--size 1280x720] [--dpr 2]
                      [--views hero,orbit-left,orbit-right,eye-level,closeup,sheet,depth,normals,albedo,roughness]
-                     [--ref <image>] [--blueprint <path>] [--no-auto-zoom-defects]
+                     [--ref <image>] [--refs-dir <dir>] [--motion-strip] [--motion-frames 8]
+                     [--contact-sheet] [--history] [--studio] [--blueprint <path>] [--no-auto-zoom-defects]
                      [--reuse-session] [--wait-ms 1500] [--chrome <path>] [--json]
   stageblock record --url <url> --duration <sec> [--fps 30] [--size 1920x1080]
                     [--loop-overlap <sec>] [--audio <file>] [--out output.mp4]
@@ -138,7 +149,7 @@ Usage:
                        [--overpass-url <url>] [--dem-url <url>]
                        [--google-api-key <key>] [--cesium-token <token>] [--cesium-asset-id <id>]
                        [--timeout-ms <n>] [--json]
-  stageblock mcp       Start stdio MCP JSON-RPC 2.0 server exposing 23 Stageblock tools + 4 Resources
+  stageblock mcp       Start stdio MCP JSON-RPC 2.0 server exposing 24 Stageblock tools + 5 Resources
 
 Mood presets:
   golden-hour | overcast-mist | nocturnal-neon | gallery-matte | stylized-daylight | studio-showcase
@@ -224,6 +235,35 @@ function parseTemplate(raw?: string): CreateTemplate | undefined {
     return norm;
   }
   throw new Error(`Invalid --template "${raw}". Expected one of: blank, minimal, stylized, architectural`);
+}
+
+function parseCameraFraming(raw?: string): CameraFramingPreset | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase();
+  if (norm === 'ground-level' || norm === 'eye-level' || norm === 'low-drone') {
+    return norm;
+  }
+  throw new Error(`Invalid --camera "${raw}". Expected one of: ground-level, eye-level, low-drone`);
+}
+
+function parseShotArgs(rawArgv: string[]): Record<string, string[]> {
+  const shots: Record<string, string[]> = {};
+  for (let i = 0; i < rawArgv.length; i++) {
+    if (rawArgv[i] !== '--shot') continue;
+    const shotName = rawArgv[i + 1];
+    if (!shotName || shotName.startsWith('--')) continue;
+    const queries: string[] = [];
+    let j = i + 2;
+    while (j < rawArgv.length && !rawArgv[j].startsWith('--')) {
+      queries.push(rawArgv[j]);
+      j++;
+    }
+    if (queries.length > 0) {
+      shots[shotName] = [...(shots[shotName] ?? []), ...queries];
+    }
+    i = j - 1;
+  }
+  return shots;
 }
 
 function parseInferenceMode(raw?: string): PbrInferenceMode | undefined {
@@ -757,6 +797,19 @@ async function main(): Promise<void> {
       const blankFlag = getBoolFlag(flags, 'blank');
       const noStarterMeshesFlag = getBoolFlag(flags, 'no-starter-meshes');
       const world = getStringFlag(flags, 'world');
+      const direction = getStringFlag(flags, 'direction');
+      const cameraFraming = parseCameraFraming(getStringFlag(flags, 'camera'));
+      const realism = getNumberFlag(flags, 'realism');
+      const density = getNumberFlag(flags, 'density');
+      const life = getNumberFlag(flags, 'life');
+      const dials =
+        realism !== undefined || density !== undefined || life !== undefined
+          ? {
+              ...(realism !== undefined ? { realism } : {}),
+              ...(density !== undefined ? { density } : {}),
+              ...(life !== undefined ? { life } : {}),
+            }
+          : undefined;
       const template = parseTemplate(getStringFlag(flags, 'template')) ?? (blankFlag ? 'blank' : undefined);
       const includeStarterMeshes =
         blankFlag || noStarterMeshesFlag ? false : undefined;
@@ -770,6 +823,9 @@ async function main(): Promise<void> {
         dir,
         template,
         world,
+        direction,
+        dials,
+        cameraFraming,
         includeStarterMeshes,
         profile,
         installSkill: !noSkill,
@@ -1245,6 +1301,12 @@ async function main(): Promise<void> {
       const perfDpr = getNumberFlag(flags, 'dpr');
       const views = parseInspectViews(getStringFlag(flags, 'views'));
       const refImagePath = getStringFlag(flags, 'ref');
+      const refsDir = getStringFlag(flags, 'refs-dir') ?? getStringFlag(flags, 'refs');
+      const motionStrip = getBoolFlag(flags, 'motion-strip') || getBoolFlag(flags, 'motion');
+      const motionFrames = getNumberFlag(flags, 'motion-frames');
+      const contactSheet = getBoolFlag(flags, 'contact-sheet');
+      const preserveRuns = getBoolFlag(flags, 'history');
+      const isStudioScene = getBoolFlag(flags, 'studio');
       const blueprintPath = getStringFlag(flags, 'blueprint');
       const autoZoomDefects = !getBoolFlag(flags, 'no-auto-zoom-defects');
       const reuseSession = getBoolFlag(flags, 'reuse-session');
@@ -1259,6 +1321,12 @@ async function main(): Promise<void> {
         ...(perfDpr !== undefined ? { perfDpr } : {}),
         views,
         refImagePath,
+        refsDir,
+        motionStrip,
+        motionFrames,
+        contactSheet,
+        preserveRuns,
+        isStudioScene,
         blueprintPath,
         autoZoomDefects,
         reuseSession,
@@ -1283,6 +1351,15 @@ async function main(): Promise<void> {
           console.log(
             `  [compare] ${result.comparePath}${pd ? ` (score=${pd.overallScore}/100, ssim=${pd.ssim}, edgeIoU=${pd.edgeIoU}, dE=${pd.paletteDeltaE})` : ''}`,
           );
+        }
+        if (result.visualCheck?.contactSheetPath) {
+          console.log(`  [contact-sheet] ${result.visualCheck.contactSheetPath}`);
+        }
+        if (result.visualCheck?.reportPath) {
+          console.log(`  [report] ${result.visualCheck.reportPath}`);
+        }
+        for (const hf of result.visualCheck?.hardFlags ?? []) {
+          console.log(`  MUST FIX:       ${hf}`);
         }
         if (result.blueprintReport) {
           console.log(
@@ -1410,14 +1487,37 @@ async function main(): Promise<void> {
     if (command === 'plan') {
       const world = getStringFlag(flags, 'world') ?? positionals.slice(1).join(' ').trim();
       if (!world) {
-        throw new Error('Usage: stageblock plan --world "<world description>" [--dir <dir>] [--out <path>] [--json]');
+        throw new Error(
+          'Usage: stageblock plan --world "<world description>" [--direction <id>] [--realism <1-10>] [--density <1-10>] [--life <1-10>] [--camera ground-level|eye-level|low-drone] [--dir <dir>] [--out <path>] [--json]',
+        );
       }
       const dir = getStringFlag(flags, 'dir');
       const outPath = getStringFlag(flags, 'out');
+      const direction = getStringFlag(flags, 'direction');
+      const cameraFraming = parseCameraFraming(getStringFlag(flags, 'camera'));
+      const realism = getNumberFlag(flags, 'realism');
+      const density = getNumberFlag(flags, 'density');
+      const life = getNumberFlag(flags, 'life');
+      const dials =
+        realism !== undefined || density !== undefined || life !== undefined
+          ? {
+              ...(realism !== undefined ? { realism } : {}),
+              ...(density !== undefined ? { density } : {}),
+              ...(life !== undefined ? { life } : {}),
+            }
+          : undefined;
       const noWrite = getBoolFlag(flags, 'no-write');
       const write = noWrite ? false : undefined;
 
-      const result = await runPlanWorld({ world, dir, outPath, write });
+      const result = await runPlanWorld({
+        world,
+        dir,
+        outPath,
+        write,
+        direction,
+        dials,
+        cameraFraming,
+      });
       if (json) {
         console.log(JSON.stringify(result, null, 2));
         return;
@@ -1425,11 +1525,55 @@ async function main(): Promise<void> {
 
       const bp = result.blueprint;
       console.log(`World DNA Blueprint: "${bp.subject}"`);
+      console.log(`  Direction:   ${bp.artDirection.id} (${bp.artDirection.name})`);
+      console.log(
+        `  Dials:       REALISM ${bp.declare.dials.realism} · DENSITY ${bp.declare.dials.density} · LIFE ${bp.declare.dials.life} (${bp.declare.cameraFraming})`,
+      );
       console.log(`  Environment: ${bp.worldDna.environment} | Mood: ${bp.worldDna.lightingMood} | Wetness: ${bp.worldDna.wetness}`);
+      console.log(`  Signature:   ${bp.artDirection.signature}`);
       console.log(`  Blocks:      ${bp.recommendedBlocks.join(', ')}`);
       console.log(`  Enable:      ${bp.visualPipeline.enable.join(', ')}`);
       if (result.writtenPath) {
         console.log(`  Written:     ${result.writtenPath}`);
+      }
+      return;
+    }
+
+    if (command === 'fetch-refs') {
+      const dir = getStringFlag(flags, 'dir');
+      const outDir = getStringFlag(flags, 'out');
+      const planPath = getStringFlag(flags, 'plan');
+      const blueprintPath = getStringFlag(flags, 'from-blueprint');
+      const shots = parseShotArgs(process.argv.slice(2));
+      const perShot = getNumberFlag(flags, 'per');
+      const width = getNumberFlag(flags, 'width');
+      const rejectPath = getStringFlag(flags, 'reject');
+      const timeoutMs = getNonNegativeNumberFlag(flags, 'timeout-ms');
+
+      const result = await fetchReferencePhotos({
+        dir,
+        outDir,
+        planPath,
+        blueprintPath,
+        shots: Object.keys(shots).length > 0 ? shots : undefined,
+        perShot,
+        width,
+        rejectPath,
+        timeoutMs,
+      });
+
+      if (json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      console.log(`Stageblock Fetch Refs — ${result.status} (${result.totalSaved} photo(s)) -> ${result.outDir}`);
+      for (const s of result.shots) {
+        console.log(`  [${s.shot}] ${s.saved.length} saved (skipped license=${s.skippedLicense}, rejected=${s.skippedRejected})`);
+      }
+      console.log(`  Credits:      ${result.creditsPath}`);
+      console.log(`  Observations: ${result.observationsPath}`);
+      for (const w of result.warnings ?? []) {
+        console.log(`  Warning:      ${w}`);
       }
       return;
     }
@@ -1475,12 +1619,16 @@ async function main(): Promise<void> {
       const candidateImage = getStringFlag(flags, 'candidate');
       const goldenPath = getStringFlag(flags, 'golden');
       const updateGolden = getBoolFlag(flags, 'update-golden');
+      const forceGolden = getBoolFlag(flags, 'force-golden');
       const outDir = getStringFlag(flags, 'out');
       const minSsim = getNonNegativeNumberFlag(flags, 'min-ssim');
       const minScore = getNonNegativeNumberFlag(flags, 'min-score');
       const maxDrawCalls = getNumberFlag(flags, 'max-draw-calls');
       const maxPasses = getNumberFlag(flags, 'max-passes');
       const blueprintPath = getStringFlag(flags, 'blueprint');
+      const refsDir = getStringFlag(flags, 'refs-dir') ?? getStringFlag(flags, 'refs');
+      const strictVisual = getBoolFlag(flags, 'strict-visual');
+      const isStudioScene = getBoolFlag(flags, 'studio') ? true : undefined;
       const size = getStringFlag(flags, 'size');
       const chromePath = getStringFlag(flags, 'chrome');
 
@@ -1489,12 +1637,16 @@ async function main(): Promise<void> {
         candidateImage,
         goldenPath,
         updateGolden,
+        forceGolden,
         outDir,
         minSsim,
         minScore,
         maxDrawCalls,
         maxPasses,
         blueprintPath,
+        refsDir,
+        strictVisual,
+        isStudioScene,
         size,
         chromePath,
       });

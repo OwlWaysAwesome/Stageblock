@@ -58,6 +58,18 @@ export interface PhysicalSkyOptions {
   mistHeightFalloff?: number;
   /** Base elevation in world meters where ground mist is thickest (default `0`). */
   mistBaseY?: number;
+  /** Haze tint looking away from the sun azimuth for dual-color aerial perspective (defaults to keyframe sky-side haze). */
+  mistAwayColor?: THREE.ColorRepresentation;
+  /** Optional analytic ray-integrated valley mist density (`0` disables; typical `0.002..0.015`). */
+  valleyMistDensity?: number;
+  /** Vertical exponential falloff rate for valley mist (`1/meters`, default `0.045`). */
+  valleyMistFalloff?: number;
+  /** Base elevation in world meters for valley mist density calculation (default `0`). */
+  valleyMistBaseY?: number;
+  /** Optional dusk sunline world-Y elevation below which light cools into valley shadow (`null` disables). */
+  sunlineY?: number | null;
+  /** Softness band in meters around `sunlineY` (default `24`). */
+  sunlineSoftness?: number;
   /** Mie scattering turbidity multiplier (default `1.0`). */
   turbidity?: number;
   /** Optional volumetric/stylized procedural clouds rendered inside the sky dome shader (default `false`). */
@@ -70,6 +82,27 @@ export interface PhysicalSkyOptions {
   bakeHz?: number;
   /** Subtle high-altitude cirrus streaks intensity in `[0..1]` (default `0.38` when clouds enabled). */
   cirrus?: number;
+}
+
+export interface SkyArtDirectionInput {
+  sun?: {
+    elevationDeg?: number | null;
+    azimuthDeg?: number;
+    color?: string;
+    intensity?: number;
+  };
+  fill?: {
+    skyColor?: string;
+    groundColor?: string;
+    intensity?: number;
+  };
+  fog?: {
+    sunColor?: string;
+    awayColor?: string;
+    density?: number;
+    maxOpacity?: number;
+    valleyDensity?: number;
+  };
 }
 
 export interface SetTimeOptions {
@@ -104,6 +137,10 @@ export interface PhysicalSkyHandle {
   update(dt: number, elapsed?: number): void;
   /** Enable/disable or reconfigure procedural clouds at runtime. */
   setClouds(opts: boolean | Partial<SkyCloudsOptions>): void;
+  /** Enable/disable dusk cool-valley sunline tinting at world elevation `y` (`null` disables). */
+  setSunline(y: number | null, softness?: number): void;
+  /** Apply sun, fill, and dual-color atmospheric fog parameters from an art-direction preset. */
+  applyArtDirection(preset: SkyArtDirectionInput): void;
   /** Force a synchronous PMREM IBL bake right now without modifying `scene.environmentIntensity`. */
   bakeIbl(): void;
   /** Inject spatially bounded height/distance aerial mist onto any `MeshStandardMaterial` or `MeshPhysicalMaterial`. */
@@ -123,6 +160,7 @@ interface SkyKeyframe {
   zenithTint: THREE.Color;
   horizonTint: THREE.Color;
   mistColor: THREE.Color;
+  mistAwayColor: THREE.Color;
   mistStrength: number;
   mieG: number;
   mieStrength: number;
@@ -144,6 +182,7 @@ const KEYFRAMES: SkyKeyframe[] = [
     zenithTint: new THREE.Color('#0a225c'),
     horizonTint: new THREE.Color('#f99c56'),
     mistColor: new THREE.Color('#d9b296'),
+    mistAwayColor: new THREE.Color('#6a7ca8'),
     mistStrength: 0.92,
     mieG: 0.80,
     mieStrength: 0.68,
@@ -163,6 +202,7 @@ const KEYFRAMES: SkyKeyframe[] = [
     zenithTint: new THREE.Color('#1452b5'),
     horizonTint: new THREE.Color('#b6d6ee'),
     mistColor: new THREE.Color('#c2d7e8'),
+    mistAwayColor: new THREE.Color('#8cb5e0'),
     mistStrength: 0.65,
     mieG: 0.76,
     mieStrength: 0.32,
@@ -182,11 +222,32 @@ const KEYFRAMES: SkyKeyframe[] = [
     zenithTint: new THREE.Color('#071f5e'),
     horizonTint: new THREE.Color('#ff9638'),
     mistColor: new THREE.Color('#d8a57c'),
+    mistAwayColor: new THREE.Color('#4f6492'),
     mistStrength: 0.90,
     mieG: 0.82,
     mieStrength: 0.85,
     sunDiscStrength: 13.5,
     moonFactor: 0.0,
+  },
+  {
+    // 0.86 Blue Hour — cool cobalt zenith fill keeps dusk shadow planes sculpted instead of collapsing black
+    t: 0.86,
+    elevationDeg: -3.5,
+    azimuthDeg: 86,
+    sunColor: new THREE.Color('#8a95d4'),
+    sunIntensity: 0.35,
+    hemiSky: new THREE.Color('#5672b8'),
+    hemiGround: new THREE.Color('#242534'),
+    hemiIntensity: 1.45,
+    zenithTint: new THREE.Color('#0e1d44'),
+    horizonTint: new THREE.Color('#6a5b7c'),
+    mistColor: new THREE.Color('#665a74'),
+    mistAwayColor: new THREE.Color('#2d3b62'),
+    mistStrength: 0.88,
+    mieG: 0.78,
+    mieStrength: 0.45,
+    sunDiscStrength: 0.0,
+    moonFactor: 0.35,
   },
   {
     // 1.00 Moonlight
@@ -201,6 +262,7 @@ const KEYFRAMES: SkyKeyframe[] = [
     zenithTint: new THREE.Color('#030816'),
     horizonTint: new THREE.Color('#112040'),
     mistColor: new THREE.Color('#0f1a33'),
+    mistAwayColor: new THREE.Color('#0a1328'),
     mistStrength: 0.85,
     mieG: 0.74,
     mieStrength: 0.28,
@@ -222,6 +284,7 @@ function computeArcDirection(
 
 const MIST_PARS_FRAGMENT = /* glsl */ `
 uniform vec3 uSbMistColor;
+uniform vec3 uSbMistAwayColor;
 uniform vec3 uSbMistSunColor;
 uniform vec3 uSbMistSunDir;
 uniform float uSbMistStart;
@@ -229,21 +292,59 @@ uniform float uSbMistEnd;
 uniform float uSbMistMaxOpacity;
 uniform float uSbMistBaseY;
 uniform float uSbMistHeightFalloff;
+uniform float uSbMistValleyDensity;
+uniform float uSbMistValleyFalloff;
+uniform float uSbMistValleyBaseY;
+uniform float uSbSunlineEnabled;
+uniform float uSbSunlineY;
+uniform float uSbSunlineSoft;
 `;
 
-const MIST_WATER_FRAGMENT = /* glsl */ `
+function buildMistFragmentChunk(worldPosVar: string): string {
+  return /* glsl */ `
 {
-  vec3 sbMistDelta = vWorldPos - cameraPosition;
+  vec3 sbMistDelta = ${worldPosVar} - cameraPosition;
   float sbMistDist = length( sbMistDelta );
   float sbDistT = smoothstep( uSbMistStart, max( uSbMistEnd, uSbMistStart + 1.0 ), sbMistDist );
-  float sbHeightAtten = exp( -max( vWorldPos.y - uSbMistBaseY, 0.0 ) / max( uSbMistHeightFalloff, 1.0 ) );
+  float sbHeightAtten = exp( -max( ${worldPosVar}.y - uSbMistBaseY, 0.0 ) / max( uSbMistHeightFalloff, 1.0 ) );
   float sbFogAmt = clamp( sbDistT * sbHeightAtten * uSbMistMaxOpacity, 0.0, uSbMistMaxOpacity );
+  if ( uSbMistValleyDensity > 0.00001 ) {
+    float sbDy = ${worldPosVar}.y - cameraPosition.y;
+    float sbK = max( uSbMistValleyFalloff, 0.001 );
+    float sbCamH = cameraPosition.y - uSbMistValleyBaseY;
+    float sbEndH = ${worldPosVar}.y - uSbMistValleyBaseY;
+    float sbExpCam = exp( -clamp( sbK * sbCamH, -20.0, 20.0 ) );
+    float sbExpEnd = exp( -clamp( sbK * sbEndH, -20.0, 20.0 ) );
+    float sbTau = abs( sbDy ) < 0.05
+      ? uSbMistValleyDensity * sbMistDist * 0.5 * ( sbExpCam + sbExpEnd )
+      : uSbMistValleyDensity * sbMistDist * ( sbExpCam - sbExpEnd ) / ( sbK * sbDy );
+    float sbValleyAmt = 1.0 - exp( -max( sbTau, 0.0 ) );
+    sbFogAmt = max( sbFogAmt, clamp( sbValleyAmt, 0.0, 0.96 ) );
+  }
   vec3 sbViewDir = sbMistDelta / max( sbMistDist, 0.0001 );
-  float sbInScatter = pow( clamp( dot( sbViewDir, normalize( uSbMistSunDir ) ), 0.0, 1.0 ), 5.0 );
-  vec3 sbMistFinalCol = mix( uSbMistColor, uSbMistSunColor, sbInScatter * 0.45 );
+  vec3 sbSunDirN = normalize( uSbMistSunDir );
+  vec2 sbFlatView = sbViewDir.xz;
+  vec2 sbFlatSun = sbSunDirN.xz;
+  float sbFlatVLen = length( sbFlatView );
+  float sbFlatSLen = length( sbFlatSun );
+  float sbAzDot = ( sbFlatVLen > 1e-4 && sbFlatSLen > 1e-4 )
+    ? max( dot( sbFlatView / sbFlatVLen, sbFlatSun / sbFlatSLen ), 0.0 )
+    : 0.0;
+  vec3 sbHazeBase = mix( uSbMistAwayColor, uSbMistColor, pow( sbAzDot, 3.0 ) );
+  float sbMu = clamp( dot( sbViewDir, sbSunDirN ), 0.0, 1.0 );
+  float sbSunGlow = pow( sbMu, 14.0 ) * 0.14 + pow( sbMu, 48.0 ) * 0.45;
+  vec3 sbMistFinalCol = mix( sbHazeBase, uSbMistSunColor, clamp( sbSunGlow, 0.0, 0.85 ) );
+  if ( uSbSunlineEnabled > 0.5 ) {
+    float sbBelow = 1.0 - smoothstep( uSbSunlineY - uSbSunlineSoft, uSbSunlineY + uSbSunlineSoft, ${worldPosVar}.y );
+    vec3 sbCoolTint = mix( vec3( 1.0 ), vec3( 0.72, 0.78, 0.96 ), sbBelow * 0.55 );
+    gl_FragColor.rgb *= sbCoolTint;
+  }
   gl_FragColor.rgb = mix( gl_FragColor.rgb, sbMistFinalCol, sbFogAmt );
 }
 `;
+}
+
+const MIST_WATER_FRAGMENT = buildMistFragmentChunk('vWorldPos');
 
 interface PhysicalSkyUniformMap {
   [uniform: string]: THREE.IUniform<unknown>;
@@ -778,8 +879,11 @@ export function createPhysicalSky(
     applyCloudOptions(opts.clouds);
   }
 
+  const customMistAwayColor =
+    opts.mistAwayColor !== undefined ? new THREE.Color(opts.mistAwayColor) : null;
   const mistUniforms: Record<string, THREE.IUniform<unknown>> = {
     uSbMistColor: { value: new THREE.Color('#dba680') },
+    uSbMistAwayColor: { value: new THREE.Color(opts.mistAwayColor ?? '#4f6492') },
     uSbMistSunColor: { value: new THREE.Color('#ffa858') },
     uSbMistSunDir: { value: sunDirection.clone() },
     uSbMistStart: { value: Math.max(0, opts.mistStartDist ?? 100) },
@@ -787,7 +891,17 @@ export function createPhysicalSky(
     uSbMistMaxOpacity: { value: THREE.MathUtils.clamp(opts.mistMaxOpacity ?? 0.52, 0, 1) },
     uSbMistBaseY: { value: opts.mistBaseY ?? 0 },
     uSbMistHeightFalloff: { value: Math.max(1, opts.mistHeightFalloff ?? 28) },
+    uSbMistValleyDensity: { value: Math.max(0, opts.valleyMistDensity ?? 0) },
+    uSbMistValleyFalloff: { value: Math.max(0.001, opts.valleyMistFalloff ?? 0.045) },
+    uSbMistValleyBaseY: { value: opts.valleyMistBaseY ?? 0 },
+    uSbSunlineEnabled: {
+      value: opts.sunlineY !== undefined && opts.sunlineY !== null ? 1.0 : 0.0,
+    },
+    uSbSunlineY: { value: opts.sunlineY ?? 0 },
+    uSbSunlineSoft: { value: Math.max(0.5, opts.sunlineSoftness ?? 24) },
   };
+  let currentElevDeg = 9.5;
+  let currentAzDeg = 66 + azimuthOffsetDeg;
 
   const skyGeometry = new THREE.SphereGeometry(skyRadius, 40, 24);
   const skyShaderMaterial = createPhysicalSkyMaterial(skyUniforms, canRenderToTarget);
@@ -876,10 +990,11 @@ export function createPhysicalSky(
     }
   }
 
+  const shadowsEnabled = stage.renderer.shadowMap.enabled;
   const sunLight = new THREE.DirectionalLight('#ffa858', 3.1);
   sunLight.name = 'stageblock_physical_sun';
   sunLight.target.position.set(0, 0, 0);
-  sunLight.castShadow = stage.renderer.shadowMap.enabled;
+  sunLight.castShadow = shadowsEnabled;
   sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
   sunLight.shadow.camera.near = 1;
   sunLight.shadow.camera.far = 260;
@@ -955,6 +1070,8 @@ export function createPhysicalSky(
 
     const elevDeg = THREE.MathUtils.lerp(k0.elevationDeg, k1.elevationDeg, s);
     const azDeg = THREE.MathUtils.lerp(k0.azimuthDeg, k1.azimuthDeg, s) + azimuthOffsetDeg;
+    currentElevDeg = elevDeg;
+    currentAzDeg = azDeg;
     computeArcDirection(azDeg, elevDeg, sunDirection);
 
     skyUniforms.uSunDir.value.copy(sunDirection);
@@ -971,9 +1088,12 @@ export function createPhysicalSky(
     );
     skyUniforms.uMoonFactor.value = THREE.MathUtils.lerp(k0.moonFactor, k1.moonFactor, s);
 
+    const sunHorizonFade = THREE.MathUtils.smoothstep(elevDeg, 0.0, 2.5);
     sunLight.position.copy(sunDirection).multiplyScalar(110);
     sunLight.color.copy(skyUniforms.uSunColor.value);
-    sunLight.intensity = THREE.MathUtils.lerp(k0.sunIntensity, k1.sunIntensity, s);
+    sunLight.intensity =
+      THREE.MathUtils.lerp(k0.sunIntensity, k1.sunIntensity, s) * sunHorizonFade;
+    sunLight.castShadow = shadowsEnabled && elevDeg > 0.5;
 
     // Opposite-azimuth cool sky bounce sculpts shadow sides with chromatic depth instead of flat grey ambient
     bounceLight.position.set(
@@ -989,6 +1109,13 @@ export function createPhysicalSky(
     hemiLight.intensity = THREE.MathUtils.lerp(k0.hemiIntensity, k1.hemiIntensity, s) * 0.84;
 
     (mistUniforms.uSbMistColor.value as THREE.Color).copy(k0.mistColor).lerp(k1.mistColor, s);
+    if (customMistAwayColor) {
+      (mistUniforms.uSbMistAwayColor.value as THREE.Color).copy(customMistAwayColor);
+    } else {
+      (mistUniforms.uSbMistAwayColor.value as THREE.Color)
+        .copy(k0.mistAwayColor)
+        .lerp(k1.mistAwayColor, s);
+    }
     (mistUniforms.uSbMistSunColor.value as THREE.Color).copy(skyUniforms.uSunColor.value);
     (mistUniforms.uSbMistSunDir.value as THREE.Vector3).copy(sunDirection);
     const baseOpacity = THREE.MathUtils.clamp(opts.mistMaxOpacity ?? 0.52, 0, 1);
@@ -1025,7 +1152,7 @@ export function createPhysicalSky(
   function applyAerialMist<T extends THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>(
     material: T,
   ): T {
-    appendShaderHook(material, 'sky_mist_v1', (shader) => {
+    appendShaderHook(material, 'sky_mist_v2', (shader) => {
       for (const [k, u] of Object.entries(mistUniforms)) {
         shader.uniforms[k] = u;
       }
@@ -1059,20 +1186,7 @@ export function createPhysicalSky(
             '#include <common>',
             `#include <common>\nvarying vec3 vSbMistWorldPos;\n${MIST_PARS_FRAGMENT}`,
           )
-          .replace(
-            '#include <fog_fragment>',
-            `{
-              vec3 sbMistDelta = vSbMistWorldPos - cameraPosition;
-              float sbMistDist = length( sbMistDelta );
-              float sbDistT = smoothstep( uSbMistStart, max( uSbMistEnd, uSbMistStart + 1.0 ), sbMistDist );
-              float sbHeightAtten = exp( -max( vSbMistWorldPos.y - uSbMistBaseY, 0.0 ) / max( uSbMistHeightFalloff, 1.0 ) );
-              float sbFogAmt = clamp( sbDistT * sbHeightAtten * uSbMistMaxOpacity, 0.0, uSbMistMaxOpacity );
-              vec3 sbViewDir = sbMistDelta / max( sbMistDist, 0.0001 );
-              float sbInScatter = pow( clamp( dot( sbViewDir, normalize( uSbMistSunDir ) ), 0.0, 1.0 ), 5.0 );
-              vec3 sbMistFinalCol = mix( uSbMistColor, uSbMistSunColor, sbInScatter * 0.45 );
-              gl_FragColor.rgb = mix( gl_FragColor.rgb, sbMistFinalCol, sbFogAmt );
-            }`,
-          );
+          .replace('#include <fog_fragment>', buildMistFragmentChunk('vSbMistWorldPos'));
       }
     });
 
@@ -1083,6 +1197,104 @@ export function createPhysicalSky(
     if (disposed) return;
     applyCloudOptions(cloudOpts);
     bakeSkyTexture();
+  }
+
+  function setSunline(y: number | null, softness?: number): void {
+    if (disposed) return;
+    if (y === null || !Number.isFinite(y)) {
+      mistUniforms.uSbSunlineEnabled.value = 0.0;
+      return;
+    }
+    mistUniforms.uSbSunlineEnabled.value = 1.0;
+    mistUniforms.uSbSunlineY.value = y;
+    if (softness !== undefined && Number.isFinite(softness)) {
+      mistUniforms.uSbSunlineSoft.value = Math.max(0.5, softness);
+    }
+  }
+
+  function applyArtDirection(preset: SkyArtDirectionInput): void {
+    if (disposed) return;
+    if (preset.sun) {
+      if (
+        (preset.sun.elevationDeg !== undefined && preset.sun.elevationDeg !== null) ||
+        preset.sun.azimuthDeg !== undefined
+      ) {
+        if (preset.sun.elevationDeg !== undefined && preset.sun.elevationDeg !== null) {
+          currentElevDeg = preset.sun.elevationDeg;
+        }
+        if (preset.sun.azimuthDeg !== undefined) {
+          currentAzDeg = preset.sun.azimuthDeg + azimuthOffsetDeg;
+        }
+        computeArcDirection(currentAzDeg, currentElevDeg, sunDirection);
+        skyUniforms.uSunDir.value.copy(sunDirection);
+        sunLight.position.copy(sunDirection).multiplyScalar(110);
+        (mistUniforms.uSbMistSunDir.value as THREE.Vector3).copy(sunDirection);
+      }
+      if (preset.sun.color !== undefined) {
+        sunLight.color.set(preset.sun.color);
+        skyUniforms.uSunColor.value.set(preset.sun.color);
+        (mistUniforms.uSbMistSunColor.value as THREE.Color).set(preset.sun.color);
+      }
+      if (preset.sun.intensity !== undefined && Number.isFinite(preset.sun.intensity)) {
+        sunLight.intensity = preset.sun.intensity;
+      }
+      sunLight.castShadow = shadowsEnabled && currentElevDeg > 0.5;
+    }
+    if (preset.fill) {
+      if (preset.fill.skyColor !== undefined) {
+        hemiLight.color.set(preset.fill.skyColor);
+        skyUniforms.uZenithColor.value.set(preset.fill.skyColor).multiplyScalar(0.45);
+      }
+      if (preset.fill.groundColor !== undefined) {
+        hemiLight.groundColor.set(preset.fill.groundColor);
+        skyUniforms.uGroundColor.value.set(preset.fill.groundColor);
+      }
+      if (preset.fill.intensity !== undefined && Number.isFinite(preset.fill.intensity)) {
+        hemiLight.intensity = preset.fill.intensity;
+      }
+    }
+    if (preset.fog?.sunColor !== undefined || preset.sun?.color !== undefined) {
+      skyUniforms.uHorizonColor.value.set(preset.fog?.sunColor ?? preset.sun!.color!);
+    }
+    if (preset.fog) {
+      if (preset.fog.sunColor !== undefined) {
+        (mistUniforms.uSbMistColor.value as THREE.Color).set(preset.fog.sunColor);
+      }
+      if (preset.fog.awayColor !== undefined) {
+        (mistUniforms.uSbMistAwayColor.value as THREE.Color).set(preset.fog.awayColor);
+      }
+      if (preset.fog.maxOpacity !== undefined && Number.isFinite(preset.fog.maxOpacity)) {
+        mistUniforms.uSbMistMaxOpacity.value = THREE.MathUtils.clamp(preset.fog.maxOpacity, 0, 1);
+      } else if (preset.fog.density !== undefined && Number.isFinite(preset.fog.density)) {
+        const d = Math.max(0, preset.fog.density);
+        if (d === 0) {
+          mistUniforms.uSbMistMaxOpacity.value = 0;
+        } else if (d <= 0.1) {
+          mistUniforms.uSbMistMaxOpacity.value = THREE.MathUtils.clamp(
+            1 - Math.exp(-d * 120),
+            0.15,
+            0.88,
+          );
+          mistUniforms.uSbMistStart.value = THREE.MathUtils.clamp(0.45 / d, 15, 160);
+          mistUniforms.uSbMistEnd.value = THREE.MathUtils.clamp(1.35 / d, 65, 420);
+        } else {
+          mistUniforms.uSbMistMaxOpacity.value = THREE.MathUtils.clamp(d, 0, 1);
+        }
+      }
+      if (preset.fog.valleyDensity !== undefined && Number.isFinite(preset.fog.valleyDensity)) {
+        mistUniforms.uSbMistValleyDensity.value = Math.max(0, preset.fog.valleyDensity);
+      }
+    }
+    bounceLight.position.set(
+      -sunDirection.x * 80,
+      Math.max(0.32, sunDirection.y * 0.55 + 0.34) * 80,
+      -sunDirection.z * 80,
+    );
+    bounceLight.color
+      .copy(skyUniforms.uZenithColor.value)
+      .lerp(skyUniforms.uHorizonColor.value, 0.38);
+    bounceLight.intensity = hemiLight.intensity * 0.8;
+    bakeIbl();
   }
 
   function update(dt: number, elapsed?: number): void {
@@ -1167,6 +1379,8 @@ export function createPhysicalSky(
     setTime,
     update,
     setClouds,
+    setSunline,
+    applyArtDirection,
     bakeIbl,
     applyAerialMist,
     dispose,
