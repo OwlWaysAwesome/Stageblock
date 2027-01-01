@@ -7,6 +7,7 @@ import {
   getStringFlag,
   type ParsedArgs,
 } from './args.js';
+import { assertSafeRemoteUrl, readResponseBufferWithLimit } from './security.js';
 import type {
   AssetManifest,
   DemProviderKind,
@@ -647,6 +648,12 @@ export async function fetchGeo(options: FetchGeoOptions): Promise<FetchGeoResult
   let roads: GeoRoadFeature[] = [];
   let water: GeoWaterFeature[] = [];
   const overpassUrl = options.overpassUrl ?? DEFAULT_OVERPASS_URL;
+  assertSafeRemoteUrl(overpassUrl, {
+    requireHttps: false,
+    allowLoopback: true,
+    allowPrivate: false,
+    label: 'Overpass API URL',
+  });
   const overpassQuery = `[out:json][timeout:25];(way["building"](around:${radiusMeters},${lat},${lon});way["highway"](around:${radiusMeters},${lat},${lon});way["natural"="water"](around:${radiusMeters},${lat},${lon}););(._;>;);out body;`;
   try {
     const osmRes = await fetchWithTimeout(
@@ -681,6 +688,12 @@ export async function fetchGeo(options: FetchGeoOptions): Promise<FetchGeoResult
     dem = createFlatDemGrid(radiusMeters, gridSize, 'flat');
   } else if (demProvider === 'open-elevation') {
     const demUrl = options.demUrl ?? DEFAULT_OPEN_ELEVATION_URL;
+    assertSafeRemoteUrl(demUrl, {
+      requireHttps: false,
+      allowLoopback: true,
+      allowPrivate: false,
+      label: 'DEM API URL',
+    });
     try {
       const locations: Array<{ latitude: number; longitude: number }> = [];
       const half = extentMeters * 0.5;
@@ -720,6 +733,13 @@ export async function fetchGeo(options: FetchGeoOptions): Promise<FetchGeoResult
     }
   } else {
     const demTemplate = options.demUrl ?? DEFAULT_TERRARIUM_URL;
+    const demProbe = demTemplate.replace(/\{[zxy]\}/g, '0');
+    assertSafeRemoteUrl(demProbe, {
+      requireHttps: false,
+      allowLoopback: true,
+      allowPrivate: false,
+      label: 'DEM tile URL template',
+    });
     try {
       const half = extentMeters * 0.5;
       const [nwLat, nwLon] = localMetersToLatLon(-half, -half, lat, lon);
@@ -744,10 +764,22 @@ export async function fetchGeo(options: FetchGeoOptions): Promise<FetchGeoResult
             .replace('{x}', String(tx))
             .replace('{y}', String(ty));
           const res = await fetchWithTimeout(fetchImpl, tileUrl, {}, timeoutMs);
+          if (res.url) {
+            assertSafeRemoteUrl(res.url, {
+              requireHttps: false,
+              allowLoopback: true,
+              allowPrivate: false,
+              label: 'Terrarium tile redirect URL',
+            });
+          }
           if (!res.ok) {
             throw new Error(`Terrarium tile ${zoom}/${tx}/${ty} HTTP ${res.status}`);
           }
-          const pngBuf = Buffer.from(await res.arrayBuffer());
+          const pngBuf = await readResponseBufferWithLimit(
+            res,
+            16 * 1024 * 1024,
+            'Terrarium DEM tile',
+          );
           const { data, info } = await sharp(pngBuf)
             .ensureAlpha()
             .raw()

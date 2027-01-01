@@ -4,6 +4,12 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  ALLOWED_CHROME_BASENAMES,
+  assertSafeNavigationUrl,
+  isLoopbackHostname,
+  validateExecutablePath,
+} from './security.js';
 
 export interface CdpSessionAdapter {
   driver: 'playwright' | 'chrome-cdp';
@@ -29,7 +35,10 @@ export function delay(ms: number): Promise<void> {
 
 export async function findChromeBinary(explicitPath?: string): Promise<string | null> {
   if (explicitPath) {
-    return (await fileExists(explicitPath)) ? explicitPath : null;
+    const validated = validateExecutablePath(explicitPath, ALLOWED_CHROME_BASENAMES, {
+      label: 'chromePath',
+    });
+    return (await fileExists(validated)) ? validated : null;
   }
   if (process.env.CHROME_PATH && (await fileExists(process.env.CHROME_PATH))) {
     return process.env.CHROME_PATH;
@@ -79,13 +88,18 @@ function formatCdpRemoteObject(arg: Record<string, unknown>): string {
   return String(arg.type ?? 'unknown');
 }
 
+const MAX_CDP_HANDSHAKE_BYTES = 16 * 1024;
+const MAX_CDP_FRAME_BYTES = 64 * 1024 * 1024;
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
 /**
  * Minimal zero-dependency RFC 6455 text WebSocket client for local loopback CDP
  * (`ws://127.0.0.1:<port>/devtools/page/<id>`), ensuring compatibility on Node 20+.
  */
-class LoopbackCdpSocket {
+export class LoopbackCdpSocket {
   private socket: net.Socket;
-  private buffer: Buffer = Buffer.alloc(0);
+  private rxChunks: Buffer[] = [];
+  private rxBytes = 0;
   private pending = new Map<
     number,
     { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
@@ -116,28 +130,83 @@ class LoopbackCdpSocket {
     this.eventListeners.push(listener);
   }
 
-  static async connect(wsUrl: string): Promise<LoopbackCdpSocket> {
+  static async connect(wsUrl: string, timeoutMs = 10_000): Promise<LoopbackCdpSocket> {
     const parsed = new URL(wsUrl);
+    if (parsed.protocol !== 'ws:') {
+      throw new Error(`CDP WebSocket URL must use ws:// scheme (got "${parsed.protocol}").`);
+    }
     const host = parsed.hostname || '127.0.0.1';
+    if (!isLoopbackHostname(host)) {
+      throw new Error(`CDP WebSocket host "${host}" must be a loopback address.`);
+    }
     const port = Number(parsed.port || 80);
     const reqPath = `${parsed.pathname}${parsed.search}`;
     const key = crypto.randomBytes(16).toString('base64');
+    const expectedAccept = crypto
+      .createHash('sha1')
+      .update(key + WS_GUID)
+      .digest('base64');
 
     return await new Promise<LoopbackCdpSocket>((resolve, reject) => {
-      const sock = net.createConnection({ host, port });
-      let headerBuf = Buffer.alloc(0);
+      const sock = net.createConnection({ host: host.replace(/^\[|\]$/g, ''), port });
+      const headerChunks: Buffer[] = [];
+      let headerBytes = 0;
+      let settled = false;
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        sock.off('data', onHandshake);
+        sock.off('error', onError);
+        sock.off('close', onClose);
+        sock.destroy();
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        fail(new Error(`CDP WebSocket handshake timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
 
       const onHandshake = (chunk: Buffer) => {
-        headerBuf = Buffer.concat([headerBuf, chunk]);
-        const sep = headerBuf.indexOf('\r\n\r\n');
-        if (sep === -1) return;
-        const headerStr = headerBuf.subarray(0, sep).toString('utf8');
-        if (!headerStr.includes('101')) {
-          sock.destroy();
-          reject(new Error(`CDP WebSocket handshake failed: ${headerStr.split('\r\n')[0]}`));
+        headerBytes += chunk.length;
+        if (headerBytes > MAX_CDP_HANDSHAKE_BYTES) {
+          fail(new Error(`CDP WebSocket handshake response exceeded ${MAX_CDP_HANDSHAKE_BYTES} bytes`));
           return;
         }
+        headerChunks.push(chunk);
+        const headerBuf = Buffer.concat(headerChunks, headerBytes);
+        const sep = headerBuf.indexOf('\r\n\r\n');
+        if (sep === -1) return;
+
+        const headerStr = headerBuf.subarray(0, sep).toString('utf8');
+        const lines = headerStr.split('\r\n');
+        const statusLine = lines[0] ?? '';
+        if (!/^HTTP\/1\.[01]\s+101\b/i.test(statusLine)) {
+          fail(new Error(`CDP WebSocket handshake failed: ${statusLine}`));
+          return;
+        }
+        let acceptHeader: string | undefined;
+        for (let i = 1; i < lines.length; i++) {
+          const colon = lines[i].indexOf(':');
+          if (colon === -1) continue;
+          if (lines[i].slice(0, colon).trim().toLowerCase() === 'sec-websocket-accept') {
+            acceptHeader = lines[i].slice(colon + 1).trim();
+            break;
+          }
+        }
+        if (acceptHeader !== expectedAccept) {
+          fail(new Error('CDP WebSocket handshake failed: invalid Sec-WebSocket-Accept header'));
+          return;
+        }
+
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         sock.off('data', onHandshake);
+        sock.off('error', onError);
+        sock.off('close', onClose);
         const client = new LoopbackCdpSocket(sock);
         const leftover = headerBuf.subarray(sep + 4);
         if (leftover.length > 0) {
@@ -146,7 +215,10 @@ class LoopbackCdpSocket {
         resolve(client);
       };
 
-      sock.on('error', reject);
+      const onError = (err: Error) => fail(err);
+      const onClose = () => fail(new Error('CDP WebSocket closed before completing handshake'));
+      sock.on('error', onError);
+      sock.on('close', onClose);
       sock.on('data', onHandshake);
       sock.on('connect', () => {
         const req = [
@@ -196,6 +268,20 @@ class LoopbackCdpSocket {
 
   private fragOpcode: number | null = null;
   private fragChunks: Buffer[] = [];
+  private fragBytes = 0;
+
+  private failProtocol(err: Error): void {
+    for (const [, entry] of this.pending) {
+      entry.reject(err);
+    }
+    this.pending.clear();
+    this.fragOpcode = null;
+    this.fragChunks = [];
+    this.fragBytes = 0;
+    this.rxChunks = [];
+    this.rxBytes = 0;
+    this.close();
+  }
 
   private handleTextPayload(payload: Buffer): void {
     try {
@@ -226,10 +312,17 @@ class LoopbackCdpSocket {
   }
 
   private onData(chunk: Buffer): void {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    while (this.buffer.length >= 2) {
-      const b0 = this.buffer[0];
-      const b1 = this.buffer[1];
+    if (chunk.length === 0) return;
+    this.rxChunks.push(chunk);
+    this.rxBytes += chunk.length;
+    if (this.rxBytes < 2) return;
+
+    let buf = this.rxChunks.length === 1 ? this.rxChunks[0] : Buffer.concat(this.rxChunks, this.rxBytes);
+    let cursor = 0;
+
+    while (buf.length - cursor >= 2) {
+      const b0 = buf[cursor];
+      const b1 = buf[cursor + 1];
       const isFin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const isMasked = (b1 & 0x80) !== 0;
@@ -237,31 +330,44 @@ class LoopbackCdpSocket {
       let offset = 2;
 
       if (payloadLen === 126) {
-        if (this.buffer.length < 4) return;
-        payloadLen = this.buffer.readUInt16BE(2);
+        if (buf.length - cursor < 4) break;
+        payloadLen = buf.readUInt16BE(cursor + 2);
         offset = 4;
       } else if (payloadLen === 127) {
-        if (this.buffer.length < 10) return;
-        payloadLen = Number(this.buffer.readBigUInt64BE(2));
+        if (buf.length - cursor < 10) break;
+        const bigLen = buf.readBigUInt64BE(cursor + 2);
+        if (bigLen > BigInt(MAX_CDP_FRAME_BYTES)) {
+          this.failProtocol(new Error(`CDP WebSocket frame exceeds ${MAX_CDP_FRAME_BYTES} bytes`));
+          return;
+        }
+        payloadLen = Number(bigLen);
         offset = 10;
       }
 
+      if (!Number.isSafeInteger(payloadLen) || payloadLen > MAX_CDP_FRAME_BYTES) {
+        this.failProtocol(new Error(`CDP WebSocket frame exceeds ${MAX_CDP_FRAME_BYTES} bytes`));
+        return;
+      }
+
       const maskLen = isMasked ? 4 : 0;
-      if (this.buffer.length < offset + maskLen + payloadLen) return;
+      const totalFrameLen = offset + maskLen + payloadLen;
+      if (buf.length - cursor < totalFrameLen) break;
 
       const payload = Buffer.from(
-        this.buffer.subarray(offset + maskLen, offset + maskLen + payloadLen),
+        buf.subarray(cursor + offset + maskLen, cursor + totalFrameLen),
       );
       if (isMasked) {
-        const mask = this.buffer.subarray(offset, offset + 4);
+        const mask = buf.subarray(cursor + offset, cursor + offset + 4);
         for (let i = 0; i < payload.length; i++) {
           payload[i] ^= mask[i & 3];
         }
       }
-      this.buffer = this.buffer.subarray(offset + maskLen + payloadLen);
+      cursor += totalFrameLen;
 
       // Control frames (may appear interleaved between fragmented data frames)
       if (opcode === 0x8) {
+        this.rxChunks = [];
+        this.rxBytes = 0;
         this.close();
         return;
       }
@@ -279,25 +385,47 @@ class LoopbackCdpSocket {
         if (isFin) {
           this.fragOpcode = null;
           this.fragChunks = [];
+          this.fragBytes = 0;
           if (opcode === 0x1) {
             this.handleTextPayload(payload);
           }
         } else {
           this.fragOpcode = opcode;
           this.fragChunks = [payload];
+          this.fragBytes = payload.length;
         }
       } else if (opcode === 0x0 && this.fragOpcode !== null) {
+        this.fragBytes += payload.length;
+        if (this.fragBytes > MAX_CDP_FRAME_BYTES) {
+          this.failProtocol(
+            new Error(`CDP fragmented message exceeds ${MAX_CDP_FRAME_BYTES} bytes`),
+          );
+          return;
+        }
         this.fragChunks.push(payload);
         if (isFin) {
-          const full = Buffer.concat(this.fragChunks);
+          const full = Buffer.concat(this.fragChunks, this.fragBytes);
           const origOpcode = this.fragOpcode;
           this.fragOpcode = null;
           this.fragChunks = [];
+          this.fragBytes = 0;
           if (origOpcode === 0x1) {
             this.handleTextPayload(full);
           }
         }
       }
+    }
+
+    if (cursor === buf.length) {
+      this.rxChunks = [];
+      this.rxBytes = 0;
+    } else if (cursor > 0) {
+      const remaining = Buffer.from(buf.subarray(cursor));
+      this.rxChunks = [remaining];
+      this.rxBytes = remaining.length;
+    } else {
+      this.rxChunks = [buf];
+      this.rxBytes = buf.length;
     }
   }
 
@@ -382,6 +510,7 @@ async function openPlaywrightCdpSession(
   height: number,
   deviceScaleFactor = 1,
 ): Promise<CdpSessionAdapter | null> {
+  assertSafeNavigationUrl(url, { allowRemote: true });
   let pw: PlaywrightLike | null = null;
 
   for (const modName of ['playwright', 'playwright-core']) {
@@ -454,6 +583,7 @@ async function openNativeChromeCdpSession(
   explicitChromePath?: string,
   deviceScaleFactor = 1,
 ): Promise<CdpSessionAdapter> {
+  assertSafeNavigationUrl(url, { allowRemote: true });
   const chromeBin = await findChromeBinary(explicitChromePath);
   if (!chromeBin) {
     throw new Error(
@@ -466,8 +596,19 @@ async function openNativeChromeCdpSession(
 
   const port = await findFreePort();
   const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stageblock-cdp-chrome-'));
+  const useLinuxCiFlags =
+    process.platform === 'linux' &&
+    (process.env.CI === 'true' || process.env.STAGEBLOCK_CHROME_NO_SANDBOX === '1');
   const chromeArgs = [
     '--headless=new',
+    ...(useLinuxCiFlags
+      ? [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--enable-unsafe-swiftshader',
+        ]
+      : []),
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${userDataDir}`,
     `--window-size=${width},${height}`,
@@ -485,78 +626,123 @@ async function openNativeChromeCdpSession(
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   // Drain stderr continuously so Chrome never deadlocks on a full 64KB OS pipe buffer
-  chromeProc.stderr?.resume();
-
-  let wsDebuggerUrl: string | null = null;
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    try {
-      const resp = await fetch(`http://127.0.0.1:${port}/json/list`);
-      if (resp.ok) {
-        const pages = (await resp.json()) as Array<{ type?: string; webSocketDebuggerUrl?: string }>;
-        const target = pages.find((p) => p.type === 'page' && p.webSocketDebuggerUrl);
-        if (target?.webSocketDebuggerUrl) {
-          wsDebuggerUrl = target.webSocketDebuggerUrl;
-          break;
-        }
-      }
-    } catch {
-      // retry until Chrome binds port
+  let stderrTail = '';
+  chromeProc.stderr?.on('data', (chunk: Buffer | string) => {
+    stderrTail += chunk.toString();
+    if (stderrTail.length > 4096) {
+      stderrTail = stderrTail.slice(-4096);
     }
-    await delay(120);
-  }
+  });
 
-  if (!wsDebuggerUrl) {
-    chromeProc.kill('SIGKILL');
-    await fs.rm(userDataDir, { recursive: true, force: true });
-    throw new Error(`Timed out waiting for headless Chrome DevTools on port ${port}.`);
-  }
+  let cleanedUp = false;
+  const cleanupChrome = async (sock?: LoopbackCdpSocket | null): Promise<void> => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    try {
+      sock?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      chromeProc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    await delay(150);
+    if (chromeProc.exitCode === null && chromeProc.signalCode === null) {
+      try {
+        chromeProc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+  };
 
-  const sock = await LoopbackCdpSocket.connect(wsDebuggerUrl);
-  sock.onEvent((method, params) => {
-    if (method === 'Runtime.consoleAPICalled' && params.type === 'error') {
-      const args = Array.isArray(params.args) ? (params.args as Array<Record<string, unknown>>) : [];
-      consoleErrors.push(args.map(formatCdpRemoteObject).join(' ') || 'console.error');
-    } else if (method === 'Runtime.exceptionThrown') {
-      const details = params.exceptionDetails as
-        | { text?: string; exception?: { description?: string } }
-        | undefined;
-      pageErrors.push(
-        details?.exception?.description ?? details?.text ?? 'Uncaught runtime exception',
+  let sock: LoopbackCdpSocket | null = null;
+  try {
+    let wsDebuggerUrl: string | null = null;
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      if (chromeProc.exitCode !== null || chromeProc.signalCode !== null) {
+        const tail = stderrTail.trim();
+        throw new Error(
+          `Headless Chrome exited early (code=${chromeProc.exitCode}, signal=${chromeProc.signalCode})${tail ? `: ${tail}` : '.'}`,
+        );
+      }
+      try {
+        const resp = await fetch(`http://127.0.0.1:${port}/json/list`);
+        if (resp.ok) {
+          const pages = (await resp.json()) as Array<{ type?: string; webSocketDebuggerUrl?: string }>;
+          const target = pages.find((p) => p.type === 'page' && p.webSocketDebuggerUrl);
+          if (target?.webSocketDebuggerUrl) {
+            wsDebuggerUrl = target.webSocketDebuggerUrl;
+            break;
+          }
+        }
+      } catch {
+        // retry until Chrome binds port
+      }
+      await delay(120);
+    }
+
+    if (!wsDebuggerUrl) {
+      const tail = stderrTail.trim();
+      throw new Error(
+        `Timed out waiting for headless Chrome DevTools on port ${port}${tail ? `: ${tail}` : '.'}`,
       );
     }
-  });
 
-  await sock.send('Page.enable');
-  await sock.send('Runtime.enable');
-  await sock.send('Emulation.setDeviceMetricsOverride', {
-    width,
-    height,
-    deviceScaleFactor,
-    mobile: false,
-  });
-  await sock.send('Page.navigate', { url });
-
-  // Wait for document readyState === 'complete'
-  const navDeadline = Date.now() + 20_000;
-  while (Date.now() < navDeadline) {
-    const state = await sock.send('Runtime.evaluate', {
-      expression: 'document.readyState',
-      returnByValue: true,
+    sock = await LoopbackCdpSocket.connect(wsDebuggerUrl);
+    sock.onEvent((method, params) => {
+      if (method === 'Runtime.consoleAPICalled' && params.type === 'error') {
+        const args = Array.isArray(params.args) ? (params.args as Array<Record<string, unknown>>) : [];
+        consoleErrors.push(args.map(formatCdpRemoteObject).join(' ') || 'console.error');
+      } else if (method === 'Runtime.exceptionThrown') {
+        const details = params.exceptionDetails as
+          | { text?: string; exception?: { description?: string } }
+          | undefined;
+        pageErrors.push(
+          details?.exception?.description ?? details?.text ?? 'Uncaught runtime exception',
+        );
+      }
     });
-    if ((state.result as { value?: string } | undefined)?.value === 'complete') {
-      break;
+
+    await sock.send('Page.enable');
+    await sock.send('Runtime.enable');
+    await sock.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor,
+      mobile: false,
+    });
+    await sock.send('Page.navigate', { url });
+
+    // Wait for document readyState === 'complete'
+    const navDeadline = Date.now() + 20_000;
+    while (Date.now() < navDeadline) {
+      const state = await sock.send('Runtime.evaluate', {
+        expression: 'document.readyState',
+        returnByValue: true,
+      });
+      if ((state.result as { value?: string } | undefined)?.value === 'complete') {
+        break;
+      }
+      await delay(100);
     }
-    await delay(100);
+  } catch (err) {
+    await cleanupChrome(sock);
+    throw err;
   }
 
+  const activeSock = sock;
   return {
     driver: 'chrome-cdp',
     consoleErrors,
     pageErrors,
-    send: (method, params) => sock.send(method, params),
+    send: (method, params) => activeSock.send(method, params),
     evaluate: async <T>(expression: string): Promise<T> => {
-      const res = await sock.send('Runtime.evaluate', {
+      const res = await activeSock.send('Runtime.evaluate', {
         expression,
         awaitPromise: true,
         returnByValue: true,
@@ -564,13 +750,7 @@ async function openNativeChromeCdpSession(
       return extractCdpEvaluateValue<T>(res);
     },
     close: async () => {
-      sock.close();
-      chromeProc.kill('SIGTERM');
-      await delay(150);
-      if (chromeProc.exitCode === null && chromeProc.signalCode === null) {
-        chromeProc.kill('SIGKILL');
-      }
-      await fs.rm(userDataDir, { recursive: true, force: true });
+      await cleanupChrome(activeSock);
     },
   };
 }

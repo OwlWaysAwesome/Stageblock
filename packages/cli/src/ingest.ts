@@ -30,6 +30,7 @@ import {
   encodeGlbTexturesToKtx2,
   maybeEnsureBasisTranscoderForOutDir,
 } from './ktx2.js';
+import { assertContainedPath } from './security.js';
 import {
   ASSET_SOURCES,
   type AssetKtx2Info,
@@ -573,8 +574,94 @@ async function readExistingManifest(paths: string[]): Promise<Partial<AssetManif
   return null;
 }
 
+async function assertSafeGltfExternalUris(inputPath: string): Promise<void> {
+  const buf = await fs.readFile(inputPath);
+  const ext = path.extname(inputPath).toLowerCase();
+  const isGlbMagic = buf.byteLength >= 4 && buf.readUInt32LE(0) === 0x46546c67;
+
+  let jsonText: string | null = null;
+  if (isGlbMagic || ext === '.glb') {
+    if (buf.byteLength < 20) return;
+    const chunkLen = buf.readUInt32LE(12);
+    const chunkType = buf.readUInt32LE(16);
+    if (chunkType === 0x4e4f534a && 20 + chunkLen <= buf.byteLength) {
+      jsonText = buf.subarray(20, 20 + chunkLen).toString('utf8');
+    }
+  } else if (ext === '.gltf') {
+    jsonText = buf.toString('utf8');
+  } else {
+    return;
+  }
+
+  if (!jsonText) return;
+  let parsed: { buffers?: Array<{ uri?: unknown }>; images?: Array<{ uri?: unknown }> };
+  try {
+    parsed = JSON.parse(jsonText) as typeof parsed;
+  } catch {
+    return;
+  }
+
+  const baseDir = path.dirname(inputPath);
+  const validateUri = async (rawUri: unknown, section: 'buffers' | 'images'): Promise<void> => {
+    if (typeof rawUri !== 'string') return;
+    if (/^data:/i.test(rawUri)) return;
+    if (
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUri) ||
+      rawUri.startsWith('//') ||
+      rawUri.startsWith('/') ||
+      rawUri.startsWith('\\') ||
+      path.isAbsolute(rawUri)
+    ) {
+      throw new Error(
+        `Blocked glTF ${section} external URI "${rawUri}": only embedded data: URIs or relative paths inside "${baseDir}" are permitted.`,
+      );
+    }
+
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawUri);
+    } catch {
+      throw new Error(`Blocked malformed percent-encoded glTF ${section} URI "${rawUri}".`);
+    }
+
+    if (
+      decoded.includes('\0') ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded) ||
+      decoded.startsWith('//') ||
+      decoded.startsWith('/') ||
+      decoded.startsWith('\\') ||
+      path.isAbsolute(decoded)
+    ) {
+      throw new Error(
+        `Blocked glTF ${section} external URI "${rawUri}": resolves outside allowed asset directory "${baseDir}".`,
+      );
+    }
+
+    await assertContainedPath(baseDir, path.resolve(baseDir, rawUri), {
+      allowEqual: false,
+      label: `glTF ${section} URI`,
+    });
+    await assertContainedPath(baseDir, path.resolve(baseDir, decoded), {
+      allowEqual: false,
+      label: `glTF ${section} URI`,
+    });
+  };
+
+  if (Array.isArray(parsed.buffers)) {
+    for (const entry of parsed.buffers) {
+      await validateUri(entry?.uri, 'buffers');
+    }
+  }
+  if (Array.isArray(parsed.images)) {
+    for (const entry of parsed.images) {
+      await validateUri(entry?.uri, 'images');
+    }
+  }
+}
+
 export async function ingestAsset(options: IngestOptions): Promise<IngestResult> {
   const inputPath = path.resolve(options.inputPath);
+  await assertSafeGltfExternalUris(inputPath);
   const outDir = path.resolve(options.outDir);
   const textureFormat: AssetTextureFormat =
     options.ktx2 || options.format === 'ktx2' ? 'ktx2' : 'webp';

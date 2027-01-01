@@ -193,10 +193,30 @@ export function typecheckTouch(stage?: StageKit.StageHandle) {
 
     const sky = StageKit.createPhysicalSky(stage, {
       time: 0.72,
+      mistAwayColor: '#4f6492',
+      valleyMistDensity: 0.004,
+      valleyMistFalloff: 0.045,
+      sunlineY: 12,
       clouds: { enabled: true, style: 'volumetric', coverage: 0.5, windSpeed: 0.02 },
     });
     sky.update(0.016, 1.0);
     sky.setClouds({ style: 'stylized', silverLining: 0.8 });
+    sky.setSunline(14, 20);
+    sky.applyArtDirection({
+      sun: { elevationDeg: 18, azimuthDeg: 60, color: '#ffc080', intensity: 3.2 },
+      fill: { skyColor: '#7898d0', groundColor: '#3a3028', intensity: 0.7 },
+      fog: { sunColor: '#d8a57c', awayColor: '#4f6492', density: 0.5, valleyDensity: 0.003 },
+    });
+    s2.setTimeScale?.(0.25);
+    const ts: number | undefined = s2.getTimeScale?.();
+    const sgTerrain = StageKit.createTerrain({
+      size: [20, 20],
+      segments: [8, 8],
+      sunlitGround: { specularScale: 0.32, sunLift: 0.22 },
+    });
+    sgTerrain.setSunDirection(sky.sunDirection);
+    sgTerrain.dispose();
+    void ts;
 
     const csm = StageKit.createCascadedShadows(stage, {
       cascades: 3,
@@ -277,7 +297,21 @@ ${hasWebGpu ? `  // v1.0 + v3.0 WebGPU + TSL forward path type checks
     });
     const detachDirector = WebGpuKit.attachWebGpuDirectorApi(adapted, { heroRoot: obj });
     detachDirector();
-  }` : ''}
+  }
+  const tslFoliagePromise: Promise<WebGpuKit.TslThinFoliageResult> =
+    WebGpuKit.createTslThinFoliageMaterial({
+      mode: 'leaf',
+      transmit: 0.36,
+      wrap: 0.4,
+      specular: 0.35,
+      skySheen: 0.22,
+    });
+  const tslGroundPromise: Promise<WebGpuKit.TslSunlitGroundResult> =
+    WebGpuKit.createTslSunlitGroundMaterial({
+      specularScale: 0.32,
+      sunLift: 0.22,
+    });
+  void { tslFoliagePromise, tslGroundPromise };` : ''}
 
 ${hasTiles ? `  // v1.0 + v3.0 Real-world GIS & 3D Tiles context type checks
   const localMeters: [number, number] = TilesKit.latLonToLocalMeters(37.775, -122.419, 37.774, -122.419);
@@ -1206,6 +1240,14 @@ ${hasTiles ? `  // v1.0 + v3.0 Real-world GIS & 3D Tiles context type checks
       const tslPhys = await WebGpuKit.createTslPbrMaterial({ physical: true, clearcoat: 0.5 });
       assert(tslPhys.material && tslPhys.material.isMeshPhysicalNodeMaterial, 'Expected MeshPhysicalNodeMaterial');
       tslPhys.dispose();
+
+      const tslFoliage = await WebGpuKit.createTslThinFoliageMaterial({ mode: 'leaf', transmit: 0.36, wrap: 0.4 });
+      assert(tslFoliage.material && tslFoliage.mode === 'leaf', 'Expected TSL thin foliage material');
+      tslFoliage.dispose();
+
+      const tslGround = await WebGpuKit.createTslSunlitGroundMaterial({ specularScale: 0.32, sunLift: 0.22 });
+      assert(tslGround.material, 'Expected TSL sunlit ground material');
+      tslGround.dispose();
 
       const tslPost = await WebGpuKit.createTslPostProcessing(
         { render() {}, dispose() {} },

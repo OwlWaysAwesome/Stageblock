@@ -67,6 +67,19 @@ async function copyLicense() {
   console.log('[stageblock/prepack] Copied LICENSE -> packages/cli/LICENSE');
 }
 
+async function copyThirdPartyNotices() {
+  const srcNotices = path.join(MONOREPO_ROOT, 'THIRD_PARTY_NOTICES.md');
+  const destNotices = path.join(CLI_PKG_ROOT, 'THIRD_PARTY_NOTICES.md');
+
+  if (!(await exists(srcNotices))) {
+    if (await exists(destNotices)) return;
+    throw new Error(`Cannot locate root THIRD_PARTY_NOTICES.md at ${srcNotices} or ${destNotices}`);
+  }
+
+  await fs.copyFile(srcNotices, destNotices);
+  console.log('[stageblock/prepack] Copied THIRD_PARTY_NOTICES.md -> packages/cli/THIRD_PARTY_NOTICES.md');
+}
+
 async function copyBasisTranscoder() {
   const searchDirs = [
     path.join(CLI_PKG_ROOT, 'node_modules', 'three', 'examples', 'jsm', 'libs', 'basis'),
@@ -143,6 +156,7 @@ async function main() {
   await copyBlocks();
   await copySkill();
   await copyLicense();
+  await copyThirdPartyNotices();
   await copyBasisTranscoder();
   await ensureCliExecutable();
 }

@@ -1,13 +1,13 @@
 {
   "name": "stageblock-monorepo",
-  "version": "3.0.0",
+  "version": "3.2.0",
   "private": true,
   "type": "module",
   "workspaces": [
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build --workspaces",
+    "build": "npm run build --workspace=@stageblock/layout && npm run build --workspace=stageblock",
     "test": "npm run test --workspaces",
     "test:live": "npm --workspace=stageblock run test:live",
     "test:three-compat": "node scripts/verify-three-compat.mjs",

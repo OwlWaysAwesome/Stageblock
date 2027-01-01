@@ -2,15 +2,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { assertContainedPath } from './security.js';
 import type {
   CacheClearResult,
   CacheEntrySummary,
   CacheStatusResult,
 } from './types.js';
 
+export const DEFAULT_MAX_CACHE_BYTES = 1024 * 1024 * 1024;
+
 export interface CacheOptions {
   cacheDir?: string;
   env?: NodeJS.ProcessEnv;
+  /** Maximum total disk cache size in bytes before LRU pruning (default: STAGEBLOCK_CACHE_MAX_MB or 1 GiB). */
+  maxCacheBytes?: number;
 }
 
 export interface CacheClearOptions extends CacheOptions {
@@ -145,6 +150,7 @@ async function collectRelativeFiles(rootDir: string): Promise<Array<{ rel: strin
     const entries = await fs.readdir(curDir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
       const full = path.join(curDir, entry.name);
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
@@ -163,11 +169,100 @@ async function collectRelativeFiles(rootDir: string): Promise<Array<{ rel: strin
 async function copyFileTree(srcRoot: string, dstRoot: string, relFiles: string[]): Promise<void> {
   await fs.mkdir(dstRoot, { recursive: true });
   for (const rel of relFiles) {
-    const srcPath = path.join(srcRoot, ...rel.split('/'));
-    const dstPath = path.join(dstRoot, ...rel.split('/'));
+    const srcPath = await assertContainedPath(
+      srcRoot,
+      path.join(srcRoot, ...rel.split('/')),
+      { allowEqual: false, label: 'Cache file' },
+    );
+    const dstPath = await assertContainedPath(
+      dstRoot,
+      path.join(dstRoot, ...rel.split('/')),
+      { allowEqual: false, label: 'Cache restore target' },
+    );
     await fs.mkdir(path.dirname(dstPath), { recursive: true });
     await fs.copyFile(srcPath, dstPath);
   }
+}
+
+function resolveMaxCacheBytes(opts: CacheOptions = {}): number {
+  if (typeof opts.maxCacheBytes === 'number' && Number.isFinite(opts.maxCacheBytes) && opts.maxCacheBytes >= 0) {
+    return Math.floor(opts.maxCacheBytes);
+  }
+  const envRaw = (opts.env ?? process.env).STAGEBLOCK_CACHE_MAX_MB?.trim();
+  if (envRaw) {
+    const parsedMb = Number(envRaw);
+    if (Number.isFinite(parsedMb) && parsedMb > 0) {
+      return Math.floor(parsedMb * 1024 * 1024);
+    }
+  }
+  return DEFAULT_MAX_CACHE_BYTES;
+}
+
+/**
+ * Prunes least-recently-accessed cache entries until total disk usage is at or below `maxBytes`.
+ * Never removes `keepKey` if supplied.
+ */
+export async function pruneCacheToBudget(
+  cacheDir: string,
+  maxBytes: number,
+  keepKey?: string,
+): Promise<{ removedEntries: number; freedBytes: number }> {
+  if (!(await pathExists(cacheDir))) {
+    return { removedEntries: 0, freedBytes: 0 };
+  }
+  const safeKeep = keepKey ? sanitizeCacheKey(keepKey) : undefined;
+  const dirents = await fs.readdir(cacheDir, { withFileTypes: true });
+  const records: Array<{
+    dirName: string;
+    entryDir: string;
+    key: string;
+    lastAccessedMs: number;
+    totalBytes: number;
+  }> = [];
+  let totalBytes = 0;
+
+  for (const dirent of dirents) {
+    if (!dirent.isDirectory() || dirent.isSymbolicLink() || dirent.name.startsWith('.')) continue;
+    const entryDir = path.join(cacheDir, dirent.name);
+    const metaPath = path.join(entryDir, META_FILENAME);
+    let key = dirent.name;
+    let lastAccessedMs = 0;
+    let entryBytes = 0;
+    try {
+      const stored = JSON.parse(await fs.readFile(metaPath, 'utf8')) as Partial<StoredCacheMeta>;
+      if (typeof stored.key === 'string') key = stored.key;
+      const ts = Date.parse(stored.lastAccessedAt ?? stored.createdAt ?? '');
+      if (Number.isFinite(ts)) lastAccessedMs = ts;
+      if (typeof stored.totalBytes === 'number' && Number.isFinite(stored.totalBytes)) {
+        entryBytes = stored.totalBytes;
+      }
+    } catch {
+      try {
+        lastAccessedMs = (await fs.stat(entryDir)).mtimeMs;
+      } catch {
+        lastAccessedMs = 0;
+      }
+    }
+    totalBytes += entryBytes;
+    records.push({ dirName: dirent.name, entryDir, key, lastAccessedMs, totalBytes: entryBytes });
+  }
+
+  if (totalBytes <= maxBytes) {
+    return { removedEntries: 0, freedBytes: 0 };
+  }
+
+  records.sort((a, b) => a.lastAccessedMs - b.lastAccessedMs);
+  let removedEntries = 0;
+  let freedBytes = 0;
+  for (const rec of records) {
+    if (totalBytes <= maxBytes) break;
+    if (safeKeep && (rec.dirName === safeKeep || rec.key === keepKey)) continue;
+    await fs.rm(rec.entryDir, { recursive: true, force: true }).catch(() => {});
+    totalBytes -= rec.totalBytes;
+    freedBytes += rec.totalBytes;
+    removedEntries++;
+  }
+  return { removedEntries, freedBytes };
 }
 
 /**
@@ -200,13 +295,30 @@ export async function restoreFromCache(
     return { hit: false, key: cacheKey, cacheDir, destDir: resolvedDest, files: [] };
   }
 
-  // Verify every recorded file is still present on disk
+  // Verify every recorded file is contained inside filesDir and present on disk
   for (const rel of stored.files) {
-    if (rel.includes('..') || path.isAbsolute(rel)) {
+    if (typeof rel !== 'string' || !rel || rel.includes('..') || path.isAbsolute(rel)) {
       return { hit: false, key: cacheKey, cacheDir, destDir: resolvedDest, files: [] };
     }
-    const full = path.join(filesDir, ...rel.split('/'));
-    if (!(await pathExists(full))) {
+    const candidate = path.join(filesDir, ...rel.split('/'));
+    try {
+      const full = await assertContainedPath(filesDir, candidate, {
+        allowEqual: false,
+        label: 'Cache file',
+      });
+      await assertContainedPath(
+        resolvedDest,
+        path.join(resolvedDest, ...rel.split('/')),
+        { allowEqual: false, label: 'Cache restore target' },
+      );
+      if (!(await pathExists(full))) {
+        return { hit: false, key: cacheKey, cacheDir, destDir: resolvedDest, files: [] };
+      }
+      const st = await fs.lstat(full);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return { hit: false, key: cacheKey, cacheDir, destDir: resolvedDest, files: [] };
+      }
+    } catch {
       return { hit: false, key: cacheKey, cacheDir, destDir: resolvedDest, files: [] };
     }
   }
@@ -300,6 +412,8 @@ export async function saveToCache(
     await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     throw err;
   }
+
+  await pruneCacheToBudget(cacheDir, resolveMaxCacheBytes(opts), cacheKey).catch(() => {});
 
   return {
     saved: true,

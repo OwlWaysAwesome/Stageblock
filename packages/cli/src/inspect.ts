@@ -1,16 +1,29 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { delay, openCdpSession, type CdpSessionAdapter } from './cdp.js';
 import { acquireWarmSession, type WarmSessionLease } from './cdpPool.js';
 import { composePerceptualCompare } from './perceptualDiff.js';
+import {
+  analyzeFrameMetrics,
+  composeContactSheet,
+  computeMotionStripDiffs,
+  evaluateVisualSlopFlags,
+  formatVisualCheckMarkdown,
+  listReferenceImages,
+} from './visualCheck.js';
 import type {
   BlueprintValidationReport,
   InspectDefectCapture,
+  InspectMotionCapture,
   InspectResult,
   InspectViewCapture,
   InspectViewName,
   PerceptualDiffMetrics,
+  VisualCheckRefSummary,
+  VisualCheckShotSummary,
+  VisualCheckSummary,
 } from './types.js';
 
 export const DEFAULT_INSPECT_VIEWS: readonly InspectViewName[] = [
@@ -94,6 +107,18 @@ export interface InspectOptions {
   autoZoomDefects?: boolean;
   /** Optional path to `.stageblock/blueprint.json` to validate mechanically via `window.__stageblock.validateBlueprint()`. */
   blueprintPath?: string;
+  /** Optional `.stageblock/refs` directory for multi-shot reference drift checks & contact sheet. */
+  refsDir?: string;
+  /** Capture an 8-frame `0.25x` slow-motion strip (`motion-0.png..motion-7.png`). */
+  motionStrip?: boolean;
+  /** Number of slow-motion strip frames (`2..16`, default `8`). */
+  motionFrames?: number;
+  /** Generate unified `contact-sheet.png` (auto-enabled when `refsDir` or `motionStrip` is set). */
+  contactSheet?: boolean;
+  /** Opt-in non-destructive history: write outputs inside a fresh `run-<timestamp>-<hex>/` subfolder. */
+  preserveRuns?: boolean;
+  /** Suppress `bottomFlatness` empty-foreground hard flags for intentional studio cyclorama scenes. */
+  isStudioScene?: boolean;
 }
 
 export function parseInspectViews(raw?: string): InspectViewName[] {
@@ -326,11 +351,18 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
   const width = options.width ?? 1280;
   const height = options.height ?? 720;
   const perfDpr = Math.max(1, Math.min(3, options.perfDpr ?? 2));
-  const outDir = path.resolve(options.outDir ?? '.stageblock/inspect');
+  const baseOutDir = path.resolve(options.outDir ?? '.stageblock/inspect');
+  const runStamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const outDir = options.preserveRuns
+    ? path.join(baseOutDir, `run-${runStamp}-${crypto.randomBytes(2).toString('hex')}`)
+    : baseOutDir;
   const views = options.views && options.views.length > 0 ? options.views : [...DEFAULT_INSPECT_VIEWS];
   const waitMs = Math.max(0, options.waitMs ?? 1500);
   const autoZoomDefects = options.autoZoomDefects !== false;
   const reuseSession = Boolean(options.reuseSession);
+  const wantMotionStrip = Boolean(options.motionStrip);
+  const motionFrameCount = Math.max(2, Math.min(16, Math.round(options.motionFrames ?? 8)));
+  const wantContactSheet = Boolean(options.contactSheet || options.refsDir || wantMotionStrip);
 
   if (options.refImagePath) {
     await fs.stat(path.resolve(options.refImagePath));
@@ -368,6 +400,7 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
   const warnings: string[] = [];
   const captures: InspectViewCapture[] = [];
   const defectCaptures: InspectDefectCapture[] = [];
+  const motionCaptures: InspectMotionCapture[] = [];
   let auditReport: Record<string, unknown> | null = null;
   let blueprintReport: BlueprintValidationReport | undefined;
   let comparePath: string | undefined;
@@ -393,6 +426,7 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
 
     const capabilities = await session.evaluate<{
       hasRenderFrame: boolean;
+      hasSetTimeScale: boolean;
       hasSetView: boolean;
       hasResetView: boolean;
       hasBounds: boolean;
@@ -402,6 +436,7 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
       hasValidateBlueprint: boolean;
     }>(`(() => ({
       hasRenderFrame: Boolean(window.__stageblock && typeof window.__stageblock.renderFrame === 'function'),
+      hasSetTimeScale: Boolean(window.__stageblock && typeof window.__stageblock.setTimeScale === 'function'),
       hasSetView: Boolean(window.__stageblock && typeof window.__stageblock.setView === 'function'),
       hasResetView: Boolean(window.__stageblock && typeof window.__stageblock.resetView === 'function'),
       hasBounds: Boolean(window.__stageblock && typeof window.__stageblock.getSceneBounds === 'function'),
@@ -614,6 +649,59 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
       }
     }
 
+    if (wantMotionStrip) {
+      if (capabilities?.hasSetLens) {
+        await session.evaluate<void>('window.__stageblock.setLens(null)');
+      }
+      if (capabilities?.hasResetView) {
+        await session.evaluate<void>('window.__stageblock.resetView()');
+      }
+      if (capabilities?.hasRenderFrame) {
+        for (let i = 0; i < motionFrameCount; i++) {
+          const t = 1.25 + i * 0.04;
+          await stepAndFlush(t);
+          const motionPath = path.join(outDir, `motion-${i}.png`);
+          const bytes = await captureRawScreenshot(motionPath, `motion-${i}`);
+          motionCaptures.push({
+            frame: i,
+            view: `motion-${i}`,
+            path: motionPath,
+            width,
+            height,
+            bytes,
+          });
+        }
+      } else {
+        let timeScaleLowered = false;
+        try {
+          if (capabilities?.hasSetTimeScale) {
+            await session.evaluate<void>('window.__stageblock.setTimeScale(0.25)');
+            timeScaleLowered = true;
+            await delay(350);
+          } else {
+            warnings.push('Slow-motion strip requested without renderFrame() or setTimeScale(); captured real-time frames.');
+          }
+          for (let i = 0; i < motionFrameCount; i++) {
+            const motionPath = path.join(outDir, `motion-${i}.png`);
+            const bytes = await captureRawScreenshot(motionPath, `motion-${i}`);
+            motionCaptures.push({
+              frame: i,
+              view: `motion-${i}`,
+              path: motionPath,
+              width,
+              height,
+              bytes,
+            });
+            if (i < motionFrameCount - 1) await delay(120);
+          }
+        } finally {
+          if (timeScaleLowered) {
+            await session.evaluate<void>('window.__stageblock.setTimeScale(1)').catch(() => {});
+          }
+        }
+      }
+    }
+
     if (capabilities?.hasResetView) {
       await session.evaluate<void>('window.__stageblock.resetView()');
     }
@@ -659,6 +747,139 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
     }
   }
 
+  // Run pure-sharp anti-slop visual checks on non-diagnostic RGB captures
+  let visualCheck: VisualCheckSummary | undefined;
+  const rgbShotCaptures = captures.filter(
+    (c) => c.view !== 'sheet' && !DIAGNOSTIC_VIEW_SET.has(c.view),
+  );
+  if (rgbShotCaptures.length > 0) {
+    const shotSummaries: VisualCheckShotSummary[] = [];
+    for (const c of rgbShotCaptures) {
+      try {
+        const metrics = await analyzeFrameMetrics(c.path);
+        shotSummaries.push({ view: c.view, path: c.path, metrics });
+      } catch (err) {
+        warnings.push(
+          `Skipped visualCheck metrics for "${c.view}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const refSummaries: VisualCheckRefSummary[] = [];
+    if (options.refsDir) {
+      const refEntries = await listReferenceImages(options.refsDir);
+      for (const ref of refEntries) {
+        try {
+          const metrics = await analyzeFrameMetrics(ref.path);
+          refSummaries.push({
+            name: ref.name,
+            path: ref.path,
+            ...(ref.shot ? { shot: ref.shot } : {}),
+            metrics,
+          });
+        } catch {
+          // Skip unreadable reference image cleanly
+        }
+      }
+    } else if (options.refImagePath) {
+      const resolvedRef = path.resolve(options.refImagePath);
+      try {
+        const metrics = await analyzeFrameMetrics(resolvedRef);
+        refSummaries.push({
+          name: path.basename(resolvedRef),
+          path: resolvedRef,
+          metrics,
+        });
+      } catch {
+        // Ignore unreadable single ref
+      }
+    }
+
+    let motionDiffs: number[] | undefined;
+    if (motionCaptures.length > 1) {
+      motionDiffs = await computeMotionStripDiffs(motionCaptures.map((m) => m.path));
+    }
+
+    const bp =
+      blueprintSpec && typeof blueprintSpec === 'object'
+        ? (blueprintSpec as Record<string, unknown>)
+        : null;
+    const bpWorldDna =
+      bp && typeof bp.worldDna === 'object' && bp.worldDna !== null
+        ? (bp.worldDna as Record<string, unknown>)
+        : null;
+    const bpArtDir =
+      bp && typeof bp.artDirection === 'object' && bp.artDirection !== null
+        ? (bp.artDirection as Record<string, unknown>)
+        : null;
+    const inferredStudio =
+      bpWorldDna?.environment === 'studio' ||
+      bpArtDir?.id === 'clean-product-studio';
+
+    const evaluated = evaluateVisualSlopFlags({
+      shots: shotSummaries,
+      references: refSummaries,
+      motionDiffs,
+      isStudioScene: options.isStudioScene ?? inferredStudio,
+      refsRequestedDir: options.refsDir,
+    });
+
+    let contactSheetPath: string | undefined;
+    if (wantContactSheet && shotSummaries.length > 0) {
+      const sheetOut = path.join(outDir, 'contact-sheet.png');
+      try {
+        const auditPerf =
+          auditReport && typeof auditReport.perf === 'object' && auditReport.perf !== null
+            ? (auditReport.perf as Record<string, unknown>)
+            : null;
+        const fpsLabel =
+          auditPerf && typeof auditPerf.avgFps === 'number' ? ` · ${auditPerf.avgFps.toFixed(0)} fps` : '';
+        await composeContactSheet({
+          outPath: sheetOut,
+          title: 'Stageblock Visual Check',
+          subtitle: `${options.url} · ${width}x${height} · ${session.driver}${fpsLabel}`,
+          shots: shotSummaries,
+          references: refSummaries,
+          motionPaths: motionCaptures.map((m) => m.path),
+          motionDiffs,
+          hardFlags: evaluated.hardFlags,
+          warnFlags: evaluated.warnFlags,
+        });
+        contactSheetPath = sheetOut;
+      } catch (err) {
+        warnings.push(
+          `Failed to compose contact-sheet.png: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const reportPath = path.join(outDir, 'report.md');
+    visualCheck = {
+      shots: shotSummaries,
+      references: refSummaries,
+      referenceAverage: evaluated.referenceAverage,
+      ...(motionDiffs ? { motionDiffs } : {}),
+      hardFlags: evaluated.hardFlags,
+      warnFlags: evaluated.warnFlags,
+      ...(contactSheetPath ? { contactSheetPath } : {}),
+      reportPath,
+    };
+
+    await fs.writeFile(
+      reportPath,
+      formatVisualCheckMarkdown(visualCheck, {
+        url: options.url,
+        size: `${width}x${height}`,
+        driver: session.driver,
+      }),
+      'utf8',
+    );
+
+    for (const w of evaluated.warnFlags) {
+      warnings.push(w);
+    }
+  }
+
   const auditPass = auditReport ? Boolean(auditReport.pass) : false;
   const auditWarnings =
     auditReport && Array.isArray(auditReport.warnings)
@@ -666,8 +887,9 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
       : [];
   const blueprintFailed = blueprintReport !== undefined && blueprintReport.pass === false;
   const hasErrors = session.consoleErrors.length > 0 || session.pageErrors.length > 0;
+  const hasVisualHardFlags = Boolean(visualCheck && visualCheck.hardFlags.length > 0);
   const status: InspectResult['status'] =
-    hasErrors || (auditReport !== null && !auditPass) || blueprintFailed
+    hasErrors || (auditReport !== null && !auditPass) || blueprintFailed || hasVisualHardFlags
       ? 'FAIL'
       : warnings.length > 0 || auditWarnings.length > 0 || auditReport === null
         ? 'WARN'
@@ -690,6 +912,8 @@ export async function inspectScene(options: InspectOptions): Promise<InspectResu
     consoleErrors: [...session.consoleErrors],
     pageErrors: [...session.pageErrors],
     rubric: ELITE_CRITIQUE_RUBRIC,
+    ...(visualCheck ? { visualCheck } : {}),
+    ...(motionCaptures.length > 0 ? { motionCaptures } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 

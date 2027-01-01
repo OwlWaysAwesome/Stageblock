@@ -1,5 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { matchArtDirection } from './artDirections.js';
+import type { ArtDirectionPreset, CameraFramingPreset, WorldDials } from './types.js';
 
 export type WorldEnvironmentType = 'indoor' | 'outdoor' | 'urban' | 'underwater' | 'space' | 'studio';
 export type WorldLightingMood = 'golden' | 'noon' | 'overcast' | 'twilight' | 'night' | 'studio' | 'neon' | 'underwater';
@@ -31,11 +33,34 @@ export interface ProceduralPbrRecipe {
   usePuddles: boolean;
 }
 
+export interface WorldDeclareBlock {
+  world: string;
+  time: WorldLightingMood;
+  heroShot: string;
+  directionId: string;
+  directionName: string;
+  cameraFraming: CameraFramingPreset;
+  dials: WorldDials;
+}
+
 export interface WorldBlueprint {
   version: 2;
   /** Matches `BlueprintSpec.subject` for `validate_blueprint`. */
   subject: string;
   generatedAt: string;
+  declare: WorldDeclareBlock;
+  artDirection: {
+    id: string;
+    name: string;
+    sun: ArtDirectionPreset['sun'];
+    fill: ArtDirectionPreset['fill'];
+    fog: ArtDirectionPreset['fog'];
+    exposure: number;
+    palette: string[];
+    signature: string;
+    killsIt: string[];
+  };
+  referencePlan: Record<string, string[]>;
   worldDna: WorldDnaProfile;
   recommendedBlocks: string[];
   visualPipeline: {
@@ -70,7 +95,13 @@ export interface WorldBlueprint {
   };
 }
 
-export interface PlanWorldOptions {
+export interface CompileWorldBlueprintOptions {
+  dials?: Partial<WorldDials>;
+  direction?: string;
+  cameraFraming?: CameraFramingPreset;
+}
+
+export interface PlanWorldOptions extends CompileWorldBlueprintOptions {
   /** Natural-language world description (e.g. `"rainy Tokyo neon alley at midnight"`). */
   world: string;
   /** Optional project directory where `.stageblock/blueprint.json` should be written. */
@@ -85,6 +116,17 @@ export interface PlanWorldResult {
   status: 'OK';
   blueprint: WorldBlueprint;
   writtenPath?: string;
+}
+
+export const DEFAULT_WORLD_DIALS: WorldDials = {
+  realism: 6,
+  density: 7,
+  life: 6,
+};
+
+function clampDial(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(1, Math.min(10, Math.round(value)));
 }
 
 const KEYWORD_REGEX_CACHE = new Map<string, RegExp>();
@@ -111,9 +153,18 @@ function hasAny(text: string, words: string[]): boolean {
  * visual pipeline steps, procedural PBR recipes, scale zones, and anti-hallucination guardrails
  * needed for that specific world — zero hardcoded coastal/default mesh bias.
  */
-export function compileWorldBlueprint(worldPrompt: string): WorldBlueprint {
+export function compileWorldBlueprint(
+  worldPrompt: string,
+  opts?: CompileWorldBlueprintOptions,
+): WorldBlueprint {
   const prompt = worldPrompt.trim() || 'custom 3D world';
   const lower = prompt.toLowerCase();
+  const dials: WorldDials = {
+    realism: clampDial(opts?.dials?.realism, DEFAULT_WORLD_DIALS.realism),
+    density: clampDial(opts?.dials?.density, DEFAULT_WORLD_DIALS.density),
+    life: clampDial(opts?.dials?.life, DEFAULT_WORLD_DIALS.life),
+  };
+  const cameraFraming: CameraFramingPreset = opts?.cameraFraming ?? 'ground-level';
 
   const isStudio = hasAny(lower, ['studio', 'product', 'watch', 'sneaker', 'turntable', 'showcase', 'car studio', 'white backdrop', 'minimalist pedestal']);
   const isUnderwater = hasAny(lower, ['underwater', 'submerged', 'coral', 'abyss', 'reef', 'atlantis', 'ocean floor', 'deep sea']);
@@ -320,6 +371,26 @@ export function compileWorldBlueprint(worldPrompt: string): WorldBlueprint {
     );
   }
 
+  // Match concrete art-direction preset & apply expressive dial tuning
+  const artDirectionPreset = matchArtDirection(
+    prompt,
+    { environment, lightingMood, wetness },
+    opts?.direction,
+  );
+
+  if (dials.realism <= 3) {
+    for (const item of ['parallax-occlusion-mapping', 'rain-puddles-weathering']) {
+      const idx = enable.indexOf(item);
+      if (idx !== -1) enable.splice(idx, 1);
+      if (!disable.includes(item)) disable.push(item);
+    }
+    if (!enable.includes('stylized-flat-toning')) enable.push('stylized-flat-toning');
+  }
+  if (dials.life >= 7 && environment !== 'studio') {
+    blocks.add('audio');
+    blocks.add('fx');
+  }
+
   // Guardrails against hallucinating off-vibe assets
   const doNotHallucinate: string[] = [];
   if (!hasAny(lower, ['coastal', 'lighthouse', 'harbor', 'island', 'beach', 'sea', 'ocean'])) {
@@ -333,6 +404,21 @@ export function compileWorldBlueprint(worldPrompt: string): WorldBlueprint {
   }
   if (wetness === 'dry') {
     doNotHallucinate.push('wet rain puddles or glossy waterlogged floors');
+  }
+  for (const killer of artDirectionPreset.killsIt) {
+    if (!doNotHallucinate.includes(killer)) {
+      doNotHallucinate.push(killer);
+    }
+  }
+
+  const referencePlan: Record<string, string[]> = {};
+  for (const [shot, queries] of Object.entries(artDirectionPreset.referenceQueries)) {
+    referencePlan[shot] = [...queries];
+  }
+  if (!referencePlan.hero) {
+    referencePlan.hero = [prompt];
+  } else if (prompt.length >= 6 && prompt.length <= 64 && !referencePlan.hero.includes(prompt)) {
+    referencePlan.hero.unshift(prompt);
   }
 
   const realWorldDimensionsMeters: Record<string, number> =
@@ -357,6 +443,27 @@ export function compileWorldBlueprint(worldPrompt: string): WorldBlueprint {
     version: 2,
     subject: prompt,
     generatedAt: new Date().toISOString(),
+    declare: {
+      world: prompt,
+      time: lightingMood,
+      heroShot: `${cameraFraming} establishing view highlighting: ${artDirectionPreset.signature}`,
+      directionId: artDirectionPreset.id,
+      directionName: artDirectionPreset.name,
+      cameraFraming,
+      dials,
+    },
+    artDirection: {
+      id: artDirectionPreset.id,
+      name: artDirectionPreset.name,
+      sun: { ...artDirectionPreset.sun },
+      fill: { ...artDirectionPreset.fill },
+      fog: { ...artDirectionPreset.fog },
+      exposure: artDirectionPreset.exposure,
+      palette: [...artDirectionPreset.palette],
+      signature: artDirectionPreset.signature,
+      killsIt: [...artDirectionPreset.killsIt],
+    },
+    referencePlan,
     worldDna: {
       environment,
       lightingMood,
@@ -408,7 +515,11 @@ export function compileWorldBlueprint(worldPrompt: string): WorldBlueprint {
  * `.stageblock/blueprint.json` inside the project directory.
  */
 export async function runPlanWorld(opts: PlanWorldOptions): Promise<PlanWorldResult> {
-  const blueprint = compileWorldBlueprint(opts.world);
+  const blueprint = compileWorldBlueprint(opts.world, {
+    dials: opts.dials,
+    direction: opts.direction,
+    cameraFraming: opts.cameraFraming,
+  });
   const shouldWrite = opts.write !== undefined ? opts.write : Boolean(opts.dir || opts.outPath);
 
   let writtenPath: string | undefined;

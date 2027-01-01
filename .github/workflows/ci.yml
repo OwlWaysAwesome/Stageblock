@@ -119,11 +119,16 @@ jobs:
           done
           curl -sf http://localhost:4173/ >/dev/null
 
-          node packages/cli/dist/index.js inspect \
+          if ! STAGEBLOCK_CHROME_NO_SANDBOX=1 node packages/cli/dist/index.js inspect \
             --url http://localhost:4173/ \
             --out .stageblock/ci-visual-smoke \
             --views hero,sheet,depth,normals \
-            --json > /tmp/stageblock-inspect.json
+            --json > /tmp/stageblock-inspect.json 2> /tmp/stageblock-inspect.err; then
+            echo "::error::stageblock inspect failed"
+            cat /tmp/stageblock-inspect.err || true
+            cat /tmp/stageblock-inspect.json || true
+            exit 1
+          fi
           cat /tmp/stageblock-inspect.json
 
           node --input-type=module -e "

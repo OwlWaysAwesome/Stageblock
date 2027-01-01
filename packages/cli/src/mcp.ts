@@ -1,6 +1,5 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import readline from 'node:readline';
 import { delay, type CdpSessionAdapter } from './cdp.js';
 import {
   acquireWarmSession,
@@ -13,6 +12,8 @@ import {
   parseFetchSource,
   searchAssets,
 } from './fetchers/index.js';
+import { ART_DIRECTIONS, SLOP_CHECKLIST } from './artDirections.js';
+import { fetchReferencePhotos } from './fetchRefs.js';
 import { fetchGeo } from './fetchGeo.js';
 import { runFixScene } from './fixScene.js';
 import { generateModel } from './generateModel.js';
@@ -31,6 +32,7 @@ import { composePerceptualCompare } from './perceptualDiff.js';
 import { runPlanWorld } from './planWorld.js';
 import { parseVideoSize, recordSceneVideo } from './record.js';
 import { runVerifyScene } from './verifyScene.js';
+import { assertSafeNavigationUrl } from './security.js';
 import { installExternalBlocks } from './sync.js';
 import {
   addBlocks,
@@ -51,6 +53,7 @@ import {
   type AssetTextureFormat,
   type AssetType,
   type BlueprintValidationReport,
+  type CameraFramingPreset,
   type CreateTemplate,
   type DemProviderKind,
   type DoctorResult,
@@ -155,6 +158,10 @@ export interface McpServerOptions {
   output?: NodeJS.WritableStream;
   env?: NodeJS.ProcessEnv;
   cwd?: string;
+  /** Maximum JSON-RPC line size in bytes before returning -32600 (default 16 MiB). */
+  maxLineBytes?: number;
+  /** Maximum concurrent in-flight MCP requests (default 4). */
+  maxConcurrentRequests?: number;
 }
 
 export const MCP_RESOURCES: readonly McpResourceDefinition[] = [
@@ -162,7 +169,7 @@ export const MCP_RESOURCES: readonly McpResourceDefinition[] = [
     uri: 'stageblock://skill',
     name: 'Stageblock Operating Manual (SKILL.md)',
     description:
-      'Complete Stageblock v3.0 operating guide covering Stage Kit blocks, MCP workflow, visual craft, and budgets.',
+      'Complete Stageblock v3.2 operating guide covering Stage Kit blocks, art directions, reference workflow, anti-slop diagnostics, MCP tools, and budgets.',
     mimeType: 'text/markdown',
   },
   {
@@ -184,6 +191,13 @@ export const MCP_RESOURCES: readonly McpResourceDefinition[] = [
     name: 'Project Asset Manifests (public/assets)',
     description:
       'Indexed list of compiled Stageblock *.manifest.json asset files under public/assets in the current working directory.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'stageblock://art-directions',
+    name: 'Stageblock Art Directions & Anti-Slop Checklist',
+    description:
+      'JSON catalog of 25 curated art-direction presets (sun/fill/fog/exposure, signature hooks, reference queries, kills-it guardrails) plus the 6-category Anti-Slop Checklist.',
     mimeType: 'application/json',
   },
 ] as const;
@@ -208,6 +222,18 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           description:
             'Explicit world kind/theme requested by the user (e.g. "cyberpunk neon alley", "mars outpost"). When set, predefined starter meshes are automatically omitted.',
         },
+        direction: {
+          type: 'string',
+          description: 'Optional art-direction preset ID from stageblock://art-directions.',
+        },
+        cameraFraming: {
+          type: 'string',
+          enum: ['ground-level', 'eye-level', 'low-drone'],
+          description: 'Optional default hero camera framing preset.',
+        },
+        realism: { type: 'number', description: 'Expressive realism dial 1..10 (default 6).' },
+        density: { type: 'number', description: 'Expressive prop/foliage density dial 1..10 (default 7).' },
+        life: { type: 'number', description: 'Expressive ambient motion/audio life dial 1..10 (default 6).' },
         includeStarterMeshes: {
           type: 'boolean',
           description:
@@ -328,10 +354,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           enum: [...IMAGE_PROVIDERS],
           description: 'Image generation provider (auto | gemini | openai | http).',
         },
-        httpUrl: {
-          type: 'string',
-          description: 'Optional custom HTTP image generation POST endpoint URL (used when provider="http").',
-        },
         model: { type: 'string', description: 'Optional image model ID override.' },
         size: { type: 'number', description: 'Output square texture resolution in pixels.' },
         profile: { type: 'string', enum: [...QUALITY_PROFILES], description: 'Quality profile.' },
@@ -392,7 +414,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         roughnessMax: { type: 'number', description: 'Maximum derived roughness in [0, 1].' },
         metalness: { type: 'number', description: 'Uniform metalness value in [0, 1].' },
         mood: { type: 'string', enum: [...MOOD_PRESETS], description: 'Target mood preset for albedo clamping.' },
-        inferenceUrl: { type: 'string', description: 'Optional remote delight/normal inference URL override.' },
         inferenceMode: {
           type: 'string',
           enum: ['auto', 'remote', 'local'],
@@ -420,6 +441,12 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           description: 'Views to capture (hero, orbit-left, orbit-right, eye-level, closeup, sheet, depth, normals, albedo, roughness).',
         },
         refImagePath: { type: 'string', description: 'Optional reference image path to generate 3-panel perceptual diff compare.png.' },
+        refsDir: { type: 'string', description: 'Optional .stageblock/refs directory for multi-shot reference drift checks & contact-sheet.png.' },
+        motionStrip: { type: 'boolean', description: 'Capture an 8-frame 0.25x slow-motion strip (motion-0.png..motion-7.png).' },
+        motionFrames: { type: 'number', description: 'Number of slow-motion strip frames (2..16, default 8).' },
+        contactSheet: { type: 'boolean', description: 'Generate unified dark-mode contact-sheet.png (auto-enabled with refsDir or motionStrip).' },
+        preserveRuns: { type: 'boolean', description: 'Write outputs inside a fresh run-<timestamp>-<hex>/ subfolder instead of overwriting.' },
+        isStudioScene: { type: 'boolean', description: 'Suppress bottom-third flatness hard flag for intentional studio cyclorama scenes.' },
         blueprintPath: { type: 'string', description: 'Optional path to .stageblock/blueprint.json for executable mechanical validation.' },
         autoZoomDefects: {
           type: 'boolean',
@@ -432,7 +459,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           description: 'Reuse a persistent warm CDP browser session for sub-second iteration (default: true).',
         },
         waitMs: { type: 'number', description: 'Settle wait time in ms.' },
-        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
         includeImages: {
           type: 'boolean',
           default: true,
@@ -461,7 +487,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           description: 'Reuse warm CDP browser session (default: true).',
         },
         waitMs: { type: 'number', description: 'Settle wait time in ms.' },
-        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
         includeImage: {
           type: 'boolean',
           default: true,
@@ -485,7 +510,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         outDir: { type: 'string', description: 'Output directory for compare.png (default: .stageblock/compare).' },
         size: { type: 'string', description: 'Browser viewport WxH when capturing from url (default: 1280x720).' },
         waitMs: { type: 'number', description: 'Settle wait time in ms when capturing from url.' },
-        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
         panelWidth: { type: 'number', description: 'Width of each of the 3 comparison panels in px (default: 640).' },
         panelHeight: { type: 'number', description: 'Height of comparison sheet in px (default: 480).' },
         reuseSession: { type: 'boolean', default: true, description: 'Reuse warm CDP session when capturing from url (default: true).' },
@@ -509,8 +533,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         audioPath: { type: 'string', description: 'Optional audio track file path.' },
         outPath: { type: 'string', description: 'Output MP4 path (default: output.mp4).' },
         waitMs: { type: 'number', description: 'Settle wait time in ms.' },
-        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
-        ffmpegPath: { type: 'string', description: 'Optional explicit FFmpeg binary path.' },
       },
       required: ['url', 'durationSec'],
       additionalProperties: false,
@@ -541,8 +563,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         zoom: { type: 'number', description: 'Tile zoom level for Terrarium DEM tiles.' },
         gridSize: { type: 'number', description: 'DEM heightfield vertex grid resolution N x N.' },
-        overpassUrl: { type: 'string', description: 'Optional Overpass API endpoint override.' },
-        demUrl: { type: 'string', description: 'Optional DEM tile/API URL template override.' },
         googleApiKey: { type: 'string', description: 'Optional Google Maps 3D Tiles API key.' },
         cesiumToken: { type: 'string', description: 'Optional Cesium Ion access token.' },
         cesiumAssetId: { type: 'number', description: 'Optional Cesium Ion asset ID.' },
@@ -690,7 +710,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         dir: { type: 'string', description: 'Project directory path (default: cwd).' },
         registryDir: { type: 'string', description: 'Optional Stage Kit registry directory override.' },
-        from: { type: 'string', description: 'Optional local directory or https:// URL hosting community <block>.ts files.' },
+        from: { type: 'string', description: 'Optional local directory hosting community <block>.ts files (remote URLs disabled in MCP unless STAGEBLOCK_MCP_ALLOW_REMOTE_BLOCKS=1).' },
         force: { type: 'boolean', description: 'Overwrite existing community block files when installing with from.' },
       },
       additionalProperties: false,
@@ -708,7 +728,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         size: { type: 'string', description: 'Viewport dimensions WxH (default: 1280x720).' },
         perfDpr: { type: 'number', description: 'Device pixel ratio for the warm session (default: 2).' },
         waitMs: { type: 'number', description: 'Initial settle wait in ms when opening a cold session (default: 500).' },
-        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
         reuseSession: { type: 'boolean', default: true, description: 'Reuse persistent warm CDP session (default: true).' },
       },
       required: ['url'],
@@ -736,7 +755,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           description: 'Capture and return an inline updated hero PNG screenshot (default: true).',
         },
         waitMs: { type: 'number', description: 'Initial settle wait in ms when opening a cold session (default: 500).' },
-        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
         reuseSession: { type: 'boolean', default: true, description: 'Reuse persistent warm CDP session (default: true).' },
       },
       required: ['url', 'patch'],
@@ -762,7 +780,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           description: 'Attach the entity close-up PNG inline as an MCP image block (default: true).',
         },
         waitMs: { type: 'number', description: 'Initial settle wait in ms when opening a cold session (default: 500).' },
-        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
         reuseSession: { type: 'boolean', default: true, description: 'Reuse persistent warm CDP session (default: true).' },
       },
       required: ['url', 'entityName'],
@@ -788,7 +805,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         size: { type: 'string', description: 'Viewport dimensions WxH (default: 1280x720).' },
         perfDpr: { type: 'number', description: 'Device pixel ratio for the warm session (default: 2).' },
         waitMs: { type: 'number', description: 'Initial settle wait in ms when opening a cold session (default: 500).' },
-        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
         reuseSession: { type: 'boolean', default: true, description: 'Reuse persistent warm CDP session (default: true).' },
       },
       required: ['url'],
@@ -809,7 +825,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         patchOut: { type: 'string', description: 'Optional path to write the generated ScenePatch JSON file.' },
         floatTolerance: { type: 'number', description: 'Minimum floating gap in meters before snapping down (default: 0.02).' },
         overlapTolerance: { type: 'number', description: 'Minimum overlap depth in meters before separating (default: 0.03).' },
-        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
       },
       additionalProperties: false,
     },
@@ -817,11 +832,20 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'plan_world',
     description:
-      'Compile a vibe-agnostic World DNA .stageblock/blueprint.json from any natural-language world prompt (recommended blocks, selective 15-step visual pipeline enable/disable list, procedural PBR recipes, composition zones, and anti-hallucination guardrails).',
+      'Compile a vibe-agnostic World DNA .stageblock/blueprint.json from any natural-language world prompt (declare block, expressive dials, matched art direction preset, referencePlan, recommended blocks, selective 15-step visual pipeline enable/disable list, procedural PBR recipes, composition zones, and anti-hallucination guardrails).',
     inputSchema: {
       type: 'object',
       properties: {
         world: { type: 'string', description: 'Natural-language description of the 3D world to build.' },
+        direction: { type: 'string', description: 'Optional explicit art-direction preset ID from stageblock://art-directions.' },
+        cameraFraming: {
+          type: 'string',
+          enum: ['ground-level', 'eye-level', 'low-drone'],
+          description: 'Optional camera framing preset (default ground-level).',
+        },
+        realism: { type: 'number', description: 'Expressive realism dial 1..10 (default 6).' },
+        density: { type: 'number', description: 'Expressive prop/foliage density dial 1..10 (default 7).' },
+        life: { type: 'number', description: 'Expressive ambient motion/audio life dial 1..10 (default 6).' },
         dir: { type: 'string', description: 'Optional project directory to write .stageblock/blueprint.json into.' },
         outPath: { type: 'string', description: 'Optional explicit output path for the blueprint JSON.' },
         write: { type: 'boolean', description: 'Whether to write the blueprint to disk (defaults to true if dir or outPath is given).' },
@@ -833,7 +857,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'verify_scene',
     description:
-      'Run the automated visual & audit regression gate (console/page errors, grounding, overlaps, draw-call/pass budgets, optional blueprint assertions, and SSIM/perceptual diff against a golden PNG).',
+      'Run the automated visual & audit regression gate (console/page errors, grounding, overlaps, draw-call/pass budgets, optional blueprint assertions, optional strict anti-slop hard flags, and SSIM/perceptual diff against a golden PNG).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -841,6 +865,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         candidateImage: { type: 'string', description: 'Offline candidate PNG path (alternative to live url).' },
         goldenPath: { type: 'string', description: 'Golden baseline PNG path for SSIM regression comparison.' },
         updateGolden: { type: 'boolean', default: false, description: 'Write/update the golden baseline PNG from the captured hero frame.' },
+        forceGolden: { type: 'boolean', default: false, description: 'Allow updateGolden to overwrite the golden baseline even when pre-golden audits fail.' },
         outDir: { type: 'string', description: 'Output directory for captures and verify-diff.png.' },
         size: { type: 'string', description: 'Viewport dimensions WxH (default: 1280x720).' },
         waitMs: { type: 'number', description: 'Initial settle wait in ms before capture.' },
@@ -849,7 +874,36 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         maxDrawCalls: { type: 'number', description: 'Maximum allowed draw calls (default: 600).' },
         maxPasses: { type: 'number', description: 'Maximum allowed render passes (default: 12).' },
         blueprintPath: { type: 'string', description: 'Optional .stageblock/blueprint.json path.' },
-        chromePath: { type: 'string', description: 'Optional explicit Chrome/Chromium binary path.' },
+        refsDir: { type: 'string', description: 'Optional .stageblock/refs directory forwarded to inspectScene.' },
+        strictVisual: { type: 'boolean', default: false, description: 'Fail verification when visualCheck.hardFlags is non-empty.' },
+        isStudioScene: { type: 'boolean', description: 'Suppress bottom-third flatness hard flags for intentional studio cyclorama scenes.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fetch_refs',
+    description:
+      'Fetch freely licensed (CC0, PD, CC BY, CC BY-SA) real-world reference photos from Wikimedia Commons strictly into .stageblock/refs/<shot>/ with CREDITS.md and OBSERVATIONS.md. Never writes outside .stageblock/.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dir: { type: 'string', description: 'Project root directory (defaults to cwd; saves to <dir>/.stageblock/refs).' },
+        outDir: { type: 'string', description: 'Explicit output path — MUST reside strictly inside a .stageblock/ directory.' },
+        planPath: { type: 'string', description: 'Optional path to refs-plan.json mapping shot names to search queries.' },
+        blueprintPath: { type: 'string', description: 'Optional path to .stageblock/blueprint.json to read referencePlan from.' },
+        shots: {
+          type: 'object',
+          description: 'Optional inline map of shot name to array of Wikimedia search phrases.',
+          additionalProperties: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
+        perShot: { type: 'number', description: 'Number of reference photos to keep per shot (1..6, default 3).' },
+        width: { type: 'number', description: 'Desired Wikimedia thumbnail width in px (default 1600).' },
+        rejectPath: { type: 'string', description: 'Optional path to REJECTED.txt listing Commons page URLs to skip.' },
+        timeoutMs: { type: 'number', description: 'Request timeout in ms (default 20000).' },
       },
       additionalProperties: false,
     },
@@ -996,6 +1050,16 @@ function getReqObject(args: Record<string, unknown>, key: string): Record<string
   return val;
 }
 
+function assertForbiddenMcpArg(
+  args: Record<string, unknown>,
+  key: string,
+  message: string,
+): void {
+  if (Object.prototype.hasOwnProperty.call(args, key) && args[key] !== undefined) {
+    throw new Error(message);
+  }
+}
+
 function getOptEnum<T extends string>(
   args: Record<string, unknown>,
   key: string,
@@ -1082,8 +1146,8 @@ async function withWarmBridgeSession<T>(
     sizeStr?: string;
     perfDpr?: number;
     waitMs?: number;
-    chromePath?: string;
     reuseSession?: boolean;
+    env?: NodeJS.ProcessEnv;
   },
   fn: (ctx: {
     session: CdpSessionAdapter;
@@ -1094,6 +1158,7 @@ async function withWarmBridgeSession<T>(
     captureScreenshotPng: (outFile?: string) => Promise<{ base64: string; bytes: number; path?: string }>;
   }) => Promise<T>,
 ): Promise<T> {
+  assertSafeNavigationUrl(opts.url, { allowRemote: false, env: opts.env });
   return await withSerializedBrowserUrl(opts.url, async () => {
     const { width, height } = parseVideoSize(opts.sizeStr ?? '1280x720');
     const perfDpr = Math.max(1, Math.min(3, opts.perfDpr ?? 2));
@@ -1105,7 +1170,6 @@ async function withWarmBridgeSession<T>(
       width,
       height,
       perfDpr,
-      chromePath: opts.chromePath,
       reuse,
     });
     const session = lease.session;
@@ -1326,6 +1390,24 @@ async function readMcpResource(uri: string, cwd: string): Promise<McpResourceCon
     };
   }
 
+  if (uri === 'stageblock://art-directions') {
+    return {
+      uri,
+      mimeType: 'application/json',
+      text:
+        JSON.stringify(
+          {
+            cliVersion: CLI_VERSION,
+            count: ART_DIRECTIONS.length,
+            artDirections: ART_DIRECTIONS,
+            slopChecklist: SLOP_CHECKLIST,
+          },
+          null,
+          2,
+        ) + '\n',
+    };
+  }
+
   throw new Error(
     `Unknown resource URI "${uri}". Available resources: ${MCP_RESOURCES.map((r) => r.uri).join(', ')}.`,
   );
@@ -1352,6 +1434,23 @@ async function executeToolCall(
       'architectural',
     ]);
     const world = getOptString(args, 'world');
+    const direction = getOptString(args, 'direction');
+    const cameraFraming = getOptEnum<CameraFramingPreset>(args, 'cameraFraming', [
+      'ground-level',
+      'eye-level',
+      'low-drone',
+    ]);
+    const realism = getOptNumber(args, 'realism');
+    const density = getOptNumber(args, 'density');
+    const life = getOptNumber(args, 'life');
+    const dials =
+      realism !== undefined || density !== undefined || life !== undefined
+        ? {
+            ...(realism !== undefined ? { realism } : {}),
+            ...(density !== undefined ? { density } : {}),
+            ...(life !== undefined ? { life } : {}),
+          }
+        : undefined;
     const includeStarterMeshes = getOptBool(args, 'includeStarterMeshes');
     const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
     const installSkill = getOptBool(args, 'installSkill');
@@ -1361,6 +1460,9 @@ async function executeToolCall(
       dir,
       template,
       world,
+      direction,
+      dials,
+      cameraFraming,
       includeStarterMeshes,
       profile,
       installSkill: installSkill ?? true,
@@ -1471,11 +1573,15 @@ async function executeToolCall(
   }
 
   if (name === 'generate_pbr') {
+    assertForbiddenMcpArg(
+      args,
+      'httpUrl',
+      'httpUrl cannot be passed via MCP; configure STAGEBLOCK_IMAGE_URL on the server.',
+    );
     const prompt = getReqString(args, 'prompt');
     const outDir = getOptString(args, 'outDir') ?? './assets';
     const assetName = getOptString(args, 'name');
     const provider = getOptEnum<ImageProviderName>(args, 'provider', IMAGE_PROVIDERS);
-    const httpUrl = getOptString(args, 'httpUrl');
     const model = getOptString(args, 'model');
     const size = getOptNumber(args, 'size');
     const profile = getOptEnum<QualityProfile>(args, 'profile', QUALITY_PROFILES);
@@ -1502,7 +1608,6 @@ async function executeToolCall(
       outDir,
       name: assetName,
       provider,
-      httpUrl,
       model,
       size,
       profile,
@@ -1529,6 +1634,11 @@ async function executeToolCall(
   }
 
   if (name === 'compile_pbr') {
+    assertForbiddenMcpArg(
+      args,
+      'inferenceUrl',
+      'inferenceUrl cannot be passed via MCP; configure STAGEBLOCK_PBR_INFERENCE_URL on the server.',
+    );
     const albedoPath = getReqString(args, 'albedoPath');
     const heightPath = getOptString(args, 'heightPath');
     const delight = getOptBool(args, 'delight');
@@ -1559,7 +1669,6 @@ async function executeToolCall(
     const roughnessMax = getOptNumber(args, 'roughnessMax');
     const metalness = getOptNumber(args, 'metalness');
     const mood = getOptEnum<MoodPreset>(args, 'mood', MOOD_PRESETS);
-    const inferenceUrl = getOptString(args, 'inferenceUrl');
     const inferenceMode = getOptEnum<PbrInferenceMode>(args, 'inferenceMode', [
       'auto',
       'remote',
@@ -1593,7 +1702,6 @@ async function executeToolCall(
       roughnessMax,
       metalness,
       mood,
-      inferenceUrl,
       inferenceMode,
       env,
     });
@@ -1629,18 +1737,29 @@ async function executeToolCall(
   }
 
   if (name === 'inspect_views') {
+    assertForbiddenMcpArg(
+      args,
+      'chromePath',
+      'chromePath cannot be passed via MCP; configure CHROME_PATH on the server.',
+    );
     const url = getReqString(args, 'url');
+    assertSafeNavigationUrl(url, { allowRemote: false, env });
     const outDir = getOptString(args, 'outDir') ?? '.stageblock/inspect';
     const sizeStr = getOptString(args, 'size') ?? '1280x720';
     const { width, height } = parseVideoSize(sizeStr);
     const perfDpr = getOptNumber(args, 'perfDpr');
     const views = getOptViews(args);
     const refImagePath = getOptString(args, 'refImagePath');
+    const refsDir = getOptString(args, 'refsDir');
+    const motionStrip = getOptBool(args, 'motionStrip');
+    const motionFrames = getOptNumber(args, 'motionFrames');
+    const contactSheet = getOptBool(args, 'contactSheet');
+    const preserveRuns = getOptBool(args, 'preserveRuns');
+    const isStudioScene = getOptBool(args, 'isStudioScene');
     const blueprintPath = getOptString(args, 'blueprintPath');
     const autoZoomDefects = getOptBool(args, 'autoZoomDefects');
     const reuseSession = getOptBool(args, 'reuseSession') ?? true;
     const waitMs = getOptNumber(args, 'waitMs');
-    const chromePath = getOptString(args, 'chromePath');
     const includeImages = getOptBool(args, 'includeImages') ?? true;
 
     const result: InspectResult = await withSerializedBrowserUrl(url, () =>
@@ -1652,11 +1771,16 @@ async function executeToolCall(
         ...(perfDpr !== undefined ? { perfDpr } : {}),
         views,
         refImagePath,
+        refsDir,
+        motionStrip,
+        motionFrames,
+        contactSheet,
+        preserveRuns,
+        isStudioScene,
         blueprintPath,
         autoZoomDefects,
         reuseSession,
         waitMs,
-        chromePath,
       }),
     );
 
@@ -1671,13 +1795,22 @@ async function executeToolCall(
       if (result.comparePath) {
         imageBlocks.push(await readImageBlock(result.comparePath, 'image/png'));
       }
+      if (result.visualCheck?.contactSheetPath) {
+        imageBlocks.push(await readImageBlock(result.visualCheck.contactSheetPath, 'image/png'));
+      }
     }
 
     return makeToolSuccess(result as unknown as Record<string, unknown>, imageBlocks);
   }
 
   if (name === 'audit_scene') {
+    assertForbiddenMcpArg(
+      args,
+      'chromePath',
+      'chromePath cannot be passed via MCP; configure CHROME_PATH on the server.',
+    );
     const url = getReqString(args, 'url');
+    assertSafeNavigationUrl(url, { allowRemote: false, env });
     const projectDir = getOptString(args, 'projectDir');
     const outDir = getOptString(args, 'outDir') ?? '.stageblock/audit';
     const sizeStr = getOptString(args, 'size') ?? '1280x720';
@@ -1685,7 +1818,6 @@ async function executeToolCall(
     const perfDpr = getOptNumber(args, 'perfDpr');
     const reuseSession = getOptBool(args, 'reuseSession') ?? true;
     const waitMs = getOptNumber(args, 'waitMs');
-    const chromePath = getOptString(args, 'chromePath');
     const includeImage = getOptBool(args, 'includeImage') ?? true;
 
     const inspectResult = await withSerializedBrowserUrl(url, () =>
@@ -1699,7 +1831,6 @@ async function executeToolCall(
         reuseSession,
         autoZoomDefects: false,
         waitMs,
-        chromePath,
       }),
     );
 
@@ -1763,6 +1894,11 @@ async function executeToolCall(
   }
 
   if (name === 'compare_reference') {
+    assertForbiddenMcpArg(
+      args,
+      'chromePath',
+      'chromePath cannot be passed via MCP; configure CHROME_PATH on the server.',
+    );
     const refImagePathRaw = getReqString(args, 'refImagePath');
     const url = getOptString(args, 'url');
     const heroImagePathRaw = getOptString(args, 'heroImagePath');
@@ -1771,12 +1907,14 @@ async function executeToolCall(
         'compare_reference requires either "heroImagePath" or "url" alongside "refImagePath".',
       );
     }
+    if (!heroImagePathRaw && url) {
+      assertSafeNavigationUrl(url, { allowRemote: false, env });
+    }
 
     const outDir = path.resolve(getOptString(args, 'outDir') ?? '.stageblock/compare');
     const sizeStr = getOptString(args, 'size') ?? '1280x720';
     const { width, height } = parseVideoSize(sizeStr);
     const waitMs = getOptNumber(args, 'waitMs');
-    const chromePath = getOptString(args, 'chromePath');
     const reuseSession = getOptBool(args, 'reuseSession') ?? true;
     const panelWidth = Math.round(getOptNumber(args, 'panelWidth') ?? 640);
     const panelHeight = Math.round(getOptNumber(args, 'panelHeight') ?? 480);
@@ -1807,7 +1945,6 @@ async function executeToolCall(
           reuseSession,
           autoZoomDefects: false,
           waitMs,
-          chromePath,
         }),
       );
       const heroCap =
@@ -1846,7 +1983,18 @@ async function executeToolCall(
   }
 
   if (name === 'record_video') {
+    assertForbiddenMcpArg(
+      args,
+      'chromePath',
+      'chromePath cannot be passed via MCP; configure CHROME_PATH on the server.',
+    );
+    assertForbiddenMcpArg(
+      args,
+      'ffmpegPath',
+      'ffmpegPath cannot be passed via MCP; configure FFMPEG_PATH on the server.',
+    );
     const url = getReqString(args, 'url');
+    assertSafeNavigationUrl(url, { allowRemote: false, env });
     const durationSec = getReqNumber(args, 'durationSec');
     const fps = getOptNumber(args, 'fps') ?? 30;
     const sizeStr = getOptString(args, 'size') ?? '1920x1080';
@@ -1855,8 +2003,6 @@ async function executeToolCall(
     const audioPath = getOptString(args, 'audioPath');
     const outPath = getOptString(args, 'outPath') ?? 'output.mp4';
     const waitMs = getOptNumber(args, 'waitMs');
-    const chromePath = getOptString(args, 'chromePath');
-    const ffmpegPath = getOptString(args, 'ffmpegPath');
 
     const result = await withSerializedBrowserUrl(url, () =>
       recordSceneVideo({
@@ -1869,8 +2015,6 @@ async function executeToolCall(
         audioPath,
         outPath,
         waitMs,
-        chromePath,
-        ffmpegPath,
       }),
     );
     return makeToolSuccess(result as unknown as Record<string, unknown>);
@@ -1878,6 +2022,8 @@ async function executeToolCall(
 
   // --- 7 CLI-Parity Tools ---
   if (name === 'fetch_geo') {
+    assertForbiddenMcpArg(args, 'overpassUrl', 'overpassUrl cannot be passed via MCP.');
+    assertForbiddenMcpArg(args, 'demUrl', 'demUrl cannot be passed via MCP.');
     const lat = getReqNumber(args, 'lat');
     const lon = getReqNumber(args, 'lon');
     const radiusMeters = getOptNumber(args, 'radiusMeters');
@@ -1887,8 +2033,6 @@ async function executeToolCall(
     const demProvider = getOptEnum<DemProviderKind>(args, 'demProvider', DEM_PROVIDERS);
     const zoom = getOptNumber(args, 'zoom');
     const gridSize = getOptNumber(args, 'gridSize');
-    const overpassUrl = getOptString(args, 'overpassUrl');
-    const demUrl = getOptString(args, 'demUrl');
     const googleApiKey = getOptString(args, 'googleApiKey');
     const cesiumToken = getOptString(args, 'cesiumToken');
     const cesiumAssetId = getOptNumber(args, 'cesiumAssetId');
@@ -1904,8 +2048,6 @@ async function executeToolCall(
       demProvider,
       zoom,
       gridSize,
-      overpassUrl,
-      demUrl,
       googleApiKey,
       cesiumToken,
       cesiumAssetId,
@@ -2085,6 +2227,11 @@ async function executeToolCall(
     const force = getOptBool(args, 'force');
 
     if (from) {
+      if (/^https?:\/\//i.test(from.trim()) && env.STAGEBLOCK_MCP_ALLOW_REMOTE_BLOCKS !== '1') {
+        throw new Error(
+          'Remote block URLs in add_blocks are disabled in MCP by default. Pass a local directory path, or set STAGEBLOCK_MCP_ALLOW_REMOTE_BLOCKS=1 on the server.',
+        );
+      }
       const result = await installExternalBlocks({
         dir,
         blocks,
@@ -2105,15 +2252,19 @@ async function executeToolCall(
 
   // --- 4 Live Warm-Session Bridge Tools ---
   if (name === 'query_scene') {
+    assertForbiddenMcpArg(
+      args,
+      'chromePath',
+      'chromePath cannot be passed via MCP; configure CHROME_PATH on the server.',
+    );
     const url = getReqString(args, 'url');
     const sizeStr = getOptString(args, 'size');
     const perfDpr = getOptNumber(args, 'perfDpr');
     const waitMs = getOptNumber(args, 'waitMs');
-    const chromePath = getOptString(args, 'chromePath');
     const reuseSession = getOptBool(args, 'reuseSession') ?? true;
 
     return await withWarmBridgeSession(
-      { url, sizeStr, perfDpr, waitMs, chromePath, reuseSession },
+      { url, sizeStr, perfDpr, waitMs, reuseSession, env },
       async ({ session, lease }) => {
         const hasQuery = await session.evaluate<boolean>(
           'Boolean(window.__stageblock && typeof window.__stageblock.getSceneGraph === "function")',
@@ -2141,6 +2292,11 @@ async function executeToolCall(
   }
 
   if (name === 'patch_scene') {
+    assertForbiddenMcpArg(
+      args,
+      'chromePath',
+      'chromePath cannot be passed via MCP; configure CHROME_PATH on the server.',
+    );
     const url = getReqString(args, 'url');
     const patch = getReqObject(args, 'patch');
     const sizeStr = getOptString(args, 'size');
@@ -2148,11 +2304,10 @@ async function executeToolCall(
     const outDir = getOptString(args, 'outDir');
     const includeImage = getOptBool(args, 'includeImage') ?? true;
     const waitMs = getOptNumber(args, 'waitMs');
-    const chromePath = getOptString(args, 'chromePath');
     const reuseSession = getOptBool(args, 'reuseSession') ?? true;
 
     return await withWarmBridgeSession(
-      { url, sizeStr, perfDpr, waitMs, chromePath, reuseSession },
+      { url, sizeStr, perfDpr, waitMs, reuseSession, env },
       async ({ session, lease, captureScreenshotPng }) => {
         const hasPatch = await session.evaluate<boolean>(
           'Boolean(window.__stageblock && typeof window.__stageblock.patch === "function")',
@@ -2196,6 +2351,11 @@ async function executeToolCall(
   }
 
   if (name === 'inspect_entity') {
+    assertForbiddenMcpArg(
+      args,
+      'chromePath',
+      'chromePath cannot be passed via MCP; configure CHROME_PATH on the server.',
+    );
     const url = getReqString(args, 'url');
     const entityName = getReqString(args, 'entityName');
     const margin = getOptNumber(args, 'margin');
@@ -2204,11 +2364,10 @@ async function executeToolCall(
     const outDir = getOptString(args, 'outDir');
     const includeImage = getOptBool(args, 'includeImage') ?? true;
     const waitMs = getOptNumber(args, 'waitMs');
-    const chromePath = getOptString(args, 'chromePath');
     const reuseSession = getOptBool(args, 'reuseSession') ?? true;
 
     return await withWarmBridgeSession(
-      { url, sizeStr, perfDpr, waitMs, chromePath, reuseSession },
+      { url, sizeStr, perfDpr, waitMs, reuseSession, env },
       async ({ session, lease, captureScreenshotPng }) => {
         const hasFocus = await session.evaluate<boolean>(
           'Boolean(window.__stageblock && typeof window.__stageblock.focusEntity === "function")',
@@ -2276,13 +2435,17 @@ async function executeToolCall(
   }
 
   if (name === 'validate_blueprint') {
+    assertForbiddenMcpArg(
+      args,
+      'chromePath',
+      'chromePath cannot be passed via MCP; configure CHROME_PATH on the server.',
+    );
     const url = getReqString(args, 'url');
     const blueprintPathRaw = getOptString(args, 'blueprintPath');
     const inlineBlueprint = getOptObject(args, 'blueprint');
     const sizeStr = getOptString(args, 'size');
     const perfDpr = getOptNumber(args, 'perfDpr');
     const waitMs = getOptNumber(args, 'waitMs');
-    const chromePath = getOptString(args, 'chromePath');
     const reuseSession = getOptBool(args, 'reuseSession') ?? true;
 
     let blueprintSpec: Record<string, unknown>;
@@ -2305,7 +2468,7 @@ async function executeToolCall(
     }
 
     return await withWarmBridgeSession(
-      { url, sizeStr, perfDpr, waitMs, chromePath, reuseSession },
+      { url, sizeStr, perfDpr, waitMs, reuseSession, env },
       async ({ session, lease }) => {
         const hasValidate = await session.evaluate<boolean>(
           'Boolean(window.__stageblock && typeof window.__stageblock.validateBlueprint === "function")',
@@ -2336,7 +2499,15 @@ async function executeToolCall(
   }
 
   if (name === 'auto_fix_scene') {
+    assertForbiddenMcpArg(
+      args,
+      'chromePath',
+      'chromePath cannot be passed via MCP; configure CHROME_PATH on the server.',
+    );
     const url = getOptString(args, 'url');
+    if (url) {
+      assertSafeNavigationUrl(url, { allowRemote: false, env });
+    }
     const fixOpts = {
       url,
       specPath: getOptString(args, 'specPath'),
@@ -2345,7 +2516,6 @@ async function executeToolCall(
       patchOut: getOptString(args, 'patchOut'),
       floatTolerance: getOptNumber(args, 'floatTolerance'),
       overlapTolerance: getOptNumber(args, 'overlapTolerance'),
-      chromePath: getOptString(args, 'chromePath'),
     };
     const result = url
       ? await withSerializedBrowserUrl(url, () => runFixScene(fixOpts))
@@ -2355,11 +2525,31 @@ async function executeToolCall(
 
   if (name === 'plan_world') {
     const world = getReqString(args, 'world');
+    const direction = getOptString(args, 'direction');
+    const cameraFraming = getOptEnum<CameraFramingPreset>(args, 'cameraFraming', [
+      'ground-level',
+      'eye-level',
+      'low-drone',
+    ]);
+    const realism = getOptNumber(args, 'realism');
+    const density = getOptNumber(args, 'density');
+    const life = getOptNumber(args, 'life');
+    const dials =
+      realism !== undefined || density !== undefined || life !== undefined
+        ? {
+            ...(realism !== undefined ? { realism } : {}),
+            ...(density !== undefined ? { density } : {}),
+            ...(life !== undefined ? { life } : {}),
+          }
+        : undefined;
     const dir = getOptString(args, 'dir');
     const outPath = getOptString(args, 'outPath');
     const write = getOptBool(args, 'write');
     const result = await runPlanWorld({
       world,
+      direction,
+      dials,
+      cameraFraming,
       dir,
       outPath,
       write,
@@ -2368,12 +2558,21 @@ async function executeToolCall(
   }
 
   if (name === 'verify_scene') {
+    assertForbiddenMcpArg(
+      args,
+      'chromePath',
+      'chromePath cannot be passed via MCP; configure CHROME_PATH on the server.',
+    );
     const url = getOptString(args, 'url');
+    if (url) {
+      assertSafeNavigationUrl(url, { allowRemote: false, env });
+    }
     const verifyOpts = {
       url,
       candidateImage: getOptString(args, 'candidateImage'),
       goldenPath: getOptString(args, 'goldenPath'),
       updateGolden: getOptBool(args, 'updateGolden'),
+      forceGolden: getOptBool(args, 'forceGolden'),
       outDir: getOptString(args, 'outDir'),
       size: getOptString(args, 'size'),
       waitMs: getOptNumber(args, 'waitMs'),
@@ -2382,11 +2581,39 @@ async function executeToolCall(
       maxDrawCalls: getOptNumber(args, 'maxDrawCalls'),
       maxPasses: getOptNumber(args, 'maxPasses'),
       blueprintPath: getOptString(args, 'blueprintPath'),
-      chromePath: getOptString(args, 'chromePath'),
+      refsDir: getOptString(args, 'refsDir'),
+      strictVisual: getOptBool(args, 'strictVisual'),
+      isStudioScene: getOptBool(args, 'isStudioScene'),
     };
     const result = url
       ? await withSerializedBrowserUrl(url, () => runVerifyScene(verifyOpts))
       : await runVerifyScene(verifyOpts);
+    return makeToolSuccess(result as unknown as Record<string, unknown>);
+  }
+
+  if (name === 'fetch_refs') {
+    const rawShots = args.shots;
+    let shots: Record<string, string[]> | undefined;
+    if (isPlainObject(rawShots)) {
+      shots = {};
+      for (const [k, v] of Object.entries(rawShots)) {
+        if (Array.isArray(v)) {
+          const list = v.filter((item): item is string => typeof item === 'string');
+          if (list.length > 0) shots[k] = list;
+        }
+      }
+    }
+    const result = await fetchReferencePhotos({
+      dir: getOptString(args, 'dir') ?? cwd,
+      outDir: getOptString(args, 'outDir'),
+      planPath: getOptString(args, 'planPath'),
+      blueprintPath: getOptString(args, 'blueprintPath'),
+      shots,
+      perShot: getOptNumber(args, 'perShot'),
+      width: getOptNumber(args, 'width'),
+      rejectPath: getOptString(args, 'rejectPath'),
+      timeoutMs: getOptNumber(args, 'timeoutMs'),
+    });
     return makeToolSuccess(result as unknown as Record<string, unknown>);
   }
 
@@ -2544,6 +2771,8 @@ export async function runMcpServer(options: McpServerOptions = {}): Promise<void
   const output = options.output ?? process.stdout;
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
+  const maxLineBytes = Math.max(1, Math.floor(options.maxLineBytes ?? 16 * 1024 * 1024));
+  const maxConcurrentRequests = Math.max(1, Math.floor(options.maxConcurrentRequests ?? 4));
 
   const isStdout = output === process.stdout;
   const origLog = console.log;
@@ -2557,6 +2786,9 @@ export async function runMcpServer(options: McpServerOptions = {}): Promise<void
   }
 
   const inFlight = new Set<Promise<void>>();
+  const pendingQueue: string[] = [];
+  let activeCount = 0;
+  let drainWaiters: Array<() => void> = [];
 
   const writeResponse = (res: JsonRpcResponse): void => {
     output.write(`${JSON.stringify(res)}\n`);
@@ -2581,28 +2813,157 @@ export async function runMcpServer(options: McpServerOptions = {}): Promise<void
     }
   };
 
-  try {
-    const rl = readline.createInterface({
-      input,
-      crlfDelay: Infinity,
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      rl.on('line', (line) => {
-        const p = processLine(line).catch((err) => {
+  const pump = (): void => {
+    while (activeCount < maxConcurrentRequests && pendingQueue.length > 0) {
+      const nextLine = pendingQueue.shift()!;
+      activeCount++;
+      const p = processLine(nextLine)
+        .catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
           writeResponse(jsonRpcError(null, -32603, `Internal error: ${msg}`));
-        });
-        inFlight.add(p);
-        void p.finally(() => {
+        })
+        .finally(() => {
+          activeCount--;
           inFlight.delete(p);
+          pump();
+          if (activeCount === 0 && pendingQueue.length === 0 && drainWaiters.length > 0) {
+            const waiters = drainWaiters.splice(0, drainWaiters.length);
+            for (const wake of waiters) wake();
+          }
         });
-      });
+      inFlight.add(p);
+    }
+  };
 
-      rl.on('error', reject);
-      rl.on('close', () => resolve());
+  const enqueueLine = (rawLine: string): void => {
+    if (!rawLine.trim()) return;
+    pendingQueue.push(rawLine);
+    pump();
+  };
+
+  let lineChunks: Buffer[] = [];
+  let lineBytes = 0;
+  let discardingOversized = false;
+
+  const emitOversizedError = (): void => {
+    writeResponse(
+      jsonRpcError(
+        null,
+        -32600,
+        `Invalid Request: JSON-RPC line exceeds maximum size of ${maxLineBytes} bytes.`,
+      ),
+    );
+  };
+
+  const consumeChunk = (chunk: Buffer | Uint8Array | string): void => {
+    const buf =
+      typeof chunk === 'string'
+        ? Buffer.from(chunk, 'utf8')
+        : Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+
+    let offset = 0;
+    while (offset < buf.length) {
+      const nlIdx = buf.indexOf(0x0a, offset);
+      if (discardingOversized) {
+        if (nlIdx === -1) break;
+        discardingOversized = false;
+        offset = nlIdx + 1;
+        continue;
+      }
+
+      if (nlIdx === -1) {
+        const part = buf.subarray(offset);
+        if (lineBytes + part.length > maxLineBytes) {
+          lineChunks = [];
+          lineBytes = 0;
+          discardingOversized = true;
+          emitOversizedError();
+          break;
+        }
+        if (part.length > 0) {
+          lineChunks.push(Buffer.from(part));
+          lineBytes += part.length;
+        }
+        break;
+      }
+
+      const part = buf.subarray(offset, nlIdx);
+      if (lineBytes + part.length > maxLineBytes) {
+        lineChunks = [];
+        lineBytes = 0;
+        emitOversizedError();
+        offset = nlIdx + 1;
+        continue;
+      }
+
+      const full =
+        lineChunks.length === 0
+          ? part
+          : Buffer.concat([...lineChunks, part], lineBytes + part.length);
+      lineChunks = [];
+      lineBytes = 0;
+      const end = full.length > 0 && full[full.length - 1] === 0x0d ? full.length - 1 : full.length;
+      if (end > 0) {
+        enqueueLine(full.subarray(0, end).toString('utf8'));
+      }
+      offset = nlIdx + 1;
+    }
+  };
+
+  const flushTail = (): void => {
+    if (!discardingOversized && lineBytes > 0) {
+      const full = Buffer.concat(lineChunks, lineBytes);
+      lineChunks = [];
+      lineBytes = 0;
+      const end = full.length > 0 && full[full.length - 1] === 0x0d ? full.length - 1 : full.length;
+      if (end > 0) {
+        enqueueLine(full.subarray(0, end).toString('utf8'));
+      }
+    } else {
+      lineChunks = [];
+      lineBytes = 0;
+      discardingOversized = false;
+    }
+  };
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let finished = false;
+      const onData = (chunk: Buffer | Uint8Array | string) => {
+        consumeChunk(chunk);
+      };
+      const onEndOrClose = () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        flushTail();
+        resolve();
+      };
+      const onError = (err: Error) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        reject(err);
+      };
+      const cleanup = () => {
+        input.off('data', onData);
+        input.off('end', onEndOrClose);
+        input.off('close', onEndOrClose);
+        input.off('error', onError);
+      };
+      input.on('data', onData);
+      input.on('end', onEndOrClose);
+      input.on('close', onEndOrClose);
+      input.on('error', onError);
     });
 
+    if (activeCount > 0 || pendingQueue.length > 0) {
+      await new Promise<void>((resolve) => {
+        drainWaiters.push(resolve);
+      });
+    }
     await Promise.allSettled(inFlight);
   } finally {
     await closeAllWarmSessions();

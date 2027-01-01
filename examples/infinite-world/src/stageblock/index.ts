@@ -38,6 +38,7 @@ export {
   type PhysicalSkyHandle,
   type PhysicalSkyOptions,
   type SetTimeOptions,
+  type SkyArtDirectionInput,
   type SkyCloudStyle,
   type SkyCloudsOptions,
   type SunShaftsHandle,
@@ -79,6 +80,7 @@ export {
   type TerrainLayerSpec,
   type TerrainOptions,
   type TerrainSplineCarveSpec,
+  type TerrainSunlitGroundOptions,
 } from './terrain';
 
 export {
@@ -332,6 +334,8 @@ export {
   isWebGpuBrowserApiAvailable,
   detectWebGpuCapability,
   createTslPbrMaterial,
+  createTslThinFoliageMaterial,
+  createTslSunlitGroundMaterial,
   createTslPostProcessing,
   createTslVolumetricHeightFogConfig,
   createWebGpuComputeParticlePlan,
@@ -353,6 +357,10 @@ export {
   type TslMacroVariationOptions,
   type TslPbrMaterialOptions,
   type TslMaterialResult,
+  type TslThinFoliageOptions,
+  type TslThinFoliageResult,
+  type TslSunlitGroundOptions,
+  type TslSunlitGroundResult,
   type TslPostProcessingBloomOptions,
   type TslPostProcessingGradingOptions,
   type TslPostProcessingHandle,

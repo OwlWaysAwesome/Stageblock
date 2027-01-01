@@ -2,6 +2,11 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { delay, findChromeBinary, openCdpSession } from './cdp.js';
+import {
+  ALLOWED_FFMPEG_BASENAMES,
+  assertSafeNavigationUrl,
+  validateExecutablePath,
+} from './security.js';
 import type { RecordResult } from './types.js';
 
 export { findChromeBinary };
@@ -146,8 +151,12 @@ export async function recordSceneVideo(options: RecordOptions): Promise<RecordRe
   const width = options.width ?? 1920;
   const height = options.height ?? 1080;
   const outPath = path.resolve(options.outPath ?? 'output.mp4');
-  const ffmpegBin = options.ffmpegPath ?? 'ffmpeg';
+  const ffmpegBin = options.ffmpegPath
+    ? validateExecutablePath(options.ffmpegPath, ALLOWED_FFMPEG_BASENAMES, { label: 'ffmpegPath' })
+    : process.env.FFMPEG_PATH?.trim() || 'ffmpeg';
   const waitMs = Math.max(0, options.waitMs ?? 1200);
+
+  assertSafeNavigationUrl(options.url, { allowRemote: true });
 
   if (options.audioPath) {
     await fs.stat(path.resolve(options.audioPath));

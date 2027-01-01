@@ -377,13 +377,13 @@ describe('stageblock mcp server', () => {
       const pingRes = await client.request(2, 'ping');
       assert.deepEqual(pingRes.result, {});
 
-      // 2) tools/list exposes exact 20 tools with strict typed schemas
+      // 2) tools/list exposes exact 24 tools with strict typed schemas
       const listRes = await client.request(3, 'tools/list');
       const tools = listRes.result?.tools as Array<{
         name: string;
         inputSchema: { type: string; additionalProperties: boolean; required?: string[] };
       }>;
-      assert.equal(tools.length, 23);
+      assert.equal(tools.length, 24);
       assert.deepEqual(
         tools.map((t) => t.name),
         [
@@ -410,9 +410,16 @@ describe('stageblock mcp server', () => {
           'auto_fix_scene',
           'plan_world',
           'verify_scene',
+          'fetch_refs',
         ],
       );
-      const optionalOnlyTools = new Set(['doctor_project', 'add_blocks', 'auto_fix_scene', 'verify_scene']);
+      const optionalOnlyTools = new Set([
+        'doctor_project',
+        'add_blocks',
+        'auto_fix_scene',
+        'verify_scene',
+        'fetch_refs',
+      ]);
       for (const tool of tools) {
         assert.equal(tool.inputSchema.type, 'object');
         assert.equal(tool.inputSchema.additionalProperties, false);
@@ -424,10 +431,10 @@ describe('stageblock mcp server', () => {
         }
       }
 
-      // 2b) resources/list exposes exact 4 stageblock://* resources
+      // 2b) resources/list exposes exact 5 stageblock://* resources
       const resList = await client.request(31, 'resources/list');
       const resources = resList.result?.resources as Array<{ uri: string; mimeType: string }>;
-      assert.equal(resources.length, 4);
+      assert.equal(resources.length, 5);
       assert.deepEqual(
         resources.map((r) => r.uri),
         [
@@ -435,6 +442,7 @@ describe('stageblock mcp server', () => {
           'stageblock://blocks',
           'stageblock://blueprint',
           'stageblock://manifests',
+          'stageblock://art-directions',
         ],
       );
 
@@ -881,8 +889,8 @@ describe('stageblock mcp server', () => {
         (fallbackInit.result as { protocolVersion: string }).protocolVersion,
         '2025-03-26',
       );
-      assert.equal(MCP_TOOLS.length, 23);
-      assert.equal(MCP_RESOURCES.length, 4);
+      assert.equal(MCP_TOOLS.length, 24);
+      assert.equal(MCP_RESOURCES.length, 5);
     } finally {
       await mockSrv.close();
       await fs.rm(tmpDir, { recursive: true, force: true });
@@ -912,7 +920,7 @@ describe('stageblock mcp server', () => {
       const blocksCatalog = JSON.parse(
         (blocksRes.result as { contents: Array<{ text: string }> }).contents[0].text,
       ) as { cliVersion: string; count: number; blocks: Array<{ name: string; dependencies: string[] }> };
-      assert.equal(blocksCatalog.cliVersion, '3.0.0');
+      assert.equal(blocksCatalog.cliVersion, '3.2.0');
       assert.equal(blocksCatalog.count, 34);
       const viewerEntry = blocksCatalog.blocks.find((b) => b.name === 'viewer');
       assert.deepEqual(viewerEntry?.dependencies, ['scene', 'webgpu']);
@@ -994,7 +1002,7 @@ describe('stageblock mcp server', () => {
       await fs.writeFile(
         path.join(projDir, 'package.json'),
         JSON.stringify(
-          { name: 'mcp-proj', dependencies: { three: '0.174.0', '@stageblock/layout': '^3.0.0' } },
+          { name: 'mcp-proj', dependencies: { three: '0.174.0', '@stageblock/layout': '^3.2.0' } },
           null,
           2,
         ),
@@ -1098,7 +1106,10 @@ describe('stageblock mcp server', () => {
       res.end(STAGEBLOCK_TEST_PAGE_HTML);
     });
 
-    const client = new StdioMcpClient();
+    const testFfmpegPath = await resolveTestFfmpegPath(tmpDir);
+    const client = new StdioMcpClient(
+      testFfmpegPath ? { ...process.env, FFMPEG_PATH: testFfmpegPath } : process.env,
+    );
     try {
       await client.request(1, 'initialize', { protocolVersion: '2025-03-26' });
       client.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
@@ -1326,9 +1337,8 @@ describe('stageblock mcp server', () => {
         true,
       );
 
-      // 5) record_video (uses system ffmpeg if present, or executable stdin-checking shim when ffmpeg is absent)
+      // 5) record_video (uses system ffmpeg if present, or server FFMPEG_PATH shim when ffmpeg is absent)
       const outMp4 = path.join(tmpDir, 'clip.mp4');
-      const testFfmpegPath = await resolveTestFfmpegPath(tmpDir);
       const recRes = await client.request(
         6,
         'tools/call',
@@ -1341,7 +1351,6 @@ describe('stageblock mcp server', () => {
             size: '320x240',
             outPath: outMp4,
             waitMs: 50,
-            ...(testFfmpegPath ? { ffmpegPath: testFfmpegPath } : {}),
           },
         },
         60000,

@@ -412,7 +412,12 @@ interface TslModuleLike {
   Fn: (cb: () => TslNodeLike) => () => TslNodeLike;
   positionWorld: TslNodeLike;
   normalWorld: TslNodeLike;
+  normalView?: TslNodeLike;
+  positionViewDirection?: TslNodeLike;
+  diffuseColor?: TslNodeLike;
   cameraPosition?: TslNodeLike;
+  cameraViewMatrix?: TslNodeLike;
+  transformDirection?: (dir: unknown, matrix: unknown) => TslNodeLike;
   screenUV?: TslNodeLike;
   smoothstep: (edge0: unknown, edge1: unknown, x: unknown) => TslNodeLike;
   mix: (x: unknown, y: unknown, a: unknown) => TslNodeLike;
@@ -455,6 +460,14 @@ interface NodeMaterialLike extends THREE.Material {
   normalMap?: THREE.Texture | null;
   roughnessMap?: THREE.Texture | null;
   aoMap?: THREE.Texture | null;
+  lightingModel?: unknown;
+  setupLightingModel?: (...args: unknown[]) => unknown;
+}
+
+interface PhysicalLightingModelLike {
+  direct?(input: Record<string, unknown>, builder: unknown): void;
+  indirect?(builder: unknown): void;
+  indirectSpecular?(builder: unknown): void;
 }
 
 interface WebGpuModuleLike {
@@ -465,6 +478,8 @@ interface WebGpuModuleLike {
   }) => WebGpuRendererLike;
   MeshStandardNodeMaterial: new (params?: Record<string, unknown>) => NodeMaterialLike;
   MeshPhysicalNodeMaterial: new (params?: Record<string, unknown>) => NodeMaterialLike;
+  PhysicalLightingModel?: new (...args: unknown[]) => PhysicalLightingModelLike;
+  LightingModel?: new (...args: unknown[]) => PhysicalLightingModelLike;
   PostProcessing?: new (
     renderer: WebGpuRendererLike,
     outputNode?: unknown,
@@ -2841,4 +2856,305 @@ export function createWebGpuComputeParticlePlan(opts: {
     dispatchCount: Math.ceil(count / workgroupSize),
   };
 }
+
+export interface TslThinFoliageOptions {
+  /** Thin-sheet botanical mode: `'leaf'` (cutout card, default) or `'blade'` (grass ribbon). */
+  mode?: 'leaf' | 'blade';
+  color?: THREE.ColorRepresentation;
+  roughness?: number;
+  map?: THREE.Texture | null;
+  alphaTest?: number;
+  side?: THREE.Side;
+  /** Shadow-masked backlit transmission multiplier (`[0..1]`, default `0.36`). */
+  transmit?: number;
+  /** Shadow-masked diffuse wrap lift (`[0..1]`, default `0.4`). */
+  wrap?: number;
+  /** Direct specular scale (`[0..1]`, default `0.35`). */
+  specular?: number;
+  /** Indirect IBL sky sheen clamp (`[0..1]`, default `0.22`). */
+  skySheen?: number;
+  name?: string;
+}
+
+export interface TslThinFoliageResult {
+  material: THREE.Material;
+  mode: 'leaf' | 'blade';
+  usedCustomLightingModel: boolean;
+  dispose(): void;
+}
+
+export interface TslSunlitGroundOptions {
+  color?: THREE.ColorRepresentation;
+  roughness?: number;
+  map?: THREE.Texture | null;
+  normalMap?: THREE.Texture | null;
+  /** Multiplier for direct and indirect grazing specular (`[0..1]`, default `0.32`). */
+  specularScale?: number;
+  /** Minimum shadow-masked sun-facing diffuse lift (`[0..0.6]`, default `0.22`). */
+  sunLift?: number;
+  /** Optional subtle warm ground albedo lift (`[0..0.5]`, default `0`). */
+  glow?: number;
+  /** Optional world-space sun direction vector (borrowed live until `setSunDirection()` is called). */
+  sunDirection?: THREE.Vector3;
+  /** Optional physical sky instance supplying a live `sunDirection` vector. */
+  sky?: { sunDirection?: THREE.Vector3 };
+  name?: string;
+}
+
+export interface TslSunlitGroundResult {
+  material: THREE.Material;
+  usedCustomLightingModel: boolean;
+  setSunDirection(dir: THREE.Vector3): void;
+  dispose(): void;
+}
+
+/**
+ * Create a WebGPU/TSL thin-sheet botanical material with shadow-masked backlit
+ * translucency and clamped sky sheen. Falls back cleanly to `MeshStandardNodeMaterial`
+ * on older `three@0.174.0` builds where `PhysicalLightingModel` is unavailable.
+ */
+export async function createTslThinFoliageMaterial(
+  opts: TslThinFoliageOptions = {},
+): Promise<TslThinFoliageResult> {
+  const [webgpuRaw, tslRaw] = await Promise.all([
+    import('three/webgpu'),
+    import('three/tsl'),
+  ]);
+  const webgpu = webgpuRaw as unknown as WebGpuModuleLike;
+  const tsl = tslRaw as unknown as TslModuleLike;
+
+  const mode = opts.mode ?? 'leaf';
+  const baseColor = new THREE.Color(opts.color ?? (mode === 'blade' ? '#587836' : '#4a6b32'));
+  const transmit = THREE.MathUtils.clamp(opts.transmit ?? 0.36, 0, 1);
+  const wrap = THREE.MathUtils.clamp(opts.wrap ?? 0.4, 0, 1);
+  const specular = THREE.MathUtils.clamp(opts.specular ?? 0.35, 0, 1);
+  const skySheen = THREE.MathUtils.clamp(opts.skySheen ?? 0.22, 0, 1);
+  const roughness = THREE.MathUtils.clamp(opts.roughness ?? (mode === 'blade' ? 0.84 : 0.72), 0.04, 1);
+  const alphaTest = opts.alphaTest ?? (mode === 'blade' ? 0 : 0.45);
+  const side = opts.side ?? THREE.DoubleSide;
+
+  const canUseCustomModel =
+    typeof webgpu.PhysicalLightingModel === 'function' &&
+    typeof webgpu.MeshPhysicalNodeMaterial === 'function' &&
+    Boolean(tsl.normalView) &&
+    Boolean(tsl.positionViewDirection) &&
+    Boolean(tsl.diffuseColor);
+
+  const matParams: Record<string, unknown> = {
+    color: baseColor,
+    roughness: canUseCustomModel ? roughness : Math.max(roughness, 0.76),
+    metalness: 0,
+    side,
+    ...(alphaTest > 0 ? { alphaTest } : {}),
+    ...(opts.map !== undefined ? { map: opts.map } : {}),
+    ...(opts.name ? { name: opts.name } : {}),
+  };
+
+  let material: NodeMaterialLike;
+  let usedCustomLightingModel = false;
+
+  if (canUseCustomModel) {
+    const BaseModel = webgpu.PhysicalLightingModel!;
+    class SbThinFoliageLightingModel extends BaseModel {
+      override direct(input: Record<string, unknown>, builder: unknown): void {
+        const reflected = input.reflectedLight as Record<string, any> | undefined;
+        const prevSpec = reflected?.directSpecular?.toVar?.() ?? null;
+        super.direct?.(input, builder);
+        if (prevSpec && reflected?.directSpecular?.assign) {
+          const added = reflected.directSpecular.sub(prevSpec);
+          reflected.directSpecular.assign(prevSpec.add(added.mul(specular)));
+        }
+        const lightDir = input.lightDirection as TslNodeLike | undefined;
+        const lightColor = input.lightColor as TslNodeLike | undefined;
+        const nView = tsl.normalView;
+        const vDir = tsl.positionViewDirection;
+        const dCol = tsl.diffuseColor;
+        if (reflected?.directDiffuse?.addAssign && lightDir && lightColor && nView && vDir && dCol) {
+          const dotNL = typeof tsl.dot === 'function' ? tsl.dot(nView, lightDir) : null;
+          const backDot =
+            typeof tsl.dot === 'function' ? tsl.dot(vDir, lightDir.mul(-1)) : null;
+          if (dotNL && backDot) {
+            const backAmt = backDot.max(0.0).pow(2.0).mul(transmit);
+            const wrapAmt = tsl.float(wrap).sub(dotNL.abs()).max(0.0).mul(0.35);
+            const boost = backAmt.add(wrapAmt);
+            reflected.directDiffuse.addAssign(lightColor.mul(dCol.rgb).mul(boost));
+          }
+        }
+      }
+      override indirectSpecular(builder: unknown): void {
+        super.indirectSpecular?.(builder);
+        const ctxRef = (builder as { context?: { reflectedLight?: Record<string, any> } })?.context
+          ?.reflectedLight;
+        if (ctxRef?.indirectSpecular?.mulAssign) {
+          ctxRef.indirectSpecular.mulAssign(skySheen);
+        }
+      }
+    }
+
+    try {
+      const physMat = new webgpu.MeshPhysicalNodeMaterial(matParams);
+      const modelInstance = new SbThinFoliageLightingModel();
+      if (typeof physMat.setupLightingModel === 'function') {
+        physMat.setupLightingModel = () => modelInstance;
+        usedCustomLightingModel = true;
+      } else {
+        physMat.lightingModel = modelInstance;
+        usedCustomLightingModel = true;
+      }
+      material = physMat;
+    } catch {
+      material = new webgpu.MeshStandardNodeMaterial(matParams);
+      usedCustomLightingModel = false;
+    }
+  } else {
+    material = new webgpu.MeshStandardNodeMaterial(matParams);
+  }
+
+  return {
+    material,
+    mode,
+    usedCustomLightingModel,
+    dispose(): void {
+      material.dispose();
+    },
+  };
+}
+
+const DEFAULT_SKY_SUN_DIR = new THREE.Vector3(
+  Math.sin(THREE.MathUtils.degToRad(66)) * Math.cos(THREE.MathUtils.degToRad(9.5)),
+  Math.sin(THREE.MathUtils.degToRad(9.5)),
+  Math.cos(THREE.MathUtils.degToRad(66)) * Math.cos(THREE.MathUtils.degToRad(9.5)),
+).normalize();
+
+/**
+ * Create a WebGPU/TSL sunlit-ground material that suppresses grazing mirror sheen
+ * on rough soil/turf and adds shadow-masked low-sun side catch. Falls back cleanly
+ * to `MeshStandardNodeMaterial` on older `three@0.174.0` builds.
+ */
+export async function createTslSunlitGroundMaterial(
+  opts: TslSunlitGroundOptions = {},
+): Promise<TslSunlitGroundResult> {
+  const [webgpuRaw, tslRaw] = await Promise.all([
+    import('three/webgpu'),
+    import('three/tsl'),
+  ]);
+  const webgpu = webgpuRaw as unknown as WebGpuModuleLike;
+  const tsl = tslRaw as unknown as TslModuleLike;
+
+  const baseColor = new THREE.Color(opts.color ?? '#6a664b');
+  const specularScale = THREE.MathUtils.clamp(opts.specularScale ?? 0.32, 0, 1);
+  const sunLift = THREE.MathUtils.clamp(opts.sunLift ?? 0.22, 0, 0.6);
+  const glow = THREE.MathUtils.clamp(opts.glow ?? 0, 0, 0.5);
+  const roughness = THREE.MathUtils.clamp(opts.roughness ?? 0.9, 0.04, 1);
+
+  const initialExternalSun = opts.sky?.sunDirection ?? opts.sunDirection ?? null;
+  let borrowedSunDir = initialExternalSun !== null;
+  let sunDirVec = initialExternalSun ?? DEFAULT_SKY_SUN_DIR.clone();
+  const uSunDir = tsl.uniform(sunDirVec);
+
+  const canUseCustomModel =
+    typeof webgpu.PhysicalLightingModel === 'function' &&
+    typeof webgpu.MeshPhysicalNodeMaterial === 'function' &&
+    Boolean(tsl.normalView) &&
+    Boolean(tsl.diffuseColor);
+
+  const matParams: Record<string, unknown> = {
+    color: baseColor,
+    roughness: canUseCustomModel ? roughness : Math.max(roughness, 0.88),
+    metalness: 0,
+    ...(opts.map !== undefined ? { map: opts.map } : {}),
+    ...(opts.normalMap !== undefined ? { normalMap: opts.normalMap } : {}),
+    ...(opts.name ? { name: opts.name } : {}),
+  };
+
+  let material: NodeMaterialLike;
+  let usedCustomLightingModel = false;
+
+  if (canUseCustomModel) {
+    const BaseModel = webgpu.PhysicalLightingModel!;
+    class SbSunlitGroundLightingModel extends BaseModel {
+      override direct(input: Record<string, unknown>, builder: unknown): void {
+        const reflected = input.reflectedLight as Record<string, any> | undefined;
+        const prevSpec = reflected?.directSpecular?.toVar?.() ?? null;
+        super.direct?.(input, builder);
+        if (prevSpec && reflected?.directSpecular?.assign) {
+          const added = reflected.directSpecular.sub(prevSpec);
+          reflected.directSpecular.assign(prevSpec.add(added.mul(specularScale)));
+        }
+        const lightDir = input.lightDirection as TslNodeLike | undefined;
+        const lightColor = input.lightColor as TslNodeLike | undefined;
+        const nView = tsl.normalView;
+        const dCol = tsl.diffuseColor;
+        if (reflected?.directDiffuse?.addAssign && lightDir && lightColor && nView && dCol) {
+          const dotNL = typeof tsl.dot === 'function' ? tsl.dot(nView, lightDir).max(0.0) : null;
+          if (dotNL) {
+            let lift = tsl.float(sunLift).sub(dotNL).max(0.0).mul(0.318309886);
+            if (
+              typeof tsl.dot === 'function' &&
+              typeof tsl.smoothstep === 'function' &&
+              typeof tsl.transformDirection === 'function' &&
+              tsl.cameraViewMatrix
+            ) {
+              const transformed = tsl.transformDirection(uSunDir, tsl.cameraViewMatrix);
+              const sunDirView =
+                typeof tsl.normalize === 'function' ? tsl.normalize(transformed) : transformed;
+              const gate = tsl.smoothstep(0.8, 0.96, tsl.dot(lightDir, sunDirView));
+              lift = lift.mul(gate);
+            }
+            reflected.directDiffuse.addAssign(lightColor.mul(dCol.rgb).mul(lift));
+          }
+        }
+      }
+      override indirectSpecular(builder: unknown): void {
+        super.indirectSpecular?.(builder);
+        const ctxRef = (builder as { context?: { reflectedLight?: Record<string, any> } })?.context
+          ?.reflectedLight;
+        if (ctxRef?.indirectSpecular?.mulAssign) {
+          ctxRef.indirectSpecular.mulAssign(specularScale);
+        }
+      }
+    }
+
+    try {
+      const physMat = new webgpu.MeshPhysicalNodeMaterial(matParams);
+      const modelInstance = new SbSunlitGroundLightingModel();
+      if (typeof physMat.setupLightingModel === 'function') {
+        physMat.setupLightingModel = () => modelInstance;
+        usedCustomLightingModel = true;
+      } else {
+        physMat.lightingModel = modelInstance;
+        usedCustomLightingModel = true;
+      }
+      if (glow > 0) {
+        physMat.emissiveNode = tsl.color(baseColor).mul(glow * 0.25);
+      }
+      material = physMat;
+    } catch {
+      material = new webgpu.MeshStandardNodeMaterial(matParams);
+      usedCustomLightingModel = false;
+    }
+  } else {
+    material = new webgpu.MeshStandardNodeMaterial(matParams);
+  }
+
+  return {
+    material,
+    usedCustomLightingModel,
+    setSunDirection(dir: THREE.Vector3): void {
+      if (borrowedSunDir) {
+        sunDirVec = sunDirVec.clone();
+        uSunDir.value = sunDirVec;
+        borrowedSunDir = false;
+      }
+      sunDirVec.copy(dir);
+      if (sunDirVec.lengthSq() > 1e-8) {
+        sunDirVec.normalize();
+      }
+    },
+    dispose(): void {
+      material.dispose();
+    },
+  };
+}
+
 

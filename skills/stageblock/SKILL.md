@@ -1,13 +1,40 @@
 ---
 name: stageblock
-description: Autonomously direct, scaffold, hot-patch live via warm CDP, and ship studio-grade 60 FPS Three.js 3D worlds and exact real-world replicas using Stageblock v3.1 — 34 zero-dependency Stage Kit modules (including shaderHook, architecture, decals, controller, interact, studio, autofix, weather, physics, agents, Declarative Scene IR scene.ts, spatial procedural audio.ts, camera sequencer.ts, ring-LOD world.ts, and <stageblock-viewer> viewer.ts), @stageblock/layout v3 (createSurfaceIndex, 5-point corner grounding, faceToward, distributeAlong), 23 stdio MCP tools + 4 MCP Resources, interactive ?lens=studio + diagnostic G-buffer modes (depth/normals/albedo/roughness), SAT OBB overlap checks, perceptual SSIM/Sobel/CIELAB diff heatmaps, executable .stageblock/blueprint.json validation, multi-provider PBR + global disk cache, OSM pitched roofs & procedural facades, Voronoi water caustics & Beer-Lambert absorption, 3D SH irradiance grids, full WebGPU/TSL weathering & post-FX parity, and async SH Gaussian Splats.
+description: Autonomously direct, scaffold, hot-patch live via warm CDP, and ship studio-grade 60 FPS Three.js 3D worlds and exact real-world replicas using Stageblock v3.2 — 34 zero-dependency Stage Kit modules (including shadow-masked backlit foliage, sunlit-ground specular clamp, dual-color haze & valley mist, Blue Hour sky keyframe, setTimeScale, shaderHook, architecture, decals, controller, interact, studio, autofix, weather, physics, agents, scene.ts, audio.ts, sequencer.ts, world.ts, viewer.ts, and TSL thin-foliage/sunlit-ground helpers), @stageblock/layout v3, 25 art-direction presets + REALISM/DENSITY/LIFE dials, license-filtered real-photo reference collection strictly inside .stageblock/refs/, anti-slop visual diagnostics + contact sheets + 0.25x slow-mo strip, 24 stdio MCP tools + 5 MCP Resources, interactive ?lens=studio + diagnostic G-buffer modes, SAT OBB overlap checks, perceptual SSIM/Sobel/CIELAB diff heatmaps, executable .stageblock/blueprint.json validation, multi-provider PBR + global disk cache, OSM pitched roofs & procedural facades, Voronoi water caustics, 3D SH irradiance grids, and async SH Gaussian Splats.
 ---
 
-# Stageblock Operating Manual (`v3.1`)
+# Stageblock Operating Manual (`v3.2`)
 
 Use Stageblock to turn a single user prompt (e.g., *"Use Stageblock to generate a 3D candy world"* or *"Build an exact replica of the Taj Mahal"*) into an **elite, portfolio-grade, 60 FPS interactive 3D world** — never stopping at a pass-1 greybox or flat "technical demo" even if `audit().pass === true`.
 
-> **Core rule:** `window.__stageblock.audit().pass === true` checks **mechanical hygiene** (grounding, SAT OBB overlaps, exposure bounds, framing, FPS). **It does NOT measure artistic excellence or real-world fidelity.** You are NOT finished until your visual critique of **every** rendered angle in `stageblock inspect` scores **≥ 9/10 across all 10 rubric dimensions** and perceptual reference metrics pass cleanly.
+> **Core rule:** `window.__stageblock.audit().pass === true` checks **mechanical hygiene** (grounding, SAT OBB overlaps, exposure bounds, framing, FPS). **It does NOT measure artistic excellence or real-world fidelity.** You are NOT finished until your visual critique of **every** rendered angle in `stageblock inspect` scores **≥ 9/10 across all 10 rubric dimensions**, zero hard anti-slop flags remain, and perceptual reference metrics pass cleanly.
+
+---
+
+## 0. Pre-Build Art Direction: `DECLARE`, Dials & Real-Photo References (`.stageblock/refs/`)
+
+Before writing scene geometry, lock your **intent, dials, art direction, and references**:
+
+1. **Plan with `DECLARE` + `REALISM / DENSITY / LIFE` Dials + 25 Art Directions:**
+   Run `stageblock plan --world "<prompt>"` (or MCP `plan_world`, or read MCP Resource `stageblock://art-directions`). Tune the 3 explicit dials (`1..10`, defaults `realism: 6, density: 7, life: 6`):
+   - **`realism`** (`<= 3` switches to stylized flat toning and disables POM/puddles; `>= 7` leans into physical PBR & weathering).
+   - **`density`** (guides scatter richness, micro-prop layering, and hero/background silhouette count).
+   - **`life`** (`>= 7` enables `audio` & `fx` ambient life unless a clean studio/gallery scene is declared).
+   - **`--direction <id>`**: Choose or override from the **25 presets** (21 outdoor/urban + 4 non-outdoor: `gallery-museum-daylight`, `clean-product-studio`, `underwater-coral-reef`, `orbital-scifi-bay`).
+   - **`--camera ground-level|eye-level|low-drone`**: Optional camera composition framing preset.
+   ```bash
+   npx stageblock plan --world "misty pine valley at sunrise" \
+     --direction misty-pine-valley-sunrise --realism 7 --density 8 --life 7 --dir . --json
+   ```
+   This writes `.stageblock/blueprint.json` with a `declare` block, matched `artDirection`, `referencePlan`, and preset `killsIt` failure modes merged directly into `doNotHallucinate`.
+
+2. **Collect License-Filtered Real-Photo References (Strictly Inside `.stageblock/`):**
+   ```bash
+   npx stageblock fetch-refs --from-blueprint .stageblock/blueprint.json --out .stageblock/refs --json
+   ```
+   - Fetches only **CC0 / Public Domain / CC BY / CC BY-SA** images from Wikimedia Commons (rejects NC/ND/unknown licenses, pins HTTPS hosts to `upload|thumb.wikimedia.org`, verifies JPEG/PNG/WebP magic bytes, writes `CREDITS.md` + `OBSERVATIONS.md`).
+   - **Hard confinement:** Reference images MUST stay inside `.stageblock/` (default `.stageblock/refs/`, git-ignored via `**/.stageblock/refs/`). Never copy or save reference photos into `public/`, `dist/`, or `src/`.
+   - Fill out **`.stageblock/refs/OBSERVATIONS.md`** with concrete silhouette, palette, material, and lighting takeaways before modeling. Delete unwanted shots by listing them in `REJECTED.txt`.
 
 ---
 
@@ -144,7 +171,16 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect \
 9. **Hero Framing & Composition** — Balanced rule-of-thirds/axial framing, clear focal hook, zero cropped hero edges or clipped inspection cameras.
 10. **Grounding, Performance & Runtime Hygiene** — `audit.pass === true`, `floating: []`, `overlaps: []`, `warnings: []`, `consoleErrors: []`, `pageErrors: []`, smooth 60 FPS, chrome-free `/` canvas.
 
-> **Anti-Early-Stop Rule:** If you have a subagent capability, invoke a fresh **Adversarial Art Director Critic** to inspect `.stageblock/inspect/*.png` independently and issue concrete defect tickets before deciding you are done.
+> **Anti-Early-Stop Rule:** If you have a subagent capability, invoke a fresh **Adversarial Art Director Critic** to inspect `.stageblock/inspect/*.png` (including `contact-sheet.png` and `report.md`) independently and issue concrete defect tickets before deciding you are done.
+
+### 6-Category Anti-Slop Checklist & 2-Fix-Rounds Cap
+Inspect `contact-sheet.png` and `report.md` from `stageblock inspect --refs-dir .stageblock/refs --motion-strip --contact-sheet`. Cap iterative polish at **2 targeted fix rounds per defect** — if a defect persists after 2 rounds, rethink the underlying geometry/light architecture instead of nudging constants:
+1. **Light** — Single sun/key direction; shadows carved cleanly by bounce/sky fill; no glowing leaves in shadow (`shadowMaskedTranslucency: true`); no plastic mirror sheen on rough turf/soil (`sunlitGround: true`).
+2. **Color** — Hue variation across foliage (`greenHueSpread`), natural saturation (avoid oversaturated candy-neon greens outdoors), dual-color sun-vs-away atmospheric haze (`mistAwayColor`), no clipped whites or crushed shadow voids.
+3. **Surfaces** — Macro variation breaks UV tiling; matte roughness where matte belongs; tactile normal relief & contact AO seams (`groundContactAo`).
+4. **Placement** — Zero floating meshes, zero SAT OBB overlaps, grounded wide footprints on slopes (`footprint: 'corners'`), natural irregular clustering and scale/tilt jitter.
+5. **Motion (`0.25x` Slow-Mo Rules)** — Capture with `--motion-strip` (uses `renderFrame(1.25 + i * 0.04)` or `stage.setTimeScale(0.25)` fallback). Verify animated characters, water, wind sway, clouds, and particles actually move across frames (no frozen slow-mo flag), no foot-sliding, no popping/teleporting, and coherent phase offsets.
+6. **Frame** — Clean foreground/midground/background depth separation; bottom third is never flat void/untextured floor on non-studio scenes (`bottomFlatness` hard flag); clear focal landmark without cropped hero edges.
 
 ---
 
@@ -198,33 +234,35 @@ npx stageblock inspect --url http://localhost:4173/ --out .stageblock/inspect \
 
 ---
 
-## 5. Complete v3.1 CLI, MCP v2 Server & Stage Kit (`34` Blocks) Cheat Sheet
+## 5. Complete v3.2 CLI, MCP v2 Server & Stage Kit (`34` Blocks) Cheat Sheet
 
-### MCP v2 Server (`stageblock mcp`) — 23 Tools + 4 Resources
+### MCP v2 Server (`stageblock mcp`) — 24 Tools + 5 Resources
 Start the standard stdio JSON-RPC 2.0 server (`npx stageblock mcp`) with warm-CDP session reuse and clean Chrome shutdown:
-- **Core Pipeline Tools (9):** `create_project` (supports `world`, `includeStarterMeshes`, `template: blank|minimal|stylized|architectural`), `search_assets`, `generate_3d_model`, `generate_pbr` (supports `provider`, `httpUrl`, `inferenceMode`, `keepRaw`, `timeoutMs`, `noCache`), `compile_pbr`, `inspect_views` (supports `reuseSession`, `autoZoomDefects`, `blueprintPath`, and `depth|normals|albedo|roughness` views), `audit_scene`, `compare_reference` (returns `perceptualDiff` + 3-panel heatmap `compare.png`), `record_video`.
-- **CLI Parity Tools (7):** `fetch_geo`, `ingest_model`, `ingest_splat`, `pack_card`, `compress_ktx2`, `doctor_project` (supports `fix: true`), `add_blocks` (supports `from`, `force`, and transitive deps).
+- **Core Pipeline Tools (9):** `create_project` (supports `world`, `direction`, `dials`, `cameraFraming`, `includeStarterMeshes`, `template: blank|minimal|stylized|architectural`), `search_assets`, `generate_3d_model`, `generate_pbr` (supports `provider`, `httpUrl`, `inferenceMode`, `keepRaw`, `timeoutMs`, `noCache`), `compile_pbr`, `inspect_views` (supports `reuseSession`, `autoZoomDefects`, `blueprintPath`, `refsDir`, `motionStrip`, `motionFrames`, `contactSheet`, `preserveRuns`, `isStudioScene`, and `depth|normals|albedo|roughness` views), `audit_scene`, `compare_reference` (returns `perceptualDiff` + 3-panel heatmap `compare.png`), `record_video`.
+- **CLI Parity Tools (8):** `fetch_refs` (license-filtered Wikimedia Commons collector strictly confined to `.stageblock/`), `fetch_geo`, `ingest_model`, `ingest_splat`, `pack_card`, `compress_ktx2`, `doctor_project` (supports `fix: true`), `add_blocks` (supports `from`, `force`, and transitive deps).
 - **Live Warm-CDP & Autonomous Tools (7, `<100 ms`):**
   - `query_scene` — returns live scene graph (`entities`, `lights`, `camera`, `stats`, `materials`).
   - `patch_scene` — mutates stage/sky/camera/entities/materials live via `window.__stageblock.patch()` and returns an instant updated hero PNG.
   - `inspect_entity` — calls `focusEntity(entityName)` and returns a tight close-up PNG + entity metadata/pose.
   - `validate_blueprint` — executes `.stageblock/blueprint.json` (or inline spec) against the live stage via `window.__stageblock.validateBlueprint()`.
-  - `plan_world` — compiles a vibe-agnostic World DNA `.stageblock/blueprint.json` from any natural-language world prompt.
+  - `plan_world` — compiles a vibe-agnostic World DNA `.stageblock/blueprint.json` with `declare`, `artDirection`, `dials`, and `referencePlan`.
   - `auto_fix_scene` — self-heals floating entities, sibling overlaps, and clipped/dark exposure on live URLs or offline `scene.stageblock.json`.
-  - `verify_scene` — runs automated visual + audit regression checks (console/page errors, grounding, overlaps, budgets, blueprint, and SSIM/perceptual golden diff).
+  - `verify_scene` — runs automated visual + audit regression checks (console/page errors, grounding, overlaps, budgets, blueprint, `strictVisual` anti-slop gate, and SSIM/perceptual golden diff).
 - **MCP Resources (`resources/list`, `resources/read`):**
   - `stageblock://skill` — this operating manual (`SKILL.md`).
   - `stageblock://blocks` — JSON catalog of all 34 Stage Kit blocks.
   - `stageblock://blueprint` — active project `.stageblock/blueprint.json`.
   - `stageblock://manifests` — indexed `public/assets/**/*.manifest.json` inventory.
+  - `stageblock://art-directions` — all 25 curated art-direction presets + 6-category `SLOP_CHECKLIST`.
 
 ### CLI (`stageblock`)
-- `stageblock mcp` — Launch stdio MCP v2 server (23 tools + 4 Resources).
-- `stageblock create <dir> [--template blank|minimal|stylized|architectural] [--world <kind>] [--blank] [--no-starter-meshes] [--profile web|showcase|cinema] [--no-skill] [--force] [--json]`
+- `stageblock mcp` — Launch stdio MCP v2 server (24 tools + 5 Resources).
+- `stageblock create <dir> [--template blank|minimal|stylized|architectural] [--world <kind>] [--direction <id>] [--realism <1-10>] [--density <1-10>] [--life <1-10>] [--camera ground-level|eye-level|low-drone] [--blank] [--no-starter-meshes] [--profile web|showcase|cinema] [--no-skill] [--force] [--json]`
 - `stageblock init [--dir <path>] [--profile web|showcase|cinema] [--install-skill] [--json]`
-- `stageblock plan --world "<prompt>" [--dir <path>] [--out <path>] [--no-write] [--json]` — Compile a vibe-agnostic World DNA `.stageblock/blueprint.json`.
+- `stageblock plan --world "<prompt>" [--direction <id>] [--realism <1-10>] [--density <1-10>] [--life <1-10>] [--camera ground-level|eye-level|low-drone] [--dir <path>] [--out <path>] [--no-write] [--json]` — Compile a vibe-agnostic World DNA `.stageblock/blueprint.json` with `declare`, `artDirection`, and `referencePlan`.
+- `stageblock fetch-refs [--from-blueprint <path> | --plan <path> | --shot <name> <query...>] [--out .stageblock/refs] [--per <n>] [--width 1600] [--reject <path>] [--timeout-ms <n>] [--json]` — Fetch license-filtered Wikimedia Commons reference photos strictly inside `.stageblock/`.
 - `stageblock fix [--url <url> | --spec <path>] [--dir <path>] [--write] [--out <patch.json>] [--float-tolerance <m>] [--overlap-tolerance <m>] [--json]` — Autonomously self-heal floating props, sibling overlaps, and exposure.
-- `stageblock verify [--url <url> | --candidate <png>] [--golden <png>] [--update-golden] [--min-ssim <n>] [--min-score <n>] [--blueprint <path>] [--size <WxH>] [--json]` — Run automated audit & perceptual visual regression gate.
+- `stageblock verify [--url <url> | --candidate <png>] [--golden <png>] [--refs-dir <dir>] [--strict-visual] [--update-golden] [--min-ssim <n>] [--min-score <n>] [--blueprint <path>] [--size <WxH>] [--json]` — Run automated audit & perceptual visual regression gate.
 - `stageblock preview [target] [--port <n>] [--host <addr>] [--json]` — Zero-config local HTTP + SSE hot-patch preview server for `scene.stageblock.json`, `.glb`/`.gltf`, or `dist/`.
 - `stageblock add <blocks...> [--all] [--from <dir|url>] [--force] [--dir <path>] [--json]` — Install any of the **34 Stage Kit blocks** (with automatic transitive dependency resolution) or external community blocks:
   `stage`, `rig`, `sky`, `csm`, `probes`, `terrain`, `tiles`, `fx`, `portal`, `weathering`, `water`, `foliage`, `assets`, `materials`, `splats`, `lens`, `geo`, `webgpu`, `shaderHook`, `scene`, `audio`, `sequencer`, `world`, `viewer`, `architecture`, `decals`, `controller`, `interact`, `studio`, `autofix`, `weather`, `physics`, `agents`, `index`.
@@ -242,31 +280,39 @@ Start the standard stdio JSON-RPC 2.0 server (`npx stageblock mcp`) with warm-CD
 - `stageblock pack-card <input> [--out <dir>] [--name <id>] [--size <px>] [--profile web|showcase|cinema] [--format webp|ktx2] [--ktx2] [--codec etc1s|uastc] [--max-kb <n>] [--chroma-key <hex>] [--json]`
 - `stageblock compress-ktx2 <input> [--out <dir>] [--name <id>] [--profile web|showcase|cinema] [--codec etc1s|uastc] [--size <px>] [--max-kb <n>] [--normal] [--linear] [--flip-y] [--no-mipmaps] [--json]`
 - `stageblock ingest-splat <input.ply|.splat|.spz> [--out <dir>] [--name <id>] [--height <m>] [--max-splats <n>] [--max-kb <n>] [--json]`
-- `stageblock inspect --url <url> [--out .stageblock/inspect] [--size 1280x720] [--views hero,orbit-left,orbit-right,eye-level,closeup,sheet,depth,normals,albedo,roughness] [--ref <image>] [--blueprint <path>] [--no-auto-zoom-defects] [--reuse-session] [--dpr 2] [--wait-ms 1500] [--json]`
+- `stageblock inspect --url <url> [--out .stageblock/inspect] [--size 1280x720] [--views hero,orbit-left,orbit-right,eye-level,closeup,sheet,depth,normals,albedo,roughness] [--ref <image>] [--refs-dir <dir>] [--motion-strip] [--motion-frames <n>] [--contact-sheet] [--history] [--studio] [--blueprint <path>] [--no-auto-zoom-defects] [--reuse-session] [--dpr 2] [--wait-ms 1500] [--json]`
 - `stageblock record --url <url> --duration <sec> [--fps 30] [--size 1920x1080] [--loop-overlap 0.6] [--audio <wav>] [--out output.mp4] [--json]`
 
 ### Key Stage Kit APIs (`./stageblock/*` — 34 Zero-Dep Blocks)
 ```ts
-// stage.ts — Fused CinemaGradePass (Sanitize + AgX + 3D LUT + Optical) + opt-in Bloom/DOF/MotionBlur/GTAO + maxDpr 1.5
+// stage.ts — Fused CinemaGradePass + setTimeScale(0.25) slow-mo + opt-in Bloom/DOF/MotionBlur/GTAO
 const stage = createStage({
   container, fov: 40, exposure: 1.0, quality: 'balanced',
-  // Enable bloom, dof, motionBlur, lut, optical, or gtao ONLY when needed by the world:
   bloom: false,
-  motionBlur: false, // opt-in: { enabled: true, strength: 0.35, samples: 8, maxVelocity: 0.035 } for fast camera sweeps
+  motionBlur: false, // opt-in: { enabled: true, strength: 0.35, samples: 8, maxVelocity: 0.035 }
   ktx2TranscoderPath: './basis/', shadows: true,
 });
+stage.setTimeScale?.(0.25); // slow-motion simulation accumulator (clamped [0..4])
 
-// shaderHook.ts — Safe composable shader injection (deduplicated & chained in any order across foliage/weathering/materials/terrain/sky/csm)
+// shaderHook.ts — Safe composable shader injection (deduplicated & chained in any order)
 appendShaderHook(mat, 'custom_tint', (shader) => { /* ... */ });
-hasShaderHook(mat, 'sky_mist_v1');
+hasShaderHook(mat, 'sky_mist_v2');
 
-// sky.ts & rig.ts — Deep cobalt-to-amber twilight (no mauve wash), dust-modulated sun shafts, neutral gallery-matte ceiling bounce
+// sky.ts & rig.ts — Dual-color sun-vs-away haze, analytic valley mist, Blue Hour t=0.86 keyframe, dusk sunline, applyArtDirection
 const sky = createPhysicalSky(stage, {
   time: 0.72, mistStartDist: 60, mistEndDist: 280,
+  mistAwayColor: '#4f6492', valleyMistDensity: 0.004, valleyMistFalloff: 0.045, sunlineY: null,
   clouds: { enabled: true, style: 'volumetric', coverage: 0.48, density: 1.35, windSpeed: 0.015, silverLining: 0.9 },
 });
+sky.setSunline(18, 24);
+sky.applyArtDirection({ sun: { elevationDeg: 14, color: '#ffc080' }, fog: { awayColor: '#4f6492', valleyDensity: 0.003 } });
 const shafts = createSunShafts(sky, { anchors: [[-6, 6, 4]], opacity: 0.10, dustModulation: 0.4, horizonFade: true, groundY: 0 });
-const rig = createCoupledRig(stage, { preset: 'gallery-matte' }); // neutral off-white plaster ceilings without RectAreaLight LTC tables
+const rig = createCoupledRig(stage, { preset: 'gallery-matte' });
+
+// foliage.ts & terrain.ts — Shadow-masked backlit translucency (default true across all 5 builders; pass shadowMaskedTranslucency: false for legacy)
+// plus sunlitGround specular veil suppression + setSunDirection()
+const terrain = createTerrain({ size: [120, 120], sunlitGround: { specularScale: 0.32, sunLift: 0.22 } });
+terrain.setSunDirection(sky.sunDirection);
 
 // water.ts — Live sky reflections + GGX sun glitter + Voronoi caustics + Beer-Lambert depth absorption
 // NOTE: depthSampler returns terrain elevation Y (water.ts computes depth = waterLevel - depthSampler(x, z))
@@ -294,6 +340,8 @@ const { material: tslMat } = await createTslPbrMaterial({
   groundContactAo: { groundY: 0, height: 0.45 }, edgeWear: { strength: 0.2 }, rainStreaks: { strength: 0.15 },
 });
 const tslPost = await createTslPostProcessing(webgpuRenderer, scene, camera, { exposure: 1.05, vignette: 0.16, bloom: { strength: 0.22 } });
+const tslLeaf = await createTslThinFoliageMaterial({ mode: 'leaf', transmit: 0.36, wrap: 0.4, skySheen: 0.22 });
+const tslGround = await createTslSunlitGroundMaterial({ specularScale: 0.32, sunLift: 0.22 });
 
 // Living World Blocks: audio.ts, sequencer.ts, world.ts, scene.ts, viewer.ts
 const sound = createSoundscape(stage);

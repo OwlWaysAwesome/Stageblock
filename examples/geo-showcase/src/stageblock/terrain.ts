@@ -28,6 +28,23 @@ export interface TerrainLayerSpec {
   triplanar?: boolean; // default false (auto-enabled on cliff layer 1)
 }
 
+export interface TerrainSunlitGroundOptions {
+  /** Multiplier for direct and indirect grazing specular on rough soil/turf (`[0..1]`, default `0.32`). */
+  specularScale?: number;
+  /** Minimum shadow-masked sun-facing diffuse cosine lift on rough ground (`[0..0.6]`, default `0.22`). */
+  sunLift?: number;
+  /** Sun direction vector pointing toward the sun (updated via `terrain.setSunDirection()`). */
+  sunDirection?: THREE.Vector3;
+  /** Optional `PhysicalSkyHandle` (or compatible object) whose `sunDirection` is bound live. */
+  sky?: { sunDirection: THREE.Vector3 };
+}
+
+const DEFAULT_SKY_SUN_DIR = new THREE.Vector3(
+  Math.sin(THREE.MathUtils.degToRad(66)) * Math.cos(THREE.MathUtils.degToRad(9.5)),
+  Math.sin(THREE.MathUtils.degToRad(9.5)),
+  Math.cos(THREE.MathUtils.degToRad(66)) * Math.cos(THREE.MathUtils.degToRad(9.5)),
+).normalize();
+
 export interface TerrainOptions {
   size?: [number, number]; // [widthX, depthZ] in meters, default [120, 120]
   segments?: [number, number]; // [segX, segZ], default [128, 128]
@@ -45,6 +62,8 @@ export interface TerrainOptions {
   cliffSlopeThreshold?: number; // [0..1] normal.y below which layer 1 (G) dominates, default 0.72
   highAltitudeHeight?: number; // world Y where layer 2 (B) blends in, default maxHeight * 0.65
   noiseBlend?: number; // boundary noise breakup [0..0.4], default 0.14
+  /** Suppress grazing mirror-like specular veil on rough ground and add shadow-masked low-sun side catch. */
+  sunlitGround?: boolean | TerrainSunlitGroundOptions;
   castShadow?: boolean; // default true
   receiveShadow?: boolean; // default true
   name?: string; // default 'stageblock_terrain'
@@ -60,6 +79,7 @@ export interface TerrainHandle {
   sampleNormal(x: number, z: number, out?: THREE.Vector3): THREE.Vector3;
   sampleSplatWeights(x: number, z: number): [number, number, number, number];
   carveSpline(spec: TerrainSplineCarveSpec): void;
+  setSunDirection(dir: THREE.Vector3): void;
   dispose(): void;
 }
 
@@ -1092,7 +1112,17 @@ export function createTerrain(opts: TerrainOptions = {}): TerrainHandle {
     keyCode = keyCode * 128 + layerBits;
   }
 
-  const cacheKeySuffix = `sb_terrain_splat_v2_${keyCode.toString(36)}`;
+  const sunlitCfg =
+    opts.sunlitGround === true
+      ? {}
+      : opts.sunlitGround && typeof opts.sunlitGround === 'object'
+        ? opts.sunlitGround
+        : null;
+  const hasSunlitGround = sunlitCfg !== null;
+  const borrowedSunDir = sunlitCfg?.sky?.sunDirection ?? sunlitCfg?.sunDirection ?? null;
+  let groundSunDirVec = borrowedSunDir ?? DEFAULT_SKY_SUN_DIR.clone();
+
+  const cacheKeySuffix = `sb_terrain_splat_v2_${keyCode.toString(36)}${hasSunlitGround ? '_sg' : ''}`;
 
   const material = new THREE.MeshStandardMaterial({
     name: `${opts.name ?? 'stageblock_terrain'}_material`,
@@ -1112,6 +1142,15 @@ export function createTerrain(opts: TerrainOptions = {}): TerrainHandle {
       ),
     },
   };
+  if (hasSunlitGround) {
+    terrainUniforms.uSbGroundSpecScale = {
+      value: THREE.MathUtils.clamp(sunlitCfg!.specularScale ?? 0.32, 0, 1),
+    };
+    terrainUniforms.uSbGroundSunLift = {
+      value: THREE.MathUtils.clamp(sunlitCfg!.sunLift ?? 0.22, 0, 0.6),
+    };
+    terrainUniforms.uSbGroundSunDir = { value: groundSunDirVec };
+  }
   if (packedMaps.arrayTexture) {
     terrainUniforms.uSbLayerMaps = { value: packedMaps.arrayTexture };
   }
@@ -1214,6 +1253,14 @@ varying vec2 vSbTerrainUv;`,
       if (packedMaps.modes[i] === 'fallback') decls.push(`uniform sampler2D uSbLayerMap${i};`);
       if (packedNormals.modes[i] === 'fallback') decls.push(`uniform sampler2D uSbLayerNormal${i};`);
       if (packedArms.modes[i] === 'fallback') decls.push(`uniform sampler2D uSbLayerArm${i};`);
+    }
+
+    if (hasSunlitGround) {
+      decls.push(
+        'uniform float uSbGroundSpecScale;',
+        'uniform float uSbGroundSunLift;',
+        'uniform vec3 uSbGroundSunDir;',
+      );
     }
 
     decls.push(TERRAIN_GLSL_HELPERS);
@@ -1403,6 +1450,41 @@ varying vec2 vSbTerrainUv;`,
         aoLines.join('\n'),
       );
     }
+
+    // 6) sunlitGround (v3.2): CSM-safe RE_Direct wrapper suppressing grazing specular veil + shadow-masked sun side catch
+    if (hasSunlitGround) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <lights_physical_pars_fragment>',
+          /* glsl */ `#include <lights_physical_pars_fragment>
+void sbRE_Direct_Terrain(
+  const in IncidentLight directLight,
+  const in vec3 geometryPosition,
+  const in vec3 geometryNormal,
+  const in vec3 geometryViewDir,
+  const in vec3 geometryClearcoatNormal,
+  const in PhysicalMaterial material,
+  inout ReflectedLight reflectedLight
+) {
+  vec3 sbPrevSpec = reflectedLight.directSpecular;
+  RE_Direct_Physical( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+  vec3 sbAddedSpec = reflectedLight.directSpecular - sbPrevSpec;
+  reflectedLight.directSpecular = sbPrevSpec + sbAddedSpec * uSbGroundSpecScale;
+  vec3 sbSunV = normalize( ( viewMatrix * vec4( uSbGroundSunDir, 0.0 ) ).xyz );
+  float sbIsSun = smoothstep( 0.80, 0.96, dot( directLight.direction, sbSunV ) );
+  float sbNdotL = max( dot( geometryNormal, directLight.direction ), 0.0 );
+  float sbLift = max( uSbGroundSunLift - sbNdotL, 0.0 );
+  reflectedLight.directDiffuse += directLight.color * material.diffuseColor * ( sbLift * 0.318309886 * sbIsSun );
+}
+#undef RE_Direct
+#define RE_Direct sbRE_Direct_Terrain`,
+        )
+        .replace(
+          '#include <lights_fragment_end>',
+          /* glsl */ `#include <lights_fragment_end>
+reflectedLight.indirectSpecular *= uSbGroundSpecScale;`,
+        );
+    }
   });
 
   const mesh = new THREE.Mesh(geometry, material);
@@ -1417,6 +1499,18 @@ varying vec2 vSbTerrainUv;`,
     if (disposed) return;
     compiledCarves.push(compileCarveSpec(spec));
     rebuildGeometryAndSplat();
+  }
+
+  function setSunDirection(dir: THREE.Vector3): void {
+    if (dir.lengthSq() > 1e-8) {
+      if (borrowedSunDir && groundSunDirVec === borrowedSunDir) {
+        groundSunDirVec = new THREE.Vector3();
+        if (terrainUniforms.uSbGroundSunDir) {
+          terrainUniforms.uSbGroundSunDir.value = groundSunDirVec;
+        }
+      }
+      groundSunDirVec.copy(dir).normalize();
+    }
   }
 
   function dispose(): void {
@@ -1442,6 +1536,7 @@ varying vec2 vSbTerrainUv;`,
     sampleNormal,
     sampleSplatWeights,
     carveSpline,
+    setSunDirection,
     dispose,
   };
 }
